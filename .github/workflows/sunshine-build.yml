@@ -109,10 +109,17 @@ jobs:
             echo "Xcode 16.2 not on this image, keeping $(xcode-select -p)"
           fi
 
+      # CMake pinned: the macos-15 image's newer Homebrew CMake rejects Boost
+      # 1.92's libs/locale CMakeLists (source_group "is not a prefix of
+      # file"), which CPM fetches since no system Boost is used.
+      - name: Setup CMake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.31.x'
+
       - name: Install dependencies
         run: |
           brew install --quiet \
-            cmake \
             node \
             pkgconf \
             icu4c@78 \
@@ -285,6 +292,9 @@ jobs:
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-toolchain
+            # "MinGW Makefiles" needs mingw32-make, which MSYS2 dropped from
+            # the toolchain group (CMake: "unable to find a build program").
+            mingw-w64-ucrt-x86_64-make
             git
             zip
             unzip
