@@ -5,13 +5,16 @@ name: Punktfunk Build
 # its own reusable workflow for the same reason as sunshine-build.yml: the
 # Actions run graph groups a called workflow's jobs under one "Punktfunk
 # Build" node instead of scattering them flat alongside Sunshine's own jobs.
-# No macOS build (Linux/Windows only), and neither platform signs its binary
-# (matching rust-shine's own release workflow, which also ships
-# usbridge-streamer-windows-x86_64.zip unsigned).
+# No macOS build (Linux/Windows only). The Windows exes are Authenticode-signed
+# for a tagged release (.github/actions/windows-sign), as rust-shine's are.
 
 on:
   workflow_call:
     inputs:
+      tag:
+        description: 'Release tag being built; empty = build only (Windows binaries stay unsigned)'
+        required: false
+        type: string
       platform:
         description: 'all, linux, windows, or none'
         required: true
@@ -127,8 +130,24 @@ jobs:
           $worker = "$dir\punktfunk-capture-worker.exe"
           & $exe --version
           if (-not (Test-Path $worker)) { throw "punktfunk-capture-worker.exe missing" }
-          New-Item -ItemType Directory -Force artifacts | Out-Null
-          Compress-Archive -Path $exe, $worker -DestinationPath artifacts/punktfunk-host-Windows-x64.zip
+          New-Item -ItemType Directory -Force stage, artifacts | Out-Null
+          Copy-Item $exe, $worker stage/
+
+      - name: Sign exes
+        if: inputs.tag != ''
+        uses: ./.github/actions/windows-sign
+        with:
+          files: ${{ github.workspace }}/punktfunk/stage
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
+
+      - name: Zip
+        run: |
+          Compress-Archive -Path stage/punktfunk-host.exe, stage/punktfunk-capture-worker.exe -DestinationPath artifacts/punktfunk-host-Windows-x64.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

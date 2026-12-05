@@ -20,6 +20,10 @@ name: Vibepollo Build
 on:
   workflow_call:
     inputs:
+      tag:
+        description: 'Release tag being built; empty = build only (Windows binaries stay unsigned)'
+        required: false
+        type: string
       platform:
         description: 'all, linux, windows, or none'
         required: true
@@ -252,6 +256,24 @@ jobs:
             cp "$dll" "$out/"
           done
           test -f "$out/sunshine.exe"
+          find "$out" -iname '*.dll' -o -iname '*.exe'
+
+      - name: Sign exe/dll
+        if: inputs.tag != ''
+        uses: ./.github/actions/windows-sign
+        with:
+          files: ${{ github.workspace }}/vibepollo/artifacts/Vibepollo
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
+
+      - name: Zip
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
           ( cd artifacts && zip -qr Vibepollo-Windows-x86_64-portable.zip Vibepollo )
           ls -la artifacts
 

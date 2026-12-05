@@ -42,6 +42,19 @@ on:
         required: false
       NOTARIZATION_PASSWORD:
         required: false
+      # Windows Authenticode via Azure Artifact Signing (.github/actions/windows-sign).
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+      AZURE_SIGNING_ENDPOINT:
+        required: false
+      AZURE_SIGNING_ACCOUNT:
+        required: false
+      AZURE_SIGNING_PROFILE:
+        required: false
 
 jobs:
   macos:
@@ -273,6 +286,8 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-toolchain
             git
+            zip
+            unzip
 
       # cmake/dependencies/ffmpeg.cmake picks the FFmpeg build matching the
       # pinned third-party/build-deps tag with `git describe`. Without git in
@@ -304,13 +319,43 @@ jobs:
         shell: msys2 {0}
         run: cmake --build build -j "$(nproc)"
 
+      # cpack's tree, minus tools/ (audio-info, dxgi-info and the sunshinesvc
+      # service wrapper), which the agent never runs -- it starts sunshine.exe
+      # itself. Each shipped exe/dll is one more file to Authenticode-sign.
+      # zlib1.dll stays: OpenSSL's static libcrypto LoadLibrary()s it, and our
+      # own copy next to the exe is what keeps a planted one from loading
+      # (cmake/packaging/windows.cmake).
+      - name: Stage
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cd build
+          cpack -G ZIP --config CPackConfig.cmake
+          rm -rf ../stage && mkdir -p ../stage
+          unzip -q cpack_artifacts/Sunshine.zip -d ../stage
+          rm -rf ../stage/Sunshine/tools
+          test -f ../stage/Sunshine/sunshine.exe
+          extra="$(cd ../stage && find . -iname '*.dll' -o -iname '*.exe' | grep -vE '^./Sunshine/(sunshine\.exe|zlib1\.dll)$' || true)"
+          [ -z "$extra" ] || { echo "::error::unexpected binaries in the package (link statically or drop): $extra"; exit 1; }
+
+      - name: Sign sunshine.exe and zlib1.dll
+        if: inputs.tag != ''
+        uses: ./.github/actions/windows-sign
+        with:
+          files: ${{ github.workspace }}/sunshine/stage/Sunshine
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
+
       - name: Package ZIP
         shell: msys2 {0}
         run: |
-          cd build
-          cpack -G ZIP --config CPackConfig.cmake
-          mkdir -p ../artifacts
-          cp cpack_artifacts/Sunshine.zip ../artifacts/Sunshine-Windows-x86_64-portable.zip
+          set -euo pipefail
+          mkdir -p artifacts
+          ( cd stage && zip -qr ../artifacts/Sunshine-Windows-x86_64-portable.zip Sunshine )
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

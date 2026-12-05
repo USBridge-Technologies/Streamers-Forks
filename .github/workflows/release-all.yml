@@ -76,13 +76,17 @@ jobs:
     name: Punktfunk Build
     uses: ./.github/workflows/punktfunk-build.yml
     with:
+      tag: ${{ inputs.tag }}
       platform: ${{ inputs.punktfunk_platform }}
+    secrets: inherit
 
   vibepollo:
     name: Vibepollo Build
     uses: ./.github/workflows/vibepollo-build.yml
     with:
+      tag: ${{ inputs.tag }}
       platform: ${{ inputs.vibepollo_platform }}
+    secrets: inherit
 
   release:
     name: Create combined release
