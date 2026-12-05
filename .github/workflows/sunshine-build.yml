@@ -272,6 +272,10 @@ jobs:
         with:
           submodules: recursive
 
+      # mingw-w64-ucrt-x86_64-make: "MinGW Makefiles" needs mingw32-make, which
+      # MSYS2 dropped from the toolchain group (CMake: "unable to find a build
+      # program"). Comments can't go inside the folded install list below --
+      # setup-msys2 would take their words for package names.
       - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
@@ -292,8 +296,6 @@ jobs:
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-toolchain
-            # "MinGW Makefiles" needs mingw32-make, which MSYS2 dropped from
-            # the toolchain group (CMake: "unable to find a build program").
             mingw-w64-ucrt-x86_64-make
             git
             zip
