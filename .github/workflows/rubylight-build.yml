@@ -1,0 +1,185 @@
+---
+name: Rubylight Build
+
+# Called by release-all.yml. Builds the Rubylight fork in rubylight/
+# (RamazanKara/Rubylight) for Windows x64 (host, service, virtual display
+# and gamepad drivers, web console, portable zip and setup installer).
+# Rubylight is Windows-only. When `tag` is non-empty, all .exe/.dll binaries
+# and the setup installer are Authenticode-signed via .github/actions/windows-sign.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag being built; empty = build only (Windows binaries stay unsigned)'
+        required: false
+        type: string
+      platform:
+        description: 'all, windows, or none'
+        required: true
+        type: string
+
+jobs:
+  windows:
+    name: Windows x64
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    defaults:
+      run:
+        working-directory: rubylight
+        shell: pwsh
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: '-Clink-arg=-fuse-ld=lld'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        id: msys
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-nasm
+            make
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          $m = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'Could not read channel from rust-toolchain.toml' }
+          $channel = $m.Matches[0].Groups[1].Value
+          rustup toolchain install "$channel-x86_64-pc-windows-gnu" --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc --toolchain "$channel-x86_64-pc-windows-gnu"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup toolchain install "$channel-x86_64-pc-windows-msvc" --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Windows Driver Kit
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $ready = { (Test-Path "$kits\Lib\*\um\x64\iddcx\*\IddCxStub.lib") -and (Test-Path "$kits\Lib\*\um\x64\VhfUm.lib") -and (Test-Path "$kits\bin\*\x86\Inf2Cat.exe") -and (Test-Path "$kits\bin\*\x64\stampinf.exe") }
+          if (& $ready) { Get-ChildItem "$kits\Lib\*\um\x64\iddcx" -Directory | ForEach-Object FullName; exit 0 }
+          winget install --id Microsoft.WindowsWDK.10.0.26100 --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if (!(& $ready)) { throw 'The Windows Driver Kit is still missing after installing it' }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rubylight/rust/web/package-lock.json
+
+      - name: Restore SDK cache
+        uses: actions/cache/restore@v4
+        id: sdk-cache
+        with:
+          path: ~/AppData/Local/ButterpolloRust/sdk
+          key: rubylight-sdk-v7-pyro-a32b05e0-patched-${{ hashFiles('rubylight/rust/codec-patches/pyrowave/*.patch') }}-ffmpeg-8.1.3
+
+      - name: Restore shader cache
+        uses: actions/cache/restore@v4
+        id: shader-cache
+        with:
+          path: ~/AppData/Local/ButterpolloRust/shader-cache
+          key: rubylight-shaders-v1-${{ hashFiles('rubylight/rust/windows/abi/src/shaders/color.hlsl', 'rubylight/rust/windows/abi/src/shaders/rtx_video.hlsl', 'rubylight/rust/windows/abi/build_shaders.rs') }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'rubylight -> ${{ runner.temp }}\butterpollo-rust-target'
+          key: ${{ hashFiles('rubylight/Cargo.toml') }}
+
+      - name: Prepare empty releases list for previous_service.py
+        run: |
+          # Build butterpollo-service.exe fresh instead of pulling upstream
+          # RamazanKara/Rubylight releases, so our own Authenticode signature
+          # covers every binary in the package.
+          '[]' | Set-Content -LiteralPath "$env:RUNNER_TEMP\releases.json" -Encoding utf8
+          "BUTTERPOLLO_RELEASES_JSON=$env:RUNNER_TEMP\releases.json" >> $env:GITHUB_ENV
+
+      - name: Build and package Rubylight
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          .\rust\build.ps1 -MsysRoot '${{ steps.msys.outputs.msys2-location }}' -FetchDependencies -Stage Build -Package -TargetDirectory "$env:RUNNER_TEMP\butterpollo-rust-target"
+
+      - name: Sign binaries
+        if: inputs.tag != ''
+        uses: ./.github/actions/windows-sign
+        with:
+          files: |
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release
+            ${{ runner.temp }}/butterpollo-rust-target/release/butterpollo-setup.exe
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
+
+      - name: Repackage signed binaries
+        if: inputs.tag != ''
+        run: |
+          $target = "$env:RUNNER_TEMP\butterpollo-rust-target"
+          $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          .\rust\release\package.ps1 -Distribution "$target\butterpollo-rust-release" -TargetDirectory $target -Stub "$target\release\butterpollo-setup.exe" -Version $version
+
+      - name: Sign installer
+        if: inputs.tag != ''
+        uses: ./.github/actions/windows-sign
+        with:
+          files: ${{ runner.temp }}/butterpollo-rust-target/butterpollo-setup-*.exe
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
+
+      - name: Stage artifacts
+        run: |
+          $target = "$env:RUNNER_TEMP\butterpollo-rust-target"
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item -LiteralPath "$target\butterpollo-rust-release.zip" -Destination "artifacts\Rubylight-Windows-x64-portable.zip"
+          $setup = Get-ChildItem -LiteralPath $target -Filter "butterpollo-setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "butterpollo-setup-*.exe missing" }
+          Copy-Item -LiteralPath $setup.FullName -Destination "artifacts\Rubylight-Windows-x64-setup.exe"
+          ls -la artifacts
+
+      - name: Save SDK cache
+        uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.sdk-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/AppData/Local/ButterpolloRust/sdk
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+
+      - name: Save shader cache
+        uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.shader-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/AppData/Local/ButterpolloRust/shader-cache
+          key: ${{ steps.shader-cache.outputs.cache-primary-key }}
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rubylight-Windows-x64-portable.zip
+          path: rubylight/artifacts/Rubylight-Windows-x64-portable.zip
+
+      - name: Upload setup installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rubylight-Windows-x64-setup.exe
+          path: rubylight/artifacts/Rubylight-Windows-x64-setup.exe
