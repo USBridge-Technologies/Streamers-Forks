@@ -83,6 +83,18 @@ pub(super) fn handle_input_packet(
     {
         return None;
     }
+    if encrypted {
+        if let Some(frame) = crate::usbridge::raw_hid_frame(payload) {
+            p.usbridge_raw_hid.forward(frame);
+            return None;
+        }
+        if crate::usbridge::pads_via_broker()
+            && let Some(ext) = crate::usbridge::controller_frame(payload)
+        {
+            p.usbridge_pads.extension(ext);
+            return None;
+        }
+    }
     let event = if encrypted {
         input::decode(payload)
     } else {
@@ -227,13 +239,18 @@ pub(super) fn ensure_input_ready(
         // Keys, clicks and moves need no controller: create the injector immediately and
         // acquire controllers off the control thread so a blocking unplug/join never stalls
         // other peers' input.
+        let pads_via_broker = crate::usbridge::pads_via_broker();
         match Injector::new_options_reported(
             if output.is_empty() {
                 config::output_name(&c)
             } else {
                 &output
             },
-            config::gamepad_setting(&c),
+            if pads_via_broker {
+                "none"
+            } else {
+                config::gamepad_setting(&c)
+            },
             &c,
             s.launch.warnings.clone(),
         ) {
@@ -254,7 +271,9 @@ pub(super) fn ensure_input_ready(
                 p.injector = Some(i);
                 p.pads_wait.note_output_revision(output_rev);
                 p.keyboard_layout.refresh();
-                p.pads_wait.start_async(h, s, control_wake, Some(c));
+                if !pads_via_broker {
+                    p.pads_wait.start_async(h, s, control_wake, Some(c));
+                }
             }
             Err(e) => s.launch.warnings.set(
                 "input_initialization",
@@ -348,6 +367,10 @@ pub(super) fn apply_input(
                 .unwrap()
                 .extend(p.inputs.iter().cloned());
         }
+    }
+    p.usbridge_keyboard.forward(&mut p.inputs);
+    if crate::usbridge::pads_via_broker() {
+        p.usbridge_pads.forward(&mut p.inputs);
     }
     let injecting = Instant::now();
     let batch =

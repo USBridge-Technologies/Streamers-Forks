@@ -85,6 +85,9 @@ pub(in crate::stream) struct ControlPeer {
     pub(in crate::stream) party_audio: super::super::party_audio::PeerPartyAudio,
     /// Non-blocking Windows qWAVE voice QoS tag (DSCP 56 / WMM VO) for control/input ACKs.
     pub(super) qos: super::super::qos::Tagged,
+    pub(super) usbridge_raw_hid: crate::usbridge::RawHid,
+    pub(super) usbridge_keyboard: crate::usbridge::Keyboard,
+    pub(super) usbridge_pads: crate::usbridge::Pads,
 }
 
 impl Drop for ControlPeer {
@@ -154,6 +157,9 @@ impl ControlPeer {
             monitor_switch: Default::default(),
             party_audio: super::super::party_audio::PeerPartyAudio::from_launch(launch),
             qos: Default::default(),
+            usbridge_raw_hid: Default::default(),
+            usbridge_keyboard: Default::default(),
+            usbridge_pads: Default::default(),
         }
     }
 

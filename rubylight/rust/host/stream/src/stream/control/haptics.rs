@@ -108,6 +108,26 @@ pub(super) fn send_pad_feedback(
             );
         }
     }
+    let mut broker_waveforms = Vec::new();
+    let mut broker_messages = Vec::new();
+    p.usbridge_pads.pump(|out| {
+        if out.channel.is_some() {
+            broker_waveforms.push((out.packet_type, out.payload));
+        } else {
+            broker_messages.push((out.packet_type, out.payload));
+        }
+    });
+    for (kind, payload) in broker_waveforms {
+        p.send_waveform(host, peer_id, s, kind, &payload);
+    }
+    for (kind, payload) in broker_messages {
+        if let Ok(message) = p.encrypt(s, kind, &payload) {
+            let _ = host.peer_mut(peer_id).send(
+                FEEDBACK_CHANNEL,
+                &Packet::new(message, PacketKind::Reliable),
+            );
+        }
+    }
 }
 
 /// Generates and sends audio-derived haptics waveforms for every active peer after input

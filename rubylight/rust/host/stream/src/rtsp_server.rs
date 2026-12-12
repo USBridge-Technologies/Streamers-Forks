@@ -256,7 +256,10 @@ async fn connection(
                     let flags = h.codecs.load(std::sync::atomic::Ordering::Acquire);
                     let config = crate::stream::effective_config(&h, &launch)?;
                     let encryption_mode = crate::network::encryption_mode(&config, peer);
-                    let input_capabilities = butterpollo_win_io::input::capabilities(&config);
+                    let mut input_capabilities = butterpollo_win_io::input::capabilities(&config);
+                    if crate::usbridge::raw_hid_offered() {
+                        input_capabilities |= crate::usbridge::SS_FF_USBRIDGE_RAW_HID;
+                    }
                     if config.boolean("mouse", true)
                         && config.boolean("native_pen_touch", true)
                         && input_capabilities & 1 == 0

@@ -25,6 +25,10 @@ pub struct Args {
     pub bind: Option<IpAddr>,
     #[arg(long)]
     pub web_bind: Option<IpAddr>,
+    /// Print `usbridge-bridge 1` and exit, so the USBridge agent knows this binary
+    /// forwards USB/HID/gamepad/keyboard to the USB broker.
+    #[arg(long)]
+    pub usbridge_bridge: bool,
     #[arg(long)]
     pub diagnostics: bool,
     #[arg(long)]
@@ -111,6 +115,10 @@ pub struct Args {
 pub fn run() -> Result<()> {
     butterpollo_win_graphics::capture::enable_dpi_awareness();
     let args = Args::parse();
+    if args.usbridge_bridge {
+        println!("{}", butterpollo_stream::usbridge::PROBE_LINE);
+        return Ok(());
+    }
     if args.crash_reporter {
         return butterpollo_win_io::crash::reporter();
     }
