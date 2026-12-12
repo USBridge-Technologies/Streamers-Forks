@@ -2,10 +2,12 @@
 name: Rubylight Build
 
 # Called by release-all.yml. Builds the Rubylight fork in rubylight/
-# (RamazanKara/Rubylight) for Windows x64 (host, service, virtual display
-# and gamepad drivers, web console, portable zip and setup installer).
-# Rubylight is Windows-only. When `tag` is non-empty, all .exe/.dll binaries
-# and the setup installer are Authenticode-signed via .github/actions/windows-sign.
+# (RamazanKara/Rubylight) for Windows x64 (host, web console, portable zip
+# and setup installer). Virtual display, gamepad, and USB/IP are handled by
+# USBridge Agent (MttVDD + usb-broker), so Rubylight's WDK/usbip drivers
+# are excluded.
+# Rubylight is Windows-only. When `tag` is non-empty, butterpollo.exe
+# is Authenticode-signed via .github/actions/windows-sign.
 
 on:
   workflow_call:
@@ -64,14 +66,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup toolchain install "$channel-x86_64-pc-windows-msvc" --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-      - name: Windows Driver Kit
-        run: |
-          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-          $ready = { (Test-Path "$kits\Lib\*\um\x64\iddcx\*\IddCxStub.lib") -and (Test-Path "$kits\Lib\*\um\x64\VhfUm.lib") -and (Test-Path "$kits\bin\*\x86\Inf2Cat.exe") -and (Test-Path "$kits\bin\*\x64\stampinf.exe") }
-          if (& $ready) { Get-ChildItem "$kits\Lib\*\um\x64\iddcx" -Directory | ForEach-Object FullName; exit 0 }
-          winget install --id Microsoft.WindowsWDK.10.0.26100 --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-          if (!(& $ready)) { throw 'The Windows Driver Kit is still missing after installing it' }
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

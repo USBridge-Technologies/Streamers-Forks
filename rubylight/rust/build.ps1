@@ -186,33 +186,6 @@ $runTests = !$SkipTests -and $Stage -in 'All', 'Test'
 $runLint = !$SkipTests -and $Stage -in 'All', 'Lint'
 $runBuild = $Stage -in 'All', 'Build'
 if ($Package -and !$runBuild) { throw "-Package needs the Build stage, not $Stage" }
-# Only the package carries the drivers.
-function Expand-VibepolloDrivers([string]$Version, [string]$Hash) {
-    $expanded = Join-Path $Dependencies "vibepollo-$Version-msi"
-    $drivers = Join-Path $expanded 'Apollo\drivers'
-    $stamp = Join-Path $expanded '.source-sha256'
-    if ((Test-Path -LiteralPath $stamp) -and
-        (Test-Path -LiteralPath (Join-Path $drivers 'sunshine\nefconc.exe')) -and
-        ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $Hash)) {
-        return $drivers
-    }
-    $setup = Join-Path $Dependencies "VibepolloSetup-v$Version.exe"
-    Get-PinnedArchive "https://github.com/Nonary/Vibepollo/releases/download/$Version/VibepolloSetup-v$Version.exe" $setup $Hash
-    $msi = Join-Path $Dependencies "vibepollo-$Version-payload.msi"
-    $resource = [Reflection.Assembly]::LoadFile($setup).GetManifestResourceStream('Payload.msi')
-    $file = [IO.File]::Create($msi)
-    try { $resource.CopyTo($file) } finally { $file.Dispose(); $resource.Dispose() }
-    if (Test-Path -LiteralPath $expanded) { Remove-Item -LiteralPath $expanded -Recurse -Force }
-    $process = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$expanded`"" -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "Extracting the Vibepollo $Version driver packages failed with $($process.ExitCode)" }
-    Set-Content -LiteralPath $stamp -Value $Hash -Encoding ascii
-    $drivers
-}
-if ($FetchDependencies -and !$DriverRoot -and $runBuild) {
-    # nefconc.exe and the Playnite plugin from Vibepollo 2.0.0. Rubylight's own
-    # virtual display and virtual gamepad drivers are built from source below.
-    $DriverRoot = Expand-VibepolloDrivers '2.0.0' '7b3500ec0c774644ce5a435a48f61c046c48494d0f18b67afa0b3561931794b7'
-}
 if (!$PyrowaveRoot) { throw 'Provide the PyroWave SDK path, or use -FetchDependencies' }
 $pyrowaveInfo = Join-Path $PyrowaveRoot 'share\pyrowave-shared\build-info.txt'
 if (!(Test-Path -LiteralPath $pyrowaveInfo)) { throw 'PyroWave SDK build-info.txt is missing; rebuild using -FetchDependencies' }
@@ -251,15 +224,11 @@ try {
     # dependency's whole workspace), which keeps its own formatting.
     & cargo $toolchain fmt -- --check
     Assert-NativeExit 'Rust formatting'
-    # The service and driver workspaces keep their own manifests.
+    # The service workspace keeps its own manifest.
     $serviceManifest = Join-Path $repo 'rust\service\Cargo.toml'
     & cargo $toolchain fmt --manifest-path $serviceManifest -- --check
     Assert-NativeExit 'Service formatting'
-    $vgamepadManifest = Join-Path $repo 'rust\drivers\rubylight-vgamepad\Cargo.toml'
-    & cargo $toolchain fmt --manifest-path $vgamepadManifest -- --check
-    Assert-NativeExit 'Virtual gamepad driver formatting'
     if ($runTests) {
-        & (Join-Path $repo 'rust\drivers\usbip\test_usbip.ps1')
         $useNextest = ($env:RUBYLIGHT_NO_NEXTEST -ne '1') -and (Get-Command cargo-nextest -ErrorAction SilentlyContinue)
         $nextestConfig = Join-Path $repo '.config\nextest.toml'
         if ($useNextest) {
@@ -386,51 +355,7 @@ try {
             $source = Join-Path "$MsysRoot\ucrt64\share\licenses" $library
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination "$distribution\licenses\$library" -Recurse -Force }
         }
-        New-Item -ItemType Directory -Path "$distribution\drivers" -Force | Out-Null
-        if ($DriverRoot) {
-            # The Playnite plugin from the Vibepollo 2.0.0 tools extract; the host installs it into Playnite.
-            $playnitePlugin = Join-Path (Split-Path -Parent $DriverRoot) 'plugins\playnite\SunshinePlaynite'
-            if (Test-Path -LiteralPath $playnitePlugin) {
-                New-Item -ItemType Directory -Path "$distribution\plugins\playnite" -Force | Out-Null
-                Copy-Item -LiteralPath $playnitePlugin -Destination "$distribution\plugins\playnite\SunshinePlaynite" -Recurse -Force
-            }
-            @(
-                'Playnite plugin (plugins\playnite): Sunshine Playnite Connector from the Vibepollo 2.0.0 release (GPL-3.0).',
-                'nefconc.exe: https://github.com/nefarius/nefcon by Nefarius Software Solutions.'
-            ) | Set-Content -LiteralPath "$distribution\licenses\drivers.txt" -Encoding utf8
-        }
-        # Rubylight's own display and virtual gamepad drivers, unsigned: setup
-        # installs each with its install-local.ps1 (signing the catalog on the
-        # user's PC), and removes earlier drivers once each new device runs. A
-        # signed release replaces both catalogs with SignPath's / Certum's
-        # (rust/release/sign-artifacts.ps1), which install-local.ps1 then keeps.
-        $release = (Select-String -LiteralPath (Join-Path $repo 'Cargo.toml') -Pattern '^version = "(\d+)\.(\d+)\.(\d+)').Matches[0].Groups
-        $hour = [int]((Get-Date).ToUniversalTime() - [datetime]'2026-01-01').TotalHours
-        $driverVersion = "$($release[1].Value).$($release[2].Value).$($release[3].Value).$hour"
-        if (!$DriverRoot) { throw 'The drivers need nefconc.exe: pass -DriverRoot or -FetchDependencies' }
-        $vdisplay = Join-Path $repo 'rust\drivers\rubylight-vdisplay'
-        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $vdisplay 'build-package.ps1') -Version $driverVersion
-        Assert-NativeExit 'Display driver build'
-        $displayDriver = Join-Path $distribution 'drivers\rubylight-display'
-        New-Item -ItemType Directory -Path $displayDriver -Force | Out-Null
-        Copy-Item -Path (Join-Path $vdisplay 'target\package\*') -Destination $displayDriver
-        Copy-Item -LiteralPath (Join-Path $vdisplay 'install-local.ps1') -Destination $displayDriver
-        Copy-Item -LiteralPath (Join-Path $DriverRoot 'sunshine\nefconc.exe') -Destination $displayDriver
-        Copy-Item -LiteralPath (Join-Path $vdisplay 'LICENSE-MIT') -Destination "$distribution\licenses\rubylight-display-MIT.txt"
-        $vgamepad = Join-Path $repo 'rust\drivers\rubylight-vgamepad'
-        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $vgamepad 'build-package.ps1') -Version $driverVersion
-        Assert-NativeExit 'Virtual gamepad driver build'
-        $gamepadDriver = Join-Path $distribution 'drivers\rubylight-gamepad'
-        New-Item -ItemType Directory -Path $gamepadDriver -Force | Out-Null
-        Copy-Item -Path (Join-Path $vgamepad 'target\package\*') -Destination $gamepadDriver
-        Copy-Item -LiteralPath (Join-Path $vgamepad 'install-local.ps1') -Destination $gamepadDriver
-        Copy-Item -LiteralPath (Join-Path $DriverRoot 'sunshine\nefconc.exe') -Destination $gamepadDriver
-        Copy-Item -LiteralPath (Join-Path $vgamepad 'LICENSE-MIT') -Destination "$distribution\licenses\rubylight-gamepad-MIT.txt"
-        # The shared USB/IP installer is carried offline in both packages.
-        # Bundling validates the original release without running it.
-        & (Join-Path $repo 'rust\drivers\usbip\bundle.ps1') -Cache $Dependencies `
-            -Destination (Join-Path $distribution 'drivers\usbip')
-        Copy-Item -LiteralPath (Join-Path $repo 'rust\drivers\usbip\LICENSE.txt') -Destination "$distribution\licenses\usbip-win2.txt"
+        # Virtual display, gamepad, and USB/IP drivers are omitted from USBridge builds.
         $metadata = & cargo $toolchain metadata --format-version 1 --locked
         Assert-NativeExit 'Dependency manifest'
         $serviceMetadata = & cargo $toolchain metadata --format-version 1 --locked --manifest-path $serviceManifest
