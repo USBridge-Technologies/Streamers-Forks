@@ -1,25 +1,27 @@
-//! Per-seat RDP, quality-gate, and host lifecycle supervision: the OS side.
+//! Runs each Windows seat: its RDP session, its quality gate and its host. This is the OS side.
 //!
-//! Each seat has one [`Runtime`]: its [`State`], a condition variable and a worker.
-//! There is no process-global seat singleton. The worker probes what the state names,
-//! feeds [`State::step`] and performs the actions it answers; `start` and `stop` feed
-//! their requests into the same state and wait on it. The lifecycle, with every timeout
-//! and the retry rule, is `step.rs`.
+//! Each seat has one [`Runtime`]: its [`State`], a condition variable and a worker thread. No
+//! seat state is global to the process. The worker probes whatever the state names, feeds the
+//! result to [`State::step`] and performs the actions that come back. `start` and `stop` feed
+//! their requests into the same state and wait on it. `step.rs` holds the lifecycle, with every
+//! timeout and the retry rule.
 //!
-//! Start blocks until the keeper's session is active, the same-session SDR quality gate
-//! has passed and the host holds both ports. A cycle that ends closes the keeper's job
-//! and logs off the account's session. Explicit stop is idempotent and waits for
-//! that teardown to finish. A service that died leaves the sessions of children that broke
-//! away from the job; the first look at each seat logs them off: all of a made account's, and
-//! of an adopted account only the session its cycle marked. Any other session of an adopted
-//! account is its person's: a start refuses one, nothing logs it off.
+//! - **Start** blocks until the keeper's session is active, the SDR quality gate has passed in
+//!   that same session, and the host holds both ports.
+//! - **A cycle that ends** closes the keeper's job and logs off the account's session.
+//! - **Stop** can be repeated, and waits for that teardown to finish.
+//! - **After the service died**, children that broke away from the job leave their sessions
+//!   behind. The first look at each seat logs those off: every session of a made account, and of
+//!   an adopted account only the session its cycle marked. Any other session of an adopted
+//!   account belongs to its person. A start refuses while one exists, and nothing logs it off.
 
+use super::lent::Lent;
+use super::step::{
+    marked_session, session_mark, Action, Look, Observation, Probe, State, START_TIMEOUT,
+};
 use crate::bootstrap::RdpBootstrap;
 use crate::model::{RuntimeStatus, Seat};
 use crate::persistence::SecretRoot;
-use crate::seat_step::{
-    marked_session, session_mark, Action, Look, Observation, Probe, State, START_TIMEOUT,
-};
 use crate::windows::accounts::{self, AccountManager};
 use crate::windows::process::{self, ChildProcess, Job};
 use crate::windows::rdp;
@@ -45,6 +47,8 @@ pub(super) struct Supervisor {
     runtimes: Arc<Mutex<HashMap<String, Arc<Runtime>>>>,
     /// The seats whose account [`Self::sweep_leftovers`] has looked at.
     swept: Arc<Mutex<HashSet<String>>>,
+    /// Told each seat's session as its cycle enters and leaves it.
+    pads: Arc<Lent>,
 }
 
 struct Runtime {
@@ -93,13 +97,19 @@ impl Runtime {
 }
 
 impl Supervisor {
-    pub(super) fn new(root: SecretRoot, accounts: AccountManager, host_path: PathBuf) -> Self {
+    pub(super) fn new(
+        root: SecretRoot,
+        accounts: AccountManager,
+        host_path: PathBuf,
+        pads: Arc<Lent>,
+    ) -> Self {
         Self {
             root,
             accounts,
             host_path,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             swept: Arc::new(Mutex::new(HashSet::new())),
+            pads,
         }
     }
 
@@ -144,7 +154,9 @@ impl Supervisor {
         // supervisor that died, whose host holds the ports. Any other adopted session is its
         // person's.
         let orphans = logoff_owned(&self.root, &self.accounts, seat, false)?;
-        if seat.adopted_sid.is_some() && wts::has_session_besides(&seat.account, &orphans)? {
+        if !seat.kind.supervisor_owns_account()
+            && wts::has_session_besides(&seat.account, &orphans)?
+        {
             return Err(accounts::signed_in(&seat.account));
         }
         ensure_ports_free(seat)?;
@@ -164,6 +176,7 @@ impl Supervisor {
             accounts: self.accounts.clone(),
             host_path: self.host_path.clone(),
             seat: seat.clone(),
+            pads: Arc::clone(&self.pads),
             keeper: None,
             session: None,
             launch: None,
@@ -374,7 +387,7 @@ fn logoff_owned(
     seat: &Seat,
     cycle: bool,
 ) -> WinResult<Vec<u32>> {
-    let ids = if seat.adopted_sid.is_some() && !cycle {
+    let ids = if !seat.kind.supervisor_owns_account() && !cycle {
         let mark = host_root(root, seat)?
             .read_current(SESSION_MARK, 128)
             .map_err(|error| io_error("seat_mark", "read the seat's session mark", error))?
@@ -410,8 +423,10 @@ fn host_root(root: &SecretRoot, seat: &Seat) -> WinResult<SecretRoot> {
 /// One seat's loop: probe what the state names, step, perform what it answers.
 fn run_worker(runtime: &Runtime, rig: Rig) {
     let _finished = MarkFinished(runtime);
-    // Declared after the guard, so a panic drops the rig's children before the runtime reads
-    // finished.
+    // A worker that leaves without ending its cycle, by a panic too, still parks its pads.
+    let _parked = ParkPads(Arc::clone(&rig.pads), rig.seat.id.to_string());
+    // Declared after the guards, so a panic drops the rig's children before the pads park and
+    // the runtime reads finished.
     let mut rig = rig;
     loop {
         let look = runtime.lock().look();
@@ -443,13 +458,23 @@ impl Drop for MarkFinished<'_> {
     }
 }
 
-/// What a seat's worker holds from the OS. Which of them are live follows from the
-/// state's phase; nothing here is read to decide what the seat does next.
+/// Parks a seat's lent pads when its worker leaves.
+struct ParkPads(Arc<Lent>, String);
+
+impl Drop for ParkPads {
+    fn drop(&mut self) {
+        self.0.seat_session(&self.1, None);
+    }
+}
+
+/// What a seat's worker holds from the OS. The state's phase says which of them are live; the
+/// rig only probes them and performs, and the state decides what comes next.
 struct Rig {
     root: SecretRoot,
     accounts: AccountManager,
     host_path: PathBuf,
     seat: Seat,
+    pads: Arc<Lent>,
     /// The keeper, then the job that contains it and the session children: they drop in that
     /// order.
     keeper: Option<(ChildProcess, Job)>,
@@ -552,8 +577,7 @@ impl Rig {
     }
 
     fn start_keeper(&mut self) -> WinResult<()> {
-        let pin = rdp::load_pin(&self.root)?;
-        rdp::require_live(&self.host_path, pin)?;
+        let pin = rdp::require_live(&self.root, &self.host_path, rdp::load_pin(&self.root)?)?;
         let credential = self.accounts.credential_for_start(&self.seat)?;
         let host_root = host_root(&self.root, &self.seat)?;
         let bootstrap = RdpBootstrap::new(
@@ -576,6 +600,8 @@ impl Rig {
     fn enter_session(&mut self, id: u32) -> WinResult<()> {
         self.session = Some(id);
         let seat = &self.seat;
+        // The seat's lent pads go live before anything of the seat's starts in the session.
+        self.pads.seat_session(seat.id.as_str(), Some(id));
         let host_root = host_root(&self.root, seat)?;
         // A service that dies leaves this session behind: the mark tells the next start it is ours.
         let marked = wts::logon_time(id).and_then(|time| {
@@ -589,7 +615,8 @@ impl Rig {
         }
         // The profile exists once the session does. A first copy runs beside the start; the seat's
         // Steam titles start once it lands, and its launchers are pointed at it then.
-        super::steam::ensure_copy(id, &seat.account, seat.id.as_str());
+        let share = seat.kind.supervisor_owns_account();
+        super::steam::ensure_copy(id, &seat.account, seat.id.as_str(), share);
         let steam = super::steam::box_install().and(super::steam::seat_exe(&seat.account));
         let temp_root = self
             .root
@@ -758,10 +785,11 @@ impl Rig {
         Ok(())
     }
 
-    /// End the cycle in this order: the host and the gate, the keeper and its job, then
-    /// the account's session. A session child ends when its handle drops. The session is found
-    /// by account: Windows reuses the id this cycle recorded. A cycle that started no keeper
-    /// signed no session in.
+    /// End the cycle in this order: the host and the gate, the keeper and its job, the
+    /// account's session, then the seat's lent pads, parked. A session child ends when its
+    /// handle drops. The session is found by account: Windows reuses the id this cycle
+    /// recorded, which is why a pad never keeps a dead session's tag. A cycle that started no
+    /// keeper signed no session in.
     fn end_cycle(&mut self) {
         self.host = None;
         if let (Some(gate), Some(launch)) = (self.gate.take(), &self.launch) {
@@ -775,6 +803,7 @@ impl Rig {
         if let Err(error) = logoff_owned(&self.root, &self.accounts, &self.seat, signed_in) {
             tracing::warn!(seat = %self.seat.id, %error, "seat session not logged off");
         }
+        self.pads.seat_session(self.seat.id.as_str(), None);
     }
 }
 
@@ -812,7 +841,7 @@ fn check_ports_free(seat: &Seat) -> WinResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SeatId;
+    use crate::model::{RowKind, SeatId};
     use crate::windows::credentials::CredentialStore;
     use crate::windows::util;
     use std::path::Path;
@@ -827,13 +856,10 @@ mod tests {
             mgmt_port: 47995,
             autostart: false,
             runtime: RuntimeStatus::stopped(),
-            owner: false,
-            owner_uid: None,
+            kind: RowKind::made(),
             fingerprint: None,
-            adopted_sid: None,
-            adopted_uid: None,
-            rdp_granted: false,
-            console_deny_kept: false,
+            pq_fingerprint: None,
+            lent: Vec::new(),
         }
     }
 
@@ -844,6 +870,7 @@ mod tests {
             root,
             accounts,
             PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+            Arc::default(),
         )
     }
 
@@ -904,7 +931,7 @@ mod tests {
         assert_eq!(refused.code, "account_not_owned");
         assert!(supervisor.stop(&seat("pfs-absent")).is_ok());
         let adopted = Seat {
-            adopted_sid: Some("S-1-5-21-1-2-3-1001".into()),
+            kind: RowKind::windows_person("S-1-5-21-1-2-3-1001".into()),
             ..seat(&name)
         };
         assert!(supervisor.stop(&adopted).is_ok());

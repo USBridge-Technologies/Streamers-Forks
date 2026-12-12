@@ -1,18 +1,19 @@
+import { Link } from "@tanstack/react-router";
 import {
 	Check,
+	ChevronRight,
 	Clipboard,
 	Gamepad2,
-	ImageUp,
+	LineChart,
 	Loader2,
 	MonitorPlay,
-	Volume2,
-	VolumeX,
 	XCircle,
 	ZapOff,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { type FC, type ReactNode, useState } from "react";
 import type { ActiveGame } from "@/api/gen/model/activeGame";
+import type { CaptureMeta } from "@/api/gen/model/captureMeta";
 import type { SessionInfo } from "@/api/gen/model/sessionInfo";
 import type { SessionRow } from "@/api/gen/model/sessionRow";
 import type { SessionSummary } from "@/api/gen/model/sessionSummary";
@@ -21,7 +22,7 @@ import { type AvatarProfile, ProfileAvatar } from "@/components/profile-avatar";
 import { ROW } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { RowActions } from "@/components/ui/menu";
+import { MenuChoice, MenuItem, RowMenu } from "@/components/ui/menu";
 import {
 	fmtAgo,
 	fmtClockDuration,
@@ -29,6 +30,7 @@ import {
 	fmtNumber,
 	fmtSpan,
 } from "@/lib/format";
+import { hostText } from "@/lib/host-messages";
 import { m } from "@/paraglide/messages";
 import { levelLabel } from "@/sections/Devices/access";
 
@@ -48,7 +50,11 @@ const Cover: FC<{ art?: string }> = ({ art }) => (
 	</div>
 );
 
-/** The row frame: who, what, the facts line, then its actions. Rows rise in one after another. */
+/**
+ * The row frame: who, what, the facts line, then its actions; the folded details under them, at
+ * the row's width. From `md` the actions drop below text that would get under 16rem. Rows rise in
+ * one after another.
+ */
 const Frame: FC<{
 	lead: ReactNode;
 	title: ReactNode;
@@ -58,15 +64,19 @@ const Frame: FC<{
 }> = ({ lead, title, facts, details, actions }) => (
 	<motion.li
 		variants={ROW}
-		className="flex items-center gap-3 py-3 first:pt-0 last:pb-0"
+		className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 py-3 first:pt-0 last:pb-0"
 	>
-		<div className="flex w-10 shrink-0 items-center justify-center">{lead}</div>
-		<div className="min-w-0 flex-1">
-			<div className="flex flex-wrap items-center gap-x-2 gap-y-1">{title}</div>
-			<p className="mt-0.5 text-xs text-muted-foreground">{facts}</p>
-			{details}
+		<div className="flex w-10 items-center justify-center">{lead}</div>
+		<div className="flex items-center gap-x-3 gap-y-2 md:flex-wrap">
+			<div className="min-w-0 flex-1 md:basis-64">
+				<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+					{title}
+				</div>
+				<p className="mt-0.5 text-xs text-muted-foreground">{facts}</p>
+			</div>
+			<div className="ml-auto flex shrink-0 items-center gap-1">{actions}</div>
 		</div>
-		<div className="flex shrink-0 items-center gap-1">{actions}</div>
+		{details && <div className="col-start-2">{details}</div>}
 	</motion.li>
 );
 
@@ -99,13 +109,18 @@ const Field: FC<{ label: string; value: string }> = ({ label, value }) => (
 	</div>
 );
 
-/** The numbers behind a row, folded: a fact is a line in a disclosure (R4). */
+/**
+ * The numbers behind a row, folded: a fact is a line in a disclosure (R4). Its content is a size
+ * container, so a grid inside picks its columns from the room it has. The chevron matches the
+ * console's other disclosures.
+ */
 const Details: FC<{ children: ReactNode }> = ({ children }) => (
 	<details className="group mt-1">
-		<summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+		<summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-xs text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+			<ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
 			{m.common_details()}
 		</summary>
-		<div className="mt-2">{children}</div>
+		<div className="@container mt-2">{children}</div>
 	</details>
 );
 
@@ -145,25 +160,36 @@ function streamFields(stream: StreamInfo, info?: SessionInfo | null) {
 
 /** No pick: the slot is whichever comes free. Not a slot number, so it cannot collide with one. */
 const AUTO_PLAYER = "auto";
+/** Prefix of a share pick's value: `share:0` joins Player 1's controller. */
+const SHARE_PLAYER = "share:";
+
+/** The Player choice's value for a row: a share, a pick, or the first-free claim. */
+function playerValue(row: SessionRow): string {
+	if (row.shared_pad_slot != null)
+		return `${SHARE_PLAYER}${row.shared_pad_slot}`;
+	return row.preferred_pad_slot?.toString() ?? AUTO_PLAYER;
+}
 
 export interface SessionActions {
 	onStop: (row: SessionRow) => void;
-	onIdr: (row: SessionRow) => void;
 	onMute: (row: SessionRow, muted: boolean) => void;
 	onAccess: (row: SessionRow, level: string) => void;
-	/** `null` hands the session back to the host's first-free claim. */
-	onPlayer: (row: SessionRow, slot: number | null) => void;
+	/** `null` hands the session back to the host's first-free claim. `share` joins that
+	 * slot's controller instead of taking it. */
+	onPlayer: (row: SessionRow, slot: number | null, share: boolean) => void;
 	busy: boolean;
 }
 
 /**
  * A live session. `stream` is set only on the row the host reports numbers for. A seat's row
- * says so (`seat`), and its primary action ends the seat's session (`endLabel`). A session on
- * another's screen says so beside its mode (`join`). Its folded facts name the link rate every frame is paced at, the wake shape while it is on, and where
- * the last minute's lost shards fell in their frames (`link`, absent in the first minute).
+ * says so (`seat`), and its primary action ends the seat's session (`end`). A session on
+ * another's screen says so beside its mode (`join`). Its folded facts name the link rate every
+ * frame is paced at, the wake shape while it is on, and where the last minute's lost shards
+ * fell in their frames (`link`, absent in the first minute).
  *
- * Mute and the player slot ride native-only lanes; access is ungoverned on the compat plane, so
- * none of the three is offered there.
+ * The row shows End and one ⋯ menu: mute, access and player. Their current values are badges
+ * beside the title. Mute and the player slot ride native-only lanes: GameStream has no message
+ * for them, so neither is offered there.
  */
 export const SessionRowView: FC<
 	SessionActions & {
@@ -191,7 +217,6 @@ export const SessionRowView: FC<
 	end,
 	art,
 	onStop,
-	onIdr,
 	onMute,
 	onAccess,
 	onPlayer,
@@ -255,6 +280,11 @@ export const SessionRowView: FC<
 						<Who profile={profile} device={row.client_name || row.client} />
 					)}
 					{row.muted && <Badge variant="secondary">{m.sessions_muted()}</Badge>}
+					{(row.access_level === "controller" ||
+						row.access_level === "view" ||
+						row.access_level === "custom") && (
+						<Badge variant="secondary">{levelLabel(row.access_level)}</Badge>
+					)}
 					{row.pads.map((slot) => (
 						<Badge key={slot} variant="outline" className="tabular-nums">
 							<Gamepad2 className="size-3" />
@@ -268,7 +298,7 @@ export const SessionRowView: FC<
 				<Details>
 					<p className="text-xs text-muted-foreground">{more.join(" · ")}</p>
 					{stream && (
-						<dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
+						<dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-3 break-words @lg:grid-cols-4">
 							{streamFields(stream, info).map(([label, value]) => (
 								<Field key={label} label={label} value={value} />
 							))}
@@ -278,62 +308,6 @@ export const SessionRowView: FC<
 			}
 			actions={
 				<>
-					<RowActions
-						disabled={!perSession}
-						labelsFrom="xl"
-						actions={[
-							{
-								label: m.action_request_idr(),
-								icon: <ImageUp />,
-								disabled: busy,
-								onSelect: () => onIdr(row),
-							},
-							nativeLanes && {
-								label: row.muted ? m.action_unmute() : m.action_mute(),
-								icon: row.muted ? <Volume2 /> : <VolumeX />,
-								disabled: busy,
-								onSelect: () => onMute(row, !row.muted),
-							},
-							row.access_level && {
-								kind: "choice",
-								label: m.access_level_label(),
-								value: row.access_level,
-								disabled: busy,
-								onChange: (level) => onAccess(row, level),
-								options: [
-									{ value: "full", label: m.access_level_full() },
-									{ value: "controller", label: m.access_level_controller() },
-									{ value: "view", label: m.access_level_view() },
-									// Only while the live mask is one the three presets cannot name.
-									...(row.access_level === "custom"
-										? [
-												{
-													value: "custom",
-													label: levelLabel("custom"),
-													disabled: true,
-												},
-											]
-										: []),
-								],
-							},
-							// Four, not the host's sixteen slots: local co-op seats four.
-							nativeLanes && {
-								kind: "choice",
-								label: m.sessions_player(),
-								value: row.preferred_pad_slot?.toString() ?? AUTO_PLAYER,
-								disabled: busy,
-								onChange: (v) =>
-									onPlayer(row, v === AUTO_PLAYER ? null : Number(v)),
-								options: [
-									{ value: AUTO_PLAYER, label: m.sessions_player_auto() },
-									...[0, 1, 2, 3].map((slot) => ({
-										value: slot.toString(),
-										label: m.sessions_player_n({ n: slot + 1 }),
-									})),
-								],
-							},
-						]}
-					/>
 					<Button
 						variant="destructive"
 						size="sm"
@@ -343,15 +317,82 @@ export const SessionRowView: FC<
 						<ZapOff className="size-3.5" />
 						<Label>{end ? end.label : m.action_stop_session()}</Label>
 					</Button>
+					{perSession && (nativeLanes || row.access_level) && (
+						<RowMenu label={m.common_more_actions()} disabled={busy}>
+							{nativeLanes && (
+								<MenuItem onSelect={() => onMute(row, !row.muted)}>
+									{row.muted ? m.action_unmute() : m.action_mute()}
+								</MenuItem>
+							)}
+							{row.access_level && (
+								<MenuChoice
+									label={m.access_level_label()}
+									value={row.access_level}
+									onChange={(level) => onAccess(row, level)}
+									options={[
+										{ value: "full", label: m.grant_level_full() },
+										{ value: "controller", label: m.grant_level_controller() },
+										{ value: "view", label: m.grant_level_view() },
+										// Only while the live mask is one the three presets cannot name.
+										...(row.access_level === "custom"
+											? [
+													{
+														value: "custom",
+														label: levelLabel("custom"),
+														disabled: true,
+													},
+												]
+											: []),
+									]}
+								/>
+							)}
+							{/* Four, not the host's sixteen slots: local co-op seats four. */}
+							{nativeLanes && (
+								<MenuChoice
+									label={m.sessions_player()}
+									value={playerValue(row)}
+									onChange={(v) => {
+										const share = v.startsWith(SHARE_PLAYER);
+										const slot = share ? v.slice(SHARE_PLAYER.length) : v;
+										onPlayer(
+											row,
+											slot === AUTO_PLAYER ? null : Number(slot),
+											share,
+										);
+									}}
+									options={[
+										{ value: AUTO_PLAYER, label: m.sessions_player_auto() },
+										...[0, 1, 2, 3].map((slot) => ({
+											value: slot.toString(),
+											label: m.sessions_player_n({ n: slot + 1 }),
+										})),
+										...[0, 1, 2, 3].map((slot) => ({
+											value: `${SHARE_PLAYER}${slot}`,
+											label: m.sessions_player_share_n({ n: slot + 1 }),
+										})),
+									]}
+								/>
+							)}
+						</RowMenu>
+					)}
 				</>
 			}
 		/>
 	);
 };
 
+/** Why a `local` launch died when the host says, else where the game runs. */
+const localFacts = (game: ActiveGame): string =>
+	(game.outcome &&
+		hostText(game.outcome.code, game.outcome.params, undefined)) ||
+	m.games_plane_local();
+
 /**
  * A game no listed session streams: waiting for its client (`grace`, on a countdown that costs
- * unsaved progress), left running (`detached`), or one the host can't track.
+ * unsaved progress), left running (`detached`), one the host can't track, or one the host runs on
+ * its own screen (`local`). A `local` row's `client` is a key, not a device, so it is never shown;
+ * its End is offered only while the host can still end it, and its facts line is the reason a
+ * launch died when the host gives one.
  */
 export const GameRowView: FC<{
 	game: ActiveGame;
@@ -360,6 +401,7 @@ export const GameRowView: FC<{
 	isEnding: boolean;
 }> = ({ game, art, onEnd, isEnding }) => {
 	const waiting = game.state === "grace";
+	const local = game.plane === "local";
 	return (
 		<Frame
 			lead={<Cover art={art} />}
@@ -380,20 +422,24 @@ export const GameRowView: FC<{
 						? m.games_untracked_note()
 						: game.state === "detached"
 							? m.games_detached_note()
-							: [game.client, game.plane === "gamestream" ? "GameStream" : ""]
-									.filter(Boolean)
-									.join(" · ")
+							: local
+								? localFacts(game)
+								: [game.client, game.plane === "gamestream" ? "GameStream" : ""]
+										.filter(Boolean)
+										.join(" · ")
 			}
 			actions={
-				<Button
-					variant={waiting ? "destructive" : "outline"}
-					size="sm"
-					disabled={isEnding}
-					onClick={onEnd}
-				>
-					<XCircle className="size-3.5" />
-					<Label>{m.games_end_now()}</Label>
-				</Button>
+				(!local || game.endable) && (
+					<Button
+						variant={waiting ? "destructive" : "outline"}
+						size="sm"
+						disabled={isEnding}
+						onClick={onEnd}
+					>
+						<XCircle className="size-3.5" />
+						<Label>{m.games_end_now()}</Label>
+					</Button>
+				)
 			}
 		/>
 	);
@@ -462,12 +508,41 @@ function endedLabel(s: SessionSummary): string {
 }
 
 /**
- * One past session: the device, how long, when; its numbers fold under it. Copy hands over the
- * API's own answer, so what is pasted into an issue is what the host said.
+ * The performance recording a past session left: one from the same device that started within
+ * the session, the closest to its start. Ten seconds of slack, as the recorder arms a moment
+ * before the session's first frame.
  */
-export const RecentSessionRow: FC<{ session: SessionSummary }> = ({
-	session,
-}) => {
+export function recordingOf(
+	s: SessionSummary,
+	recordings: readonly CaptureMeta[],
+): CaptureMeta | undefined {
+	const from = (s.started_unix - 10) * 1000;
+	const to = (s.started_unix + s.duration_s) * 1000;
+	const start = s.started_unix * 1000;
+	return recordings
+		.filter(
+			(r) =>
+				r.client === s.client &&
+				r.started_unix_ms >= from &&
+				r.started_unix_ms <= to,
+		)
+		.sort(
+			(a, b) =>
+				Math.abs(a.started_unix_ms - start) -
+				Math.abs(b.started_unix_ms - start),
+		)[0];
+}
+
+/**
+ * One past session: the device, how long, when, and its performance recording when it left one;
+ * its numbers fold under it. Copy hands over the API's own answer, so what is pasted into an
+ * issue is what the host said.
+ */
+export const RecentSessionRow: FC<{
+	session: SessionSummary;
+	/** Its recording's id, when it left one. */
+	recording?: string;
+}> = ({ session, recording }) => {
 	const [copied, setCopied] = useState(false);
 	const span = session.bitrate;
 	const facts = [
@@ -509,6 +584,16 @@ export const RecentSessionRow: FC<{ session: SessionSummary }> = ({
 					{fmtAgo(session.started_unix + session.duration_s)} · {session.mode} ·{" "}
 					{session.codec.toUpperCase()}
 				</span>
+				{recording && (
+					<Link
+						to="/diagnostics/performance"
+						search={{ recording }}
+						className="ml-auto inline-flex items-center gap-1 self-center text-xs text-muted-foreground hover:text-foreground"
+					>
+						<LineChart className="size-3.5" />
+						{m.home_session_recording()}
+					</Link>
+				)}
 			</div>
 			<Details>
 				<p className="text-xs text-muted-foreground tabular-nums">
@@ -532,6 +617,7 @@ function stateLabel(state: string): string {
 		case "launching":
 			return m.games_state_launching();
 		case "running":
+		case "window":
 			return m.games_state_running();
 		case "exited":
 			return m.games_state_exited();
@@ -548,7 +634,7 @@ function stateLabel(state: string): string {
 
 /** `untracked` is not an error, so it never wears `grace`'s destructive styling. */
 function stateVariant(state: string): "success" | "secondary" | "outline" {
-	if (state === "running") return "success";
+	if (state === "running" || state === "window") return "success";
 	if (state === "launching") return "secondary";
 	return "outline";
 }

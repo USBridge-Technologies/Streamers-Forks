@@ -14,7 +14,10 @@ interface QueryStateProps {
 	children: ReactNode;
 }
 
-/** Uniform loading/error wrapper for a query-backed view. */
+/**
+ * Uniform loading/error wrapper for a query-backed view. The spinner fades in after 300 ms, so an
+ * answer that comes sooner never flashes it.
+ */
 export function QueryState({
 	isLoading,
 	error,
@@ -26,7 +29,7 @@ export function QueryState({
 		return (
 			<div
 				role="status"
-				className="flex min-h-40 flex-col items-center justify-center gap-3 text-sm text-muted-foreground"
+				className="flex min-h-40 animate-in fade-in fill-mode-both delay-300 duration-300 flex-col items-center justify-center gap-3 text-sm text-muted-foreground"
 			>
 				<Spinner className="size-8" />
 				{m.common_loading()}
@@ -40,8 +43,8 @@ export function QueryState({
 			seat !== null && error instanceof ApiError && error.status === 502;
 		return (
 			// `role="alert"` so the failure is announced. The loading branch above already has
-			// role="status"; without this, a query that resolved into an error swapped one silent
-			// region for another and a screen-reader user was told only that loading had stopped.
+			// role="status"; without this, a query that resolved into an error would swap one silent
+			// region for another and a screen-reader user would be told only that loading had stopped.
 			<div
 				role="alert"
 				className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm"

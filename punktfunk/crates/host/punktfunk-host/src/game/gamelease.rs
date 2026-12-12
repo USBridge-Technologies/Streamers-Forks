@@ -24,24 +24,25 @@ use std::time::{Duration, Instant};
 
 mod exit;
 mod terminate;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use exit::{Presence, Sighting, Verdict};
 pub use terminate::{end_others_for_new_launch, end_previous_launch, terminate};
 
 /// 300 s cold-start budget. A Steam boot plus first-run shader compile can take
 /// that long. A miss leaves the session streaming the launcher, which is valid.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 const START_GRACE: Duration = Duration::from_secs(300);
 /// 1 s poll. Imperceptible against startup/shutdown; a `/proc` sweep stays a
 /// fraction of one core.
 const POLL: Duration = Duration::from_secs(1);
 /// 3 s unseen before exit. A launcher re-exec or mid-game restart is shorter.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 pub(crate) const EXIT_CONFIRM: Duration = Duration::from_secs(3);
-/// 5 s successful child exit = launcher hand-off, never the game. Matches
-/// Apollo's `auto_detach`.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
+/// 5 s successful child exit = launcher hand-off, never the game. Apollo's `auto_detach` uses
+/// the same 5 s for any exit code.
 pub(crate) const SHIM_WINDOW: Duration = Duration::from_secs(5);
+/// 30 s of room in a test's wait for the synced writes a launch and an exit make. A busy disk
+/// takes seconds for each, and such a wait ends as soon as its state arrives.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) const SLOW_DISK: Duration = Duration::from_secs(30);
 /// 10 s after SIGTERM / WM_CLOSE before SIGKILL. Enough to save.
 const TERM_GRACE: Duration = Duration::from_secs(10);
 /// Cap on [`crate::procscan::running_hint`] holding off an exit after every
@@ -51,21 +52,18 @@ const TERM_GRACE: Duration = Duration::from_secs(10);
 /// whatever the hint says. Steam's Windows `Running` flag can stay set after
 /// an unclean exit; an unbounded veto never ends the session. Ending a moment
 /// early (reconnect; `finish` does not kill) is cheaper than ending never.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 const VETO_LIMIT: Duration = Duration::from_secs(30);
 /// 60 s between play-time flushes ([`crate::library::record_run_time`]). A
 /// host crash loses at most this much of the current run.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 const STATS_FLUSH: Duration = Duration::from_secs(60);
 
 /// Spawned child, and whether a group signal is safe for it.
 #[derive(Clone, Copy, Debug)]
 pub struct OwnedChild {
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
     pub pid: u32,
     /// Group leader? `kill(-pid)` hits the group whose id is `pid`. A
     /// non-leader shares the host's group — signal that pid only.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
+    #[cfg_attr(windows, allow(dead_code, reason = "POSIX only"))]
     pub group_leader: bool,
 }
 
@@ -144,7 +142,6 @@ impl GameState {
 
 /// Identity, live state, and enough to end the game. Outlives the session:
 /// held in an `Arc` by the watcher and, after a disconnect, the grace registry.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 pub struct LeaseShared {
     pub game: GameRef,
     pub client: String,
@@ -163,8 +160,8 @@ pub struct LeaseShared {
     spec: DetectSpec,
     /// Process tree recognition may look in ([`LeaseRequest::scope_pid`]).
     scope_pid: Option<u32>,
-    /// Seconds-since-boot at launch: adopt floor. `None` = no uptime clock,
-    /// so only detect signals are used.
+    /// Launch instant on the process-start timeline ([`launch_clock`]): adopt
+    /// floor. `None` = no clock, so only detect signals are used.
     launch_stamp: Option<f64>,
     /// Host-spawned child ([`LeaseKind::Child`]). Cleared once reaped.
     child: Mutex<Option<OwnedChild>>,
@@ -188,13 +185,12 @@ pub struct LeaseShared {
     /// not found the game's yet. A launch hold waits on it past `running`.
     awaiting_window: AtomicBool,
     /// The emulator bindings this launch's prepare wrote, the only ones its exit reverts
-    /// ([`crate::emulators::bindings_of`] at open, just after that prepare).
+    /// ([`LeaseRequest::bindings`]).
     bindings: Option<u64>,
 }
 
 impl LeaseShared {
     /// The profile play time is credited to.
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
     fn profile_id(&self) -> Option<String> {
         self.profile.as_ref().map(|p| p.id.clone())
     }
@@ -223,7 +219,7 @@ impl LeaseShared {
     }
 
     /// Everything this lease's signals match, inside its scope if it has one.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn find_procs(&self, scanner: &crate::procscan::Scanner) -> Vec<crate::procscan::ProcRef> {
         let live = scanner.find(&self.spec, self.launch_stamp);
         match self.scope_pid {
@@ -233,7 +229,7 @@ impl LeaseShared {
     }
 
     /// What the record holds of this launch, still alive. Empty for an unrecorded one.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn recorded(&self) -> Vec<crate::procscan::ProcRef> {
         self.procs.as_ref().map_or_else(Vec::new, |slot| {
             crate::procscan::alive(&slot.lock().unwrap_or_else(|e| e.into_inner()))
@@ -242,7 +238,7 @@ impl LeaseShared {
 
     /// All an [`LeaseKind::Adopted`] lease can end: [`Self::recorded`] and what descends
     /// from it. Empty for every other kind, whose ladders find their own targets.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn adopted_tree(&self) -> Vec<crate::procscan::ProcRef> {
         if !matches!(self.kind, LeaseKind::Adopted) {
             return Vec::new();
@@ -259,13 +255,11 @@ impl LeaseShared {
         self.state.store(s as u8, Ordering::Relaxed);
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
     fn owned_child(&self) -> Option<OwnedChild> {
         *self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// After reap: never signal this pid; the kernel may reuse the number.
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
     fn forget_child(&self) {
         *self.child.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -287,6 +281,12 @@ pub struct GameLease {
 impl GameLease {
     pub fn shared(&self) -> Arc<LeaseShared> {
         self.shared.clone()
+    }
+
+    /// The watcher still runs. One that gave up on a game that never appeared leaves its state
+    /// at `launching`.
+    pub fn watching(&self) -> bool {
+        self.watcher.as_ref().is_some_and(|w| !w.is_finished())
     }
 }
 
@@ -349,7 +349,11 @@ pub struct LeaseRequest {
     /// [`LeaseKind::Untracked`]. Pinned to start time at [`open`]
     /// ([`crate::procscan::Scanner::resolve`]).
     pub spawned: Option<u32>,
-    /// Seconds-since-boot from **before** spawn ([`launch_clock`]): adopt
+    /// When the host started the launch's process. The [`SHIM_WINDOW`] checks and the start
+    /// deadline count from it, so a write between the start and [`open`] does not push them
+    /// back. `None` when this request started nothing: the watcher counts from its own start.
+    pub started_at: Option<Instant>,
+    /// Process-start-timeline seconds from **before** spawn ([`launch_clock`]): adopt
     /// floor, so a copy already open is not this session. `None` disables
     /// the filter. A reconnect inherits it from [`crate::launchreg`].
     pub launch_stamp: Option<f64>,
@@ -365,8 +369,12 @@ pub struct LeaseRequest {
     /// lease never reports `window`, and a launch hold ends at `running`.
     pub window: Option<WindowSource>,
     /// Where to say this launch died on the spot. `None` leaves the finding in
-    /// the log, as it was before the client could be told.
+    /// the log only.
     pub outcome: Option<OutcomeTx>,
+    /// The emulator bindings this launch's own prepare wrote
+    /// ([`crate::launchreg::Claim::bindings`]): its exit reverts those, never another launch's
+    /// of the same title. `None` reverts only bindings no launch owns.
+    pub bindings: Option<u64>,
 }
 
 /// Where the window stage looks, and what it does with the first window it
@@ -380,8 +388,7 @@ pub struct WindowStage {
 
 /// Where the watcher looks for the game's window.
 pub enum WindowSource {
-    /// The compositor's own window list: Hyprland and sway over IPC, KWin over
-    /// `org_kde_plasma_window_management`, GNOME through punktfunk's shell extension. `stage`
+    /// The compositor's own window list ([`crate::vdisplay::list_all_toplevels`]). `stage`
     /// places the first window, where a head is known and the compositor allows it.
     #[cfg(target_os = "linux")]
     Toplevels {
@@ -396,12 +403,12 @@ pub enum WindowSource {
     Desktop,
 }
 
-/// Seconds since boot for adopt-against. Call **before** spawn
-/// ([`LeaseRequest::launch_stamp`]).
+/// Process-start-timeline seconds for adopt-against ([`crate::procscan::launch_stamp`]).
+/// Call **before** spawn ([`LeaseRequest::launch_stamp`]).
 pub fn launch_clock() -> Option<f64> {
-    // Always delegate: `procscan::launch_stamp` is already `None` with no
-    // matcher. A Linux-only gate skipped the Windows floor, and `find(spec,
-    // None)` then adopted a copy the player already had open.
+    // No platform gate: `procscan::launch_stamp` is already `None` with no matcher.
+    // A platform left without its floor runs `find(spec, None)`, which adopts a copy
+    // the player already had open.
     crate::procscan::launch_stamp()
 }
 
@@ -416,7 +423,6 @@ pub type OutcomeTx = tokio::sync::mpsc::UnboundedSender<punktfunk_core::quic::La
 /// Only a *failing* exit inside [`SHIM_WINDOW`] with nothing left to recognize.
 /// A launcher hands off cleanly, and a Proton prefix build never reaches here at
 /// all: its shell exits with success and the scan waits out [`START_GRACE`].
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 fn died_on_the_spot(quick: bool, success: bool, fallback: &LeaseKind) -> bool {
     quick && !success && matches!(fallback, LeaseKind::Untracked)
 }
@@ -425,7 +431,6 @@ fn died_on_the_spot(quick: bool, success: bool, fallback: &LeaseKind) -> bool {
 ///
 /// 127 and 126 are the shell's own "no such command" / "cannot execute"; named,
 /// because a number is not a next move. Anything else gets how long it lasted.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 fn early_exit_message(
     title: &str,
     code: Option<i32>,
@@ -435,17 +440,17 @@ fn early_exit_message(
     let failed = |text: String| LaunchOutcome::new(LaunchOutcomeKind::Failed, &text);
     match code {
         Some(127) => failed(format!(
-            "Couldn't start {title} — this host doesn't have that command."
+            "Couldn't start {title} — the host can't find its launch command"
         ))
         .worded("launch_command_missing", &[("title", title)]),
         Some(126) => failed(format!(
-            "Couldn't start {title} — this host can't run that command."
+            "Couldn't start {title} — the host can't run its launch command"
         ))
         .worded("launch_command_not_runnable", &[("title", title)]),
         _ => {
             let seconds = format!("{secs:.1}");
             failed(format!(
-                "Couldn't start {title} — it closed again after {seconds} s."
+                "Couldn't start {title} — it closed again after {seconds} s"
             ))
             .worded(
                 "launch_closed_at_once",
@@ -457,7 +462,7 @@ fn early_exit_message(
 
 /// Open a lease and start watching. `on_exit` fires **at most once**: game
 /// was seen running, then confirmed gone. Never for never-started, a shim,
-/// or a host-requested end.
+/// or a host-requested end. The launch's clock is [`LeaseRequest::started_at`].
 pub fn open(req: LeaseRequest, on_exit: OnExit) -> GameLease {
     let LeaseRequest {
         game,
@@ -472,12 +477,14 @@ pub fn open(req: LeaseRequest, on_exit: OnExit) -> GameLease {
         launcher,
         child,
         spawned,
+        started_at,
         launch_stamp,
         procs,
         #[cfg(target_os = "linux")]
         workspace,
         window,
         outcome,
+        bindings,
     } = req;
 
     // Pin pid to start time before recycle. Unresolvable is dropped: a bare
@@ -516,7 +523,6 @@ pub fn open(req: LeaseRequest, on_exit: OnExit) -> GameLease {
         group_leader: *leader,
     });
     let child = child.map(|(c, _)| c);
-    let bindings = crate::emulators::bindings_of(game.id.as_deref());
     let shared = Arc::new(LeaseShared {
         game,
         client,
@@ -568,7 +574,7 @@ pub fn open(req: LeaseRequest, on_exit: OnExit) -> GameLease {
     shared
         .awaiting_window
         .store(window.is_some(), Ordering::Relaxed);
-    let watcher = spawn_watcher(shared.clone(), child, procs, on_exit, window);
+    let watcher = spawn_watcher(shared.clone(), child, procs, on_exit, window, started_at);
     if watcher.is_none() {
         shared.awaiting_window.store(false, Ordering::Relaxed);
         // No watcher: Nested still reports Running (gamescope node-death
@@ -588,14 +594,15 @@ pub fn open(req: LeaseRequest, on_exit: OnExit) -> GameLease {
     }
 }
 
-/// Watch thread. No thread for Untracked, Nested-with-empty-spec, or a
-/// platform with no matcher.
+/// Watch thread, counting the launch from `started_at` ([`LeaseRequest::started_at`]). No
+/// thread for Untracked, Nested-with-empty-spec, or a platform with no matcher.
 fn spawn_watcher(
     shared: Arc<LeaseShared>,
     child: Option<std::process::Child>,
     procs: Option<crate::launchreg::LiveProcs>,
     on_exit: OnExit,
     window: Option<WindowSource>,
+    started_at: Option<Instant>,
 ) -> Option<std::thread::JoinHandle<()>> {
     // Untracked: nothing to observe. Nested with a spec: watch the game;
     // node-death misses a Steam launch that nests the resident client.
@@ -607,17 +614,17 @@ fn spawn_watcher(
         reap_later(child, &shared);
         return None;
     }
-    // No matcher (macOS has no launch path): status lease, no poll.
-    #[cfg(not(any(target_os = "linux", windows)))]
+    // No matcher on this platform: status lease, no poll.
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
-        let _ = (child, procs, on_exit, window);
+        let _ = (child, procs, on_exit, window, started_at);
         None
     }
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         std::thread::Builder::new()
             .name("pf1-gamelease".into())
-            .spawn(move || watch(shared, child, procs, on_exit, window))
+            .spawn(move || watch(shared, child, procs, on_exit, window, started_at))
             .ok()
     }
 }
@@ -828,12 +835,10 @@ fn apply_on_window(stage: &WindowStage, win: &crate::vdisplay::Toplevel) {
 }
 
 /// The launch exited on the spot: say so, and un-launch the registry record so
-/// the next attempt starts the title instead of adopting a corpse. That drop is
-/// what turns "needs a host restart" into "press it again".
+/// the next attempt starts the title instead of adopting a corpse.
 ///
 /// Not [`finish`]: nothing ran, so there is no play time to credit and no game
 /// exit to end the session on.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no watcher on macOS"))]
 fn report_early_exit(shared: &LeaseShared, code: Option<i32>, ran: Duration) {
     let outcome = early_exit_message(&shared.game.title, code, ran.as_secs_f32());
     tracing::warn!(
@@ -853,7 +858,7 @@ fn report_early_exit(shared: &LeaseShared, code: Option<i32>, ran: Duration) {
 }
 
 /// What the watcher does when the launch command leaves before the game was seen.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[derive(Debug, PartialEq, Eq)]
 enum Handoff {
     /// Signals exist: the scan decides; this may have been a wrapper.
@@ -868,7 +873,7 @@ enum Handoff {
 
 /// `success` is the exit status, `true` for a spawned pid that vanished (no status);
 /// `fallback` is the kind the lease falls back to without its launch command.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn handoff(quick: bool, success: bool, fallback: &LeaseKind) -> Handoff {
     if died_on_the_spot(quick, success, fallback) {
         Handoff::Failed
@@ -883,7 +888,7 @@ fn handoff(quick: bool, success: bool, fallback: &LeaseKind) -> Handoff {
 
 /// One launch's watch: phase 1 waits for the game to appear, phase 2 for its window
 /// and then for it to stay gone.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 struct Watcher {
     shared: Arc<LeaseShared>,
     child: Option<std::process::Child>,
@@ -891,6 +896,7 @@ struct Watcher {
     /// up" — the same one-way transition as a reaped `child`.
     spawned: Option<crate::procscan::ProcRef>,
     kind: LeaseKind,
+    /// When the launch's process started: [`SHIM_WINDOW`] and [`START_GRACE`] count from it.
     spawned_at: Instant,
     /// Play time credits a recorded launch's title. Unrecorded — no client key, no
     /// library id, a test lease — keeps none ([`crate::launchreg::Claim`]).
@@ -901,20 +907,22 @@ struct Watcher {
 }
 
 /// Wait for the game to appear, then for its window, then for it to stay gone. An adopted
-/// launch has appeared already ([`Watcher::resume`]).
-#[cfg(any(target_os = "linux", windows))]
+/// launch has appeared already ([`Watcher::resume`]). The launch's clock is `started_at`, or
+/// this watcher's own start when the request started nothing.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn watch(
     shared: Arc<LeaseShared>,
     child: Option<std::process::Child>,
     procs: Option<crate::launchreg::LiveProcs>,
     on_exit: OnExit,
     window: Option<WindowSource>,
+    started_at: Option<Instant>,
 ) {
     let mut w = Watcher {
         credit: procs.as_ref().and(shared.game.id.clone()),
         spawned: shared.spawned,
         kind: shared.kind.clone(),
-        spawned_at: Instant::now(),
+        spawned_at: started_at.unwrap_or_else(Instant::now),
         scanner: crate::procscan::Scanner::system(),
         shared,
         child,
@@ -930,7 +938,7 @@ fn watch(
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Watcher {
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Ordering::Relaxed)
@@ -1185,7 +1193,11 @@ impl Watcher {
         mut known: Vec<crate::procscan::ProcRef>,
         window: Option<WindowSource>,
     ) {
+        #[cfg(not(target_os = "macos"))]
         let mut stage = window.map(WindowWatch::new);
+        // No window source on macOS: the lease ends its launch hold at `running`.
+        #[cfg(target_os = "macos")]
+        let _ = window;
         let mut run = self
             .credit
             .take()
@@ -1211,6 +1223,7 @@ impl Watcher {
                     still if still.is_empty() => shared.find_procs(&self.scanner),
                     still => still,
                 };
+                #[cfg(not(target_os = "macos"))]
                 if let Some(w) = stage.as_mut() {
                     if w.poll(&shared, &live) {
                         stage = None;
@@ -1271,7 +1284,7 @@ impl Watcher {
 /// Play-time clock for one run, credited to a library id and the launching profile.
 /// Flushes deltas, so a reconnect's second watcher adds to the same run instead of
 /// restarting it.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 struct RunClock {
     id: String,
     profile: Option<String>,
@@ -1281,7 +1294,7 @@ struct RunClock {
     last_flush: Instant,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl RunClock {
     fn since(id: String, profile: Option<String>, started: Instant) -> Self {
         Self {
@@ -1314,7 +1327,7 @@ impl RunClock {
 
 /// Record the exit: flush the run's play time, then the state. Skip `on_exit`
 /// when the host itself ended the game.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn finish(shared: &Arc<LeaseShared>, on_exit: &OnExit, why: &str, run: Option<RunClock>) {
     if let Some(mut run) = run {
         run.flush();
@@ -1374,7 +1387,7 @@ pub fn game_event_ref(shared: &LeaseShared) -> crate::events::GameRefPayload {
 /// has no target. Rule 1 applies: this pid arrives from a plugin, so a
 /// start before [`LeaseShared::launch_stamp`] is never a target, and on
 /// Windows neither is a process outside this host's session.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn reported_proc(shared: &LeaseShared) -> Option<crate::procscan::ProcRef> {
     let pid = shared
         .game
@@ -1390,7 +1403,7 @@ fn reported_proc(shared: &LeaseShared) -> Option<crate::procscan::ProcRef> {
             return None; // predates this launch (rule 1)
         }
     }
-    // The report comes from a LocalService plugin; the kill runs as SYSTEM.
+    // The report comes from a plugin (LocalService, or a seat's account); the kill runs as SYSTEM.
     #[cfg(windows)]
     if !crate::game_term::in_our_session(pid) {
         return None;
@@ -1401,7 +1414,7 @@ fn reported_proc(shared: &LeaseShared) -> Option<crate::procscan::ProcRef> {
 /// `ProcRef::start` in seconds on the [`LeaseShared::launch_stamp`] scale.
 /// Duplicated because the matcher never sees a reported pid; the
 /// predates-launch test pins the conversion.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn start_secs(p: crate::procscan::ProcRef) -> f64 {
     #[cfg(target_os = "linux")]
     let per_sec = {
@@ -1418,6 +1431,9 @@ fn start_secs(p: crate::procscan::ProcRef) -> f64 {
     // 10_000_000 FILETIME ticks per second (100 ns).
     #[cfg(windows)]
     let per_sec = 10_000_000.0;
+    // A macOS start is in microseconds.
+    #[cfg(target_os = "macos")]
+    let per_sec = 1_000_000.0;
     p.start as f64 / per_sec
 }
 
@@ -1458,6 +1474,9 @@ fn registry() -> &'static Mutex<Vec<Pending>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Signalled after [`arm_grace`] adds to [`registry`]: the reaper waits on it.
+static ARMED: std::sync::Condvar = std::sync::Condvar::new();
+
 /// Game ends in `grace` unless the same client reconnects first.
 pub fn arm_grace(shared: Arc<LeaseShared>, fingerprint: Option<String>, grace: Duration) {
     if !shared.is_trackable() {
@@ -1476,6 +1495,7 @@ pub fn arm_grace(shared: Arc<LeaseShared>, fingerprint: Option<String>, grace: D
             deadline: Instant::now() + grace,
             fingerprint,
         });
+    ARMED.notify_one();
     start_reaper();
 }
 
@@ -1554,8 +1574,8 @@ pub fn launched_by(launcher: Option<&str>, owner: Option<&str>) -> bool {
 }
 
 /// End a launch no session holds ([`crate::launchreg::take_detached`]) on a
-/// detached thread, then free its record and report the exit as `terminated`, a seat's
-/// saves exported first.
+/// detached thread, then put its own emulator bindings back, free its record and report the
+/// exit as `terminated`, a seat's saves exported first.
 pub fn end_detached(d: crate::launchreg::Detached, why: &'static str) {
     let _ = std::thread::Builder::new()
         .name("pf1-gameterm".into())
@@ -1563,9 +1583,8 @@ pub fn end_detached(d: crate::launchreg::Detached, why: &'static str) {
             let procs: Vec<crate::procscan::ProcRef> =
                 d.procs.lock().unwrap_or_else(|e| e.into_inner()).clone();
             end_previous_launch(&d.game.title, &procs, why);
-            // Its bindings go back here, unless a later launch has replaced them.
-            let held = crate::emulators::bindings_of(d.game.id.as_deref());
-            crate::emulators::revert_players(held);
+            // Its own bindings go back here, unless a later launch has replaced them.
+            crate::emulators::revert_players(d.bindings);
             crate::launchreg::ended(&d.procs);
             crate::emulators::exchange::after_exit(d.game.id.as_deref());
             crate::events::emit(crate::events::EventKind::GameExited {
@@ -1584,14 +1603,14 @@ pub fn end_detached(d: crate::launchreg::Detached, why: &'static str) {
         });
 }
 
-/// One process-lifetime thread; started on demand; sleeps while empty.
+/// One process-lifetime thread, started on demand. It sleeps until the earliest deadline, and
+/// with none pending until [`arm_grace`] adds one.
 fn start_reaper() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("pf1-gamegrace".into())
             .spawn(|| loop {
-                std::thread::sleep(POLL);
                 let now = Instant::now();
                 let due: Vec<Arc<LeaseShared>> = {
                     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -1599,6 +1618,14 @@ fn start_reaper() {
                         .into_iter()
                         .partition(|p| now >= p.deadline);
                     *reg = keep;
+                    if due.is_empty() {
+                        let next = reg.iter().map(|p| p.deadline).min();
+                        match next {
+                            Some(at) => drop(ARMED.wait_timeout(reg, at - now)),
+                            None => drop(ARMED.wait(reg)),
+                        }
+                        continue;
+                    }
                     due.into_iter().map(|p| p.shared).collect()
                 };
                 for shared in due {
@@ -1742,6 +1769,7 @@ mod tests {
             launcher: false,
             child: None,
             spawned: None,
+            started_at: None,
             // No floor: these leases never match real processes.
             launch_stamp: None,
             // Unrecorded; nothing here spawns.
@@ -1750,6 +1778,7 @@ mod tests {
             workspace: None,
             window: None,
             outcome: None,
+            bindings: None,
         }
     }
 
@@ -1761,7 +1790,7 @@ mod tests {
         assert_eq!(scan_scope(false, true, Some(42)), Some(42));
         // A kept session's Lutris/Heroic/custom launch is the host's child, beside gamescope.
         assert_eq!(scan_scope(false, false, Some(42)), None);
-        // No compositor of ours: every other backend keeps the scan it has today.
+        // No compositor of ours: every other backend keeps the unscoped scan.
         assert_eq!(scan_scope(true, true, None), None);
     }
 
@@ -1974,7 +2003,7 @@ mod tests {
         let _ = game.wait();
     }
 
-    /// The one rule that separates the reporter's dead launch from a Proton
+    /// The one rule that separates a dead launch from a Proton
     /// prefix build: a *failing* exit inside the shim window with nothing left
     /// to recognize. A launcher hands off with success and keeps its grace; a
     /// title with detect signals keeps its grace whatever its wrapper did.
@@ -1995,7 +2024,7 @@ mod tests {
 
     /// A reaped exit status and a spawned pid that vanished (read as success) take the
     /// same ladder out of phase 1.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn a_launch_command_that_leaves_takes_one_handoff_ladder() {
         use LeaseKind::{Matched, Reported, Untracked};
@@ -2014,16 +2043,16 @@ mod tests {
     fn a_dead_launch_says_what_the_player_can_act_on() {
         assert_eq!(
             early_exit_message("Quail", Some(127), 0.2).message,
-            "Couldn't start Quail \u{2014} this host doesn't have that command."
+            "Couldn't start Quail \u{2014} the host can't find its launch command"
         );
         assert_eq!(
             early_exit_message("Quail", Some(126), 0.2).message,
-            "Couldn't start Quail \u{2014} this host can't run that command."
+            "Couldn't start Quail \u{2014} the host can't run its launch command"
         );
         let closed = early_exit_message("Quail", Some(1), 0.24);
         assert_eq!(
             closed.message,
-            "Couldn't start Quail \u{2014} it closed again after 0.2 s."
+            "Couldn't start Quail \u{2014} it closed again after 0.2 s"
         );
         assert_eq!(closed.message_id, "launch_closed_at_once");
         assert_eq!(closed.message_params[1], ("seconds".into(), "0.2".into()));
@@ -2033,7 +2062,7 @@ mod tests {
             .starts_with("Couldn't start Quail"));
     }
 
-    /// The whole of ask 2 in one place: the client hears `failed`, and the
+    /// A dead launch: the client hears `failed`, and the
     /// record stops covering — so the retry that follows starts the title
     /// instead of adopting the launch that just died.
     #[test]
@@ -2058,7 +2087,7 @@ mod tests {
         let said = rx.try_recv().expect("the client is told");
         assert_eq!(said.kind, punktfunk_core::quic::LaunchOutcomeKind::Failed);
         assert!(
-            said.message.contains("doesn't have that command"),
+            said.message.contains("can't find its launch command"),
             "{said:?}"
         );
         assert_eq!(shared.state(), GameState::Exited);
@@ -2074,7 +2103,7 @@ mod tests {
 
     /// A session switch takes the game down with its session: that exit is the host's, so the
     /// hook that ends the stream on the player quitting does not run.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn a_game_ended_with_its_session_does_not_end_the_stream() {
         let ran = Arc::new(AtomicBool::new(false));
@@ -2172,6 +2201,20 @@ mod tests {
         assert_eq!(readopt(Some("fp-140"), Some(id)).len(), 1);
     }
 
+    /// The reaper ends a game when its window closes, well inside a second.
+    #[test]
+    fn a_closed_window_ends_the_game_at_its_deadline() {
+        let id = "steam:145";
+        let l = open(req(id, DetectSpec::steam(145), false), Box::new(|| {}));
+        arm_grace(l.shared(), Some("fp-145".into()), Duration::from_millis(50));
+        let until = Instant::now() + Duration::from_millis(900);
+        while !l.shared().is_terminating() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(l.shared().is_terminating(), "ended by the reaper");
+        assert!(!is_pending(id));
+    }
+
     #[test]
     fn end_pending_only_takes_the_named_title() {
         let (a, b) = ("steam:150", "steam:151");
@@ -2199,6 +2242,33 @@ mod tests {
         assert!(!lb.shared().is_terminating());
         assert_eq!(end_pending(None, Some("steam:99999")), 0);
         assert_eq!(readopt(Some("fp-151"), Some(b)).len(), 1);
+    }
+
+    /// Two devices launch one emulator title, and the first lease opens only after the second
+    /// launch's prepare. Each launch still ends holding its own prepare's bindings, so the
+    /// first one's end leaves the second's; a reconnect keeps the launch's own.
+    #[test]
+    fn a_launch_ends_with_its_own_bindings_not_its_titles_latest() {
+        const APP: &str = "emu:two-devices";
+        let mut first = crate::launchreg::claim(Some("fp-bind-first"), Some(APP), false, None);
+        first.bind(Some(1));
+        let mut second = crate::launchreg::claim(Some("fp-bind-second"), Some(APP), false, None);
+        second.bind(Some(2));
+        let lease = open(
+            LeaseRequest {
+                bindings: first.bindings(),
+                ..req(APP, DetectSpec::default(), false)
+            },
+            Box::new(|| {}),
+        );
+        assert_eq!(lease.shared().bindings, Some(1));
+        first.launched();
+        drop(first);
+        let back = crate::launchreg::claim(Some("fp-bind-first"), Some(APP), false, None);
+        assert!(!back.must_spawn(), "the reconnect adopts the first launch");
+        assert_eq!(back.bindings(), Some(1));
+        back.abandon();
+        second.abandon();
     }
 
     /// No owner reaches every launch; a device reaches its own, never an anonymous one.
@@ -2243,12 +2313,14 @@ mod tests {
                 launcher: false,
                 child: Some((child, false)),
                 spawned: None,
+                started_at: None,
                 launch_stamp: None,
                 procs: None,
                 #[cfg(target_os = "linux")]
                 workspace: None,
                 window: None,
                 outcome: None,
+                bindings: None,
             },
             Box::new(|| {
                 EXITS.fetch_add(1, Ordering::SeqCst);
@@ -2346,6 +2418,65 @@ mod tests {
             1,
             "the player quitting must end the session exactly once"
         );
+    }
+
+    /// A process that outlives [`SHIM_WINDOW`] is the game, counted from when the host started
+    /// it. The launch's synced write sits between that start and [`open`] and takes seconds on
+    /// a busy disk: a lease opened 4 s after its start reads running 1 s later, one with no
+    /// start instant after the whole window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_launchs_shim_window_counts_from_its_start_not_from_its_lease() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_secs(4))
+            .expect("a clock more than 4 s old");
+        let mut games: Vec<_> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .spawn()
+                    .expect("spawn the fake game")
+            })
+            .collect();
+        let lease_of = |game: &std::process::Child, id: &str, started_at| {
+            open(
+                LeaseRequest {
+                    spawned: Some(game.id()),
+                    started_at,
+                    launch_stamp: launch_clock(),
+                    ..req(id, DetectSpec::default(), false)
+                },
+                Box::new(|| {}),
+            )
+        };
+        let counted = lease_of(&games[0], "custom:clock-from-start", Some(started));
+        let own = lease_of(&games[1], "custom:clock-from-lease", None);
+        let runs_within = |lease: &GameLease, within: Duration| {
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline && lease.shared().state() != GameState::Running {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            lease.shared().state() == GameState::Running
+        };
+
+        assert!(
+            runs_within(&counted, Duration::from_secs(3)),
+            "4 s of the window is behind a lease whose process started 4 s ago"
+        );
+        assert_ne!(
+            own.shared().state(),
+            GameState::Running,
+            "a lease with no start instant counts from its own open"
+        );
+        assert!(
+            runs_within(&own, SHIM_WINDOW + Duration::from_secs(3)),
+            "a process that outlives the shim window is the game"
+        );
+        drop((counted, own));
+        for game in &mut games {
+            let _ = game.kill();
+            let _ = game.wait();
+        }
     }
 
     /// Pid-only hand-off with empty spec must not end the session.
@@ -2491,12 +2622,14 @@ mod tests {
                 launcher: false,
                 child: Some((child, true)),
                 spawned: None,
+                started_at: None,
                 launch_stamp,
                 procs: None,
                 #[cfg(target_os = "linux")]
                 workspace: None,
                 window: None,
                 outcome: None,
+                bindings: None,
             },
             Box::new(|| {
                 EXITS.fetch_add(1, Ordering::SeqCst);
@@ -2533,7 +2666,7 @@ mod tests {
 
     /// Matcher platforms must have a launch stamp. `None` silently disables
     /// the floor ([`crate::procscan::Scanner::find`]).
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn a_launch_always_gets_a_reference_instant_to_adopt_against() {
         assert!(
@@ -2649,9 +2782,8 @@ mod tests {
         assert_eq!(lease.shared().state(), GameState::Running);
     }
 
-    /// The ladder reaps the child it ended. Unreaped, a zombie answered signal 0, so the
-    /// ladder waited the whole grace, and it read as alive to the launch registry, which
-    /// then adopted a corpse on every relaunch until a host restart (#1065).
+    /// The ladder reaps the child it ended. Unreaped, a zombie answers signal 0, so the
+    /// ladder would wait out the whole grace.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_term_ladder_reaps_the_child() {
@@ -2708,8 +2840,8 @@ mod tests {
     }
 
     /// A Steam title is launched with `steam steam://rungameid/…`, and with Steam not already
-    /// up that process becomes the Steam client. Sweeping its subtree made every Steam window
-    /// the game's, so the hold ended on the library window rather than on the game.
+    /// up that process becomes the Steam client. Sweeping its subtree would make every Steam
+    /// window the game's, ending the hold on the library window rather than on the game.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_launcher_the_host_started_is_not_the_game_when_the_entry_names_one() {

@@ -1,12 +1,14 @@
 //! Win32 clipboard format ↔ portable wire MIME conversions
 //! (`design/clipboard-and-file-transfer.md` §3.5). No `windows` crate, so the
-//! conversions compile and unit-test on every host. [`super::windows`] is the
+//! conversions also compile and unit-test on Linux. [`super::windows`] is the
 //! only production caller (`GetClipboardData` / `SetClipboardData`).
 //!
 //! * `CF_UNICODETEXT` (UTF-16LE + NUL) ↔ `text/plain;charset=utf-8`
 //! * `"HTML Format"` (CF_HTML, UTF-8 + ASCII header) ↔ `text/html`
 //! * `"Rich Text Format"` (raw RTF) ↔ `text/rtf`
-//! * `"PNG"` (raw PNG) ↔ `image/png` — identity, handled by the backend.
+//! * `"PNG"` / `"JFIF"` / `"GIF"` ↔ `image/png` / `image/jpeg` / `image/gif` — identity,
+//!   handled by the backend.
+//! * `CF_DIB` → `image/png` ([`dib_to_png`]); PNG/JPEG/GIF → `CF_DIB` ([`image_to_dib`]).
 
 /// `CF_UNICODETEXT` HGLOBAL → UTF-8. `raw` is the `GlobalSize` buffer: little-endian
 /// UTF-16. The first `0x0000` ends the string; `GlobalSize` can exceed that terminator.
@@ -30,6 +32,13 @@ pub fn text_to_utf16(wire: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&0u16.to_le_bytes());
     out
+}
+
+/// Whether a copy is secret. `exclude`: it carries `ExcludeClipboardContentFromMonitorProcessing`.
+/// `history`: the bytes of its `CanIncludeInClipboardHistory`, which is secret unless it holds a
+/// DWORD other than 0. Password managers set either to keep a copy out of clipboard history.
+pub fn concealed(exclude: bool, history: Option<&[u8]>) -> bool {
+    exclude || history.is_some_and(|d| d.get(..4).is_none_or(|v| v == [0; 4]))
 }
 
 // CF_HTML: ASCII `Key:Value\r\n` offsets, then HTML. Offsets are bytes from
@@ -155,8 +164,8 @@ const MAX_DIB_BYTES: usize = 256 * 1024 * 1024;
 /// allocate, so the peak stays a few times that whatever the source format.
 pub fn image_to_dib(bytes: &[u8]) -> Option<Vec<u8>> {
     // Decode caps, not result caps: `image` defaults to 512 MiB and would
-    // allocate a huge declared size before the check below. 32767 is the
-    // CF_DIB per-side max.
+    // allocate a huge declared size before the check below. 32767 per side is
+    // this code's own cap; a DIB header carries 32-bit sides.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32767);
     limits.max_image_height = Some(32767);
@@ -201,8 +210,49 @@ pub fn image_to_dib(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The largest decode of a copied DIB: `image`'s own default, set here so it holds.
+const DECODE_CAP: u64 = 512 * 1024 * 1024;
+
+/// The largest CF_DIB a copy reads. 32bpp BI_RGB decodes to 3 of its 4 bytes, the densest a DIB
+/// packs against its decode, so a larger DIB never decodes under [`DECODE_CAP`].
+const MAX_DIB_READ: usize = (DECODE_CAP / 3 * 4) as usize;
+
+/// A CF_DIB over [`MAX_DIB_READ`] is an error before it is copied.
+pub fn dib_within_cap(len: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        len <= MAX_DIB_READ,
+        "clipboard bitmap exceeds the {MAX_DIB_READ}-byte read cap"
+    );
+    Ok(())
+}
+
+/// A `Write` into `out` that errors past `cap` bytes and when memory for the rest runs out.
+struct Capped<'a> {
+    out: &'a mut Vec<u8>,
+    cap: usize,
+}
+
+impl std::io::Write for Capped<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.out.len() + bytes.len() > self.cap {
+            return Err(std::io::Error::other("PNG exceeds the transfer cap"));
+        }
+        self.out
+            .try_reserve(bytes.len())
+            .map_err(std::io::Error::other)?;
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `CF_DIB` → PNG: prepend the BITMAPFILEHEADER a BMP decoder expects
-/// (pixel offset from header + palette/masks). `None` on malformed input.
+/// (pixel offset from header + palette/masks). `None` on malformed input, and when a
+/// copy, the decode or the PNG doesn't fit: the decode under [`DECODE_CAP`], the PNG under
+/// [`CLIP_FETCH_CAP`](punktfunk_core::clipboard::CLIP_FETCH_CAP).
 pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
@@ -233,22 +283,42 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         0
     };
     let pixel_offset = 14 + hdr_size + palette;
-    let mut bmp = Vec::with_capacity(14 + dib.len());
+    let mut bmp = Vec::new();
+    bmp.try_reserve_exact(14 + dib.len()).ok()?;
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
     bmp.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
     bmp.extend_from_slice(dib);
-    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&bmp), image::ImageFormat::Bmp);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_CAP);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    drop(bmp);
     let mut png = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
+    let cap = punktfunk_core::clipboard::CLIP_FETCH_CAP;
+    let encoder = image::codecs::png::PngEncoder::new(Capped { out: &mut png, cap });
+    img.write_with_encoder(encoder).ok()?;
     Some(png)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_kept_out_of_history_is_concealed() {
+        assert!(concealed(true, None));
+        assert!(concealed(false, Some(&0u32.to_le_bytes())));
+        assert!(
+            concealed(false, Some(&[])),
+            "a history format that can't be read"
+        );
+        assert!(!concealed(false, Some(&1u32.to_le_bytes())));
+        assert!(!concealed(false, None));
+    }
 
     #[test]
     fn text_round_trips_and_handles_terminator() {
@@ -370,6 +440,39 @@ mod tests {
             .unwrap();
         assert!(png.len() < 1024 * 1024, "small on the wire");
         assert!(image_to_dib(&png).is_none());
+    }
+
+    #[test]
+    fn a_dib_over_the_read_cap_is_an_error() {
+        assert!(dib_within_cap(MAX_DIB_READ).is_ok());
+        assert!(dib_within_cap(MAX_DIB_READ + 1).is_err());
+    }
+
+    #[test]
+    fn a_png_past_its_cap_is_an_error() {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        let mut capped = Capped {
+            out: &mut out,
+            cap: 4,
+        };
+        capped.write_all(b"1234").unwrap();
+        assert!(capped.write_all(b"5").is_err());
+        assert_eq!(out, b"1234");
+    }
+
+    /// A header that declares 20000×20000 at 32bpp and carries no pixels: its decode is over
+    /// the cap, so nothing is allocated for it.
+    #[test]
+    fn a_dib_whose_decode_is_over_the_cap_is_refused() {
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&20000i32.to_le_bytes()); // biWidth
+        dib.extend_from_slice(&20000i32.to_le_bytes()); // biHeight
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        dib.extend_from_slice(&[0u8; 24]); // BI_RGB, then sizes and counts of zero
+        assert!(dib_to_png(&dib).is_none());
     }
 
     #[test]

@@ -54,10 +54,6 @@ pub(crate) fn capture_virtual_output(
         codec: _codec,
         encoder: _encoder,
         capture: _capture,
-        // Linux-only (`SPA_META_Cursor`, pool depth). IDD-push has no such meta; hide is
-        // CURSOR_SUPPRESSED.
-        kwin: _kwin,
-        gamescope: _gamescope,
         // The driver paces its own encodes (`pf_frame::pace`).
         stream_hz,
         screen,
@@ -84,12 +80,6 @@ pub(crate) fn capture_virtual_output(
     );
     let pref = vout.preferred_mode;
     let keep = vout.keepalive;
-    // USBridge: the MttVDD monitor has no driver ring to share (`wudf_pid == 0`): duplicate
-    // it with DXGI and let the host encoders take the BGRA frames.
-    if target.wudf_pid == 0 {
-        return pf_capture::open_dxgi_dup(target, keep)
-            .map_err(|(e, _keep)| e.context("DXGI duplication capture open (MttVDD)"));
-    }
     // Resolve the pf-vdisplay control device once and wrap its cursor IOCTLs for the
     // IDD-push capturer. This is the one host reach into `crate::vdisplay` the capturer
     // would otherwise make.
@@ -287,12 +277,14 @@ mod live_tests {
             .try_init();
         let mut vd = crate::vdisplay::open(crate::vdisplay::Compositor::Windows)
             .expect("open the pf-vdisplay backend");
+        let mode = punktfunk_core::Mode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
         let vout = vd
-            .create(punktfunk_core::Mode {
-                width: 1920,
-                height: 1080,
-                refresh_hz: 60,
-            })
+            .create(&crate::vdisplay::Screen::without_client(vd.kind(), mode))
             .expect("create a virtual display");
         let want = OutputFormat {
             gpu: true,
@@ -312,8 +304,6 @@ mod live_tests {
                 codec: None,
                 encoder: crate::encode::resolve(),
                 capture: crate::session_plan::CaptureBackend::IddPush,
-                kwin: false,
-                gamescope: false,
                 stream_hz: 60,
                 screen: 0,
                 gamescope_cursor: false,
@@ -409,12 +399,14 @@ mod live_tests {
         );
         let mut vd = crate::vdisplay::open(crate::vdisplay::Compositor::Windows)
             .expect("open the pf-vdisplay backend");
+        let mode = punktfunk_core::Mode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
         let vout = vd
-            .create(punktfunk_core::Mode {
-                width: 1920,
-                height: 1080,
-                refresh_hz: 60,
-            })
+            .create(&crate::vdisplay::Screen::without_client(vd.kind(), mode))
             .expect("create a virtual display");
         let pid = vout
             .win_capture
@@ -440,8 +432,6 @@ mod live_tests {
                 codec: None,
                 encoder: crate::encode::resolve(),
                 capture: crate::session_plan::CaptureBackend::IddPush,
-                kwin: false,
-                gamescope: false,
                 stream_hz: 60,
                 screen: 0,
                 gamescope_cursor: false,

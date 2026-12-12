@@ -1,5 +1,6 @@
 //! `quic` client connector: the connection handle and the wire vocabulary its calls
-//! share. Header symbols sit under `PUNKTFUNK_FEATURE_QUIC`.
+//! share. Items marked `#[cfg(feature = "quic")]` sit under `PUNKTFUNK_FEATURE_QUIC` in the
+//! header; the plain `pub const`s here do not.
 
 // Declaration order is header order, as in `lib.rs`; blank lines keep rustfmt from sorting.
 mod connect;
@@ -87,7 +88,7 @@ pub const PUNKTFUNK_HIDOUT_TRACKPAD_HAPTIC: u8 = 4;
 /// `which` = flags; `effect[0..6]` = report bytes 5..=10; `effect_len = 6`. Change-only.
 pub const PUNKTFUNK_HIDOUT_AUDIO_CTL: u8 = 5;
 /// Raw hidraw report to replay (`HidRaw`). `hid_kind` + `raw`/`raw_len` valid.
-/// Only `PUNKTFUNK_GAMEPAD_STEAMCONTROLLER2` emits these; others drop.
+/// The Steam Controller, Steam Controller 2, Puck and Switch Pro backends emit these.
 pub const PUNKTFUNK_HIDOUT_HID_RAW: u8 = 6;
 /// `PunktfunkHidOutput::kind`: DualSense microphone-mute LED. `which` = mode (0 off, 1 on,
 /// 2 pulse).
@@ -389,10 +390,11 @@ pub struct PunktfunkPenSample {
     pub pressure: u16,
     /// Hover distance `0..=65534` (0 = at the hover floor), or `PUNKTFUNK_PEN_DISTANCE_UNKNOWN`.
     pub distance: u16,
-    /// Tilt azimuth, degrees `0..=359` clockwise from north, or `PUNKTFUNK_PEN_ANGLE_UNKNOWN`.
+    /// The direction the pen's top (cap end) leans, degrees `0..=359` clockwise from screen-up, or
+    /// `PUNKTFUNK_PEN_ANGLE_UNKNOWN`. A platform angle for where the tip points needs 180 added.
     pub azimuth_deg: u16,
-    /// Barrel roll (Apple Pencil Pro `rollAngle`), degrees `0..=359`, or
-    /// `PUNKTFUNK_PEN_ANGLE_UNKNOWN`.
+    /// Barrel roll, degrees `0..=359` clockwise seen from the cap end, or
+    /// `PUNKTFUNK_PEN_ANGLE_UNKNOWN`. Apple Pencil Pro's `rollAngle` turns the other way.
     pub roll_deg: u16,
     /// µs since the previous sample in the same call (`0` for the first) — coalesced
     /// capture spacing.
@@ -437,6 +439,90 @@ impl PunktfunkPenSample {
     }
 }
 
+/// [`PunktfunkTouchpadContact::state`] bit: the finger touches the surface.
+pub const PUNKTFUNK_TOUCHPAD_TIP: u8 = 0x01;
+/// [`PunktfunkTouchpadContact::state`] bit: a real finger. Clear it for one frame, then lift
+/// the contact, to take a gesture back: the host treats the contact as accidental.
+pub const PUNKTFUNK_TOUCHPAD_CONFIDENT: u8 = 0x02;
+/// Most contacts in one [`PunktfunkTouchpadFrame`].
+pub const PUNKTFUNK_TOUCHPAD_MAX_CONTACTS: u32 = 5;
+/// Highest [`PunktfunkTouchpadContact::id`].
+pub const PUNKTFUNK_TOUCHPAD_MAX_ID: u8 = 31;
+/// [`punktfunk_connection_send_touchpad_pinch`] phase: the pinch starts.
+pub const PUNKTFUNK_PINCH_BEGIN: u8 = 0;
+/// [`punktfunk_connection_send_touchpad_pinch`] phase: the pinch moves.
+pub const PUNKTFUNK_PINCH_UPDATE: u8 = 1;
+/// [`punktfunk_connection_send_touchpad_pinch`] phase: the pinch ends or is cancelled.
+pub const PUNKTFUNK_PINCH_END: u8 = 2;
+
+/// One finger on the client's touchpad surface.
+#[cfg(feature = "quic")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PunktfunkTouchpadContact {
+    /// Stable for the life of the contact, `0..=PUNKTFUNK_TOUCHPAD_MAX_ID`, unique in a frame.
+    pub id: u8,
+    /// `PUNKTFUNK_TOUCHPAD_*` bits. Unknown bits are rejected (`InvalidArg`).
+    pub state: u8,
+    /// `0..=65535` across the surface, origin top-left.
+    pub x: u16,
+    /// `0..=65535` down the surface.
+    pub y: u16,
+}
+
+/// The whole touchpad at one instant ([`punktfunk_connection_send_touchpad`]). A contact
+/// absent from a frame has lifted.
+#[cfg(feature = "quic")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PunktfunkTouchpadFrame {
+    /// The surface in tenths of a millimetre; `0` is unknown and the host assumes 100 × 60 mm.
+    pub width_dmm: u16,
+    pub height_dmm: u16,
+    /// `1` while the pad's button is pressed, else `0`.
+    pub button: u8,
+    /// Contacts in `contacts`, `0..=PUNKTFUNK_TOUCHPAD_MAX_CONTACTS`.
+    pub count: u8,
+    pub contacts: [PunktfunkTouchpadContact; 5],
+}
+
+#[cfg(feature = "quic")]
+impl PunktfunkTouchpadFrame {
+    /// `None` on a count above five or an unknown state bit. Core checks the ids.
+    fn to_contacts(self) -> Option<(usize, [punktfunk_core::quic::TouchpadContact; 5])> {
+        let known = PUNKTFUNK_TOUCHPAD_TIP | PUNKTFUNK_TOUCHPAD_CONFIDENT;
+        let n = usize::from(self.count);
+        let raw = self.contacts.get(..n)?;
+        let mut out = [punktfunk_core::quic::TouchpadContact::default(); 5];
+        for (slot, c) in out.iter_mut().zip(raw) {
+            if c.state & !known != 0 {
+                return None;
+            }
+            *slot = punktfunk_core::quic::TouchpadContact {
+                id: c.id,
+                tip: c.state & PUNKTFUNK_TOUCHPAD_TIP != 0,
+                confident: c.state & PUNKTFUNK_TOUCHPAD_CONFIDENT != 0,
+                x: c.x,
+                y: c.y,
+            };
+        }
+        Some((n, out))
+    }
+}
+
+/// One touch on a touch surface ([`punktfunk_connection_touchpad_surface`]).
+#[cfg(feature = "quic")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PunktfunkSurfaceTouch {
+    /// The platform's identity for the touch, stable while it is down.
+    pub id: u64,
+    /// `0.0..=1.0` across the surface, origin top-left. Must be finite; outside values clamp.
+    pub x: f32,
+    /// `0.0..=1.0` down the surface.
+    pub y: f32,
+}
+
 /// Compositor preference for [`punktfunk_connect_ex`]. `AUTO` lets the host pick.
 /// A concrete value is honored only if that backend is available now; else auto-detect.
 /// Resolved choice is on `Welcome`.
@@ -457,10 +543,13 @@ pub const PUNKTFUNK_COMPOSITOR_WINDOWS: u32 = 6;
 pub const PUNKTFUNK_COMPOSITOR_NIRI: u32 = 7;
 /// Umbriel, Noctalia's wlroots compositor, which creates virtual outputs.
 pub const PUNKTFUNK_COMPOSITOR_UMBRIEL: u32 = 8;
+/// mango, a dwl-based wlroots compositor, which creates named headless outputs.
+pub const PUNKTFUNK_COMPOSITOR_MANGO: u32 = 9;
 
 /// Gamepad-backend preference for [`punktfunk_connect_ex2`]: which virtual pad
 /// the host creates. Precedence: client choice > `PUNKTFUNK_GAMEPAD` env > X-Box 360.
 /// `AUTO` (or unrecognized) = host decides. Resolved via [`punktfunk_connection_gamepad`].
+/// Which hosts take which kind: `pick_gamepad` in punktfunk-host.
 pub const PUNKTFUNK_GAMEPAD_AUTO: u32 = 0;
 /// uinput X-Box 360 pad (default — every game speaks XInput).
 pub const PUNKTFUNK_GAMEPAD_XBOX360: u32 = 1;
@@ -474,8 +563,8 @@ pub const PUNKTFUNK_GAMEPAD_XBOXONE: u32 = 3;
 /// Rich-input + HID-output planes, no adaptive triggers / player LEDs / mute.
 /// Linux UHID / Windows UMDF; else X-Box 360.
 pub const PUNKTFUNK_GAMEPAD_DUALSHOCK4: u32 = 4;
-/// UHID classic Steam Controller (`hid-steam`): one stick + dual trackpads + two
-/// grip paddles. Linux only; else Xbox 360.
+/// Classic Steam Controller (`hid-steam` on Linux): one stick + dual trackpads + two
+/// grip paddles. Linux and Windows hosts; else Xbox 360.
 pub const PUNKTFUNK_GAMEPAD_STEAMCONTROLLER: u32 = 5;
 /// Steam Deck controller: four back grips, both trackpads, IMU. Steam Input
 /// re-grabs with native glyphs when Steam runs on the host. Linux/Windows; else X-Box 360.
@@ -484,9 +573,9 @@ pub const PUNKTFUNK_GAMEPAD_STEAMDECK: u32 = 6;
 /// paddles land on native slots. Linux UHID / Windows UMDF; else X-Box 360.
 pub const PUNKTFUNK_GAMEPAD_DUALSENSEEDGE: u32 = 7;
 /// Nintendo Switch Pro: Nintendo glyphs + positional layout, gyro/accel, HD rumble.
-/// Linux UHID `hid-nintendo` only; else X-Box 360.
+/// Linux UHID `hid-nintendo` / Windows UMDF; else X-Box 360.
 pub const PUNKTFUNK_GAMEPAD_SWITCHPRO: u32 = 8;
-/// Steam Controller 2 as-is passthrough. Linux UHID; else X-Box 360.
+/// Steam Controller 2 as-is passthrough. Linux (usbip, UHID fallback) / Windows; else X-Box 360.
 pub const PUNKTFUNK_GAMEPAD_STEAMCONTROLLER2: u32 = 9;
 /// Steam Controller Puck dongle: native seven-interface topology, four slots.
 /// For capture clients that own the physical Puck; wired/BLE SC2 stays `STEAMCONTROLLER2`.
@@ -517,17 +606,13 @@ pub const PUNKTFUNK_GAMEPAD_BTN_PADDLE3: u32 = 0x0004_0000;
 pub const PUNKTFUNK_GAMEPAD_BTN_PADDLE4: u32 = 0x0008_0000;
 pub const PUNKTFUNK_GAMEPAD_BTN_MISC1: u32 = 0x0020_0000;
 
-/// Connect to a `punktfunk/2` host at `width`x`height`@`refresh_hz`. Blocks up to
-/// `timeout_ms`. NULL on failure. Same as [`punktfunk_connect_ex`] with
-/// `compositor = PUNKTFUNK_COMPOSITOR_AUTO`.
-///
 /// Video-capability bit for [`punktfunk_connect_ex5`]: the client can decode
 /// 10-bit (Main10) HEVC.
 pub const PUNKTFUNK_VIDEO_CAP_10BIT: u8 = 0x01;
 /// Video-capability bit: the client can present BT.2020 PQ HDR10 (implies 10-bit).
 pub const PUNKTFUNK_VIDEO_CAP_HDR: u8 = 0x02;
 /// Video-capability bit: the client can decode full-chroma 4:4:4 HEVC. The host
-/// emits 4:4:4 only when this is set, the host opted in, the codec is HEVC, and
+/// emits 4:4:4 only when this is set, the host opted in, the codec is HEVC or PyroWave, and
 /// the GPU supports it — else 4:2:0. Read [`punktfunk_connection_chroma_format`].
 pub const PUNKTFUNK_VIDEO_CAP_444: u8 = 0x04;
 
@@ -537,7 +622,8 @@ pub const PUNKTFUNK_CODEC_H264: u8 = 0x01;
 pub const PUNKTFUNK_CODEC_HEVC: u8 = 0x02;
 /// Codec bit: AV1.
 pub const PUNKTFUNK_CODEC_AV1: u8 = 0x04;
-/// PyroWave. Never auto-selected; pass it as `preferred_codec` (`design/pyrowave-codec-plan.md`).
+/// PyroWave. Off the codec ladder: chosen only as `preferred_codec`, or by the host's Encoder
+/// pin for a client that names none (`design/pyrowave-codec-plan.md`).
 pub const PUNKTFUNK_CODEC_PYROWAVE: u8 = 0x08;
 
 /// Host-capability bit: the host applies gamepad-state snapshots (a capable client
@@ -662,6 +748,33 @@ const _: () = {
         core::mem::size_of::<PunktfunkHidOutput>() == 19 + 2 + punktfunk_core::quic::HID_REPORT_MAX
     );
 };
+
+#[cfg(test)]
+mod compositor_constants {
+    use super::*;
+    use punktfunk_core::config::CompositorPref;
+
+    /// Each `PUNKTFUNK_COMPOSITOR_*` constant is its row's wire byte. The `match` has no
+    /// wildcard, so a row without a constant stops the build.
+    #[test]
+    fn ffi_constants_cover_every_pref() {
+        for &pref in CompositorPref::ALL {
+            let constant = match pref {
+                CompositorPref::Auto => PUNKTFUNK_COMPOSITOR_AUTO,
+                CompositorPref::Kwin => PUNKTFUNK_COMPOSITOR_KWIN,
+                CompositorPref::Wlroots => PUNKTFUNK_COMPOSITOR_WLROOTS,
+                CompositorPref::Mutter => PUNKTFUNK_COMPOSITOR_MUTTER,
+                CompositorPref::Gamescope => PUNKTFUNK_COMPOSITOR_GAMESCOPE,
+                CompositorPref::Hyprland => PUNKTFUNK_COMPOSITOR_HYPRLAND,
+                CompositorPref::Windows => PUNKTFUNK_COMPOSITOR_WINDOWS,
+                CompositorPref::Niri => PUNKTFUNK_COMPOSITOR_NIRI,
+                CompositorPref::Umbriel => PUNKTFUNK_COMPOSITOR_UMBRIEL,
+                CompositorPref::Mango => PUNKTFUNK_COMPOSITOR_MANGO,
+            };
+            assert_eq!(constant, u32::from(pref.to_u8()), "{pref:?}");
+        }
+    }
+}
 
 #[cfg(all(test, feature = "quic"))]
 mod tests {

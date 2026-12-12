@@ -3,10 +3,11 @@
 //!
 //! PyroWave is the opt-in wired-LAN wavelet codec (`design/pyrowave-codec-plan.md`). It
 //! shares nothing with the other three codecs on this client: no `AMediaCodec`, no
-//! `AImageReader`, no `ASurfaceControl` layer — the access unit is one self-delimiting
-//! packet stream decoded by GPU compute into three Y′CbCr planes, and those planes are
-//! sampled straight into a Vulkan swapchain on the same `SurfaceView`
-//! ([`present`]). The decoder itself is the SHARED one the Linux and Windows clients use
+//! `AImageReader` — the access unit is one self-delimiting packet stream decoded by GPU
+//! compute into three Y′CbCr planes. Those planes are sampled into a Vulkan swapchain on the
+//! same `SurfaceView` ([`present`]) or, where the device can import `AHardwareBuffer`s, drawn
+//! into buffers the compositor takes as an `ASurfaceControl` layer ([`asc`]). The decoder
+//! itself is the SHARED one the Linux and Windows clients use
 //! (`pf_client_video::video_pyrowave`); only the device and the present path are ours.
 //!
 //! **Intra-only, which removes most of a decode loop.** Every frame stands alone, so
@@ -15,18 +16,17 @@
 //! next one is clean — the same call the Apple port made. What remains is receive →
 //! decode → present.
 //!
-//! 64-bit only, mirroring `pyrowave-sys`: on armeabi-v7a the codec is not built (Vulkan's
-//! armv7 calling convention has no bindgen form), and those boxes have neither the link
-//! nor the Vulkan 1.3 device this needs. [`available`] answers for the whole lane.
+//! Android only. [`available`] answers for the whole lane: the device needs Vulkan 1.1 and
+//! the codec's compute features.
 
-#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+#[cfg(target_os = "android")]
 mod asc;
-#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+#[cfg(target_os = "android")]
 mod device;
-#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+#[cfg(target_os = "android")]
 mod present;
 
-#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+#[cfg(target_os = "android")]
 mod imp {
     use super::{asc, device::PyroDevice, present::Present};
     use anyhow::{anyhow, Result};
@@ -36,6 +36,7 @@ mod imp {
     use punktfunk_core::au::AuMemory;
     use punktfunk_core::client::NativeClient;
     use punktfunk_core::error::PunktfunkError;
+    use punktfunk_core::quic::VideoFormat;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
@@ -193,22 +194,23 @@ mod imp {
         client: &NativeClient,
         dev: &PyroDevice,
         mode: punktfunk_core::config::Mode,
+        format: &VideoFormat,
     ) -> Result<PyroWaveDecoder> {
-        // The wavelet bitstream carries no VUI, so the colour contract is the handshake's.
+        // The wavelet bitstream carries no VUI, so the colour contract is the format's.
         let color = ColorDesc {
-            primaries: client.color.primaries,
-            transfer: client.color.transfer,
-            matrix: client.color.matrix,
-            full_range: client.color.full_range != 0,
+            primaries: format.color.primaries,
+            transfer: format.color.transfer,
+            matrix: format.color.matrix,
+            full_range: format.color.full_range != 0,
         };
         PyroWaveDecoder::new(
             &dev.vkd,
             mode.width,
             mode.height,
             client.shard_payload as usize,
-            client.chroma_format == punktfunk_core::quic::CHROMA_IDC_444,
+            format.chroma_format == punktfunk_core::quic::CHROMA_IDC_444,
             color,
-            client.bit_depth >= 10,
+            format.bit_depth >= 10,
         )
     }
 
@@ -295,7 +297,7 @@ mod imp {
                 window,
                 opts.surface_size.clone(),
                 opts.src_crop.clone(),
-                client.mode().refresh_hz as f32,
+                client.mode().millihz() as f32 / 1000.0,
                 opts.force_rate_switch(),
             )
             .unwrap_or_else(|e| {
@@ -308,18 +310,17 @@ mod imp {
         let mut present = Present::new(&dev, smooth, asc)?;
 
         let mut mode = client.mode();
-        let mut decoder = open_decoder(client, &dev, mode)?;
+        let mut format = client.video_format();
+        let mut decoder = open_decoder(client, &dev, mode, &format)?;
         let mut lent = read_in_place(client, &mut decoder, &dev, None);
         // Declared after the decoder, so it is joined first on every exit.
         let retire = Retire::spawn(stats.clone())?;
-        let depth = if client.bit_depth >= 10 { 10 } else { 8 };
-        let msb_packed = client.bit_depth >= 10;
         log::info!(
             "pyro: {}x{} {}-bit {}, shard payload {} — decoding",
             mode.width,
             mode.height,
-            depth,
-            if client.chroma_format == punktfunk_core::quic::CHROMA_IDC_444 {
+            format.bit_depth,
+            if format.chroma_format == punktfunk_core::quic::CHROMA_IDC_444 {
                 "4:4:4"
             } else {
                 "4:2:0"
@@ -330,11 +331,10 @@ mod imp {
         let clock_offset = client.clock_offset_shared();
         let video_e2e = client.video_e2e_shared();
         let measure_decode = client.wants_decode_latency();
-        // Nothing-ever-arrived backstop, the one the MediaCodec loops also keep: a session
-        // that receives no AU at all sits connected behind a black surface, and this line is
-        // what separates that from "we received AUs and could not decode them". No keyframe
-        // request rides along — every PyroWave frame is already a keyframe, so there is
-        // nothing for the host to re-send.
+        // Nothing-ever-arrived backstop, as the MediaCodec loop keeps it: a session that
+        // receives no AU sits connected behind a black surface, and this line tells that from
+        // "AUs arrived and could not be decoded". No keyframe request rides along: every
+        // PyroWave frame is already a keyframe.
         let started = Instant::now();
         let mut received: u64 = 0;
         let mut warned_silent = false;
@@ -363,7 +363,7 @@ mod imp {
                 // allocates, which matters on a 4 GB TV box at 4K.
                 drop(decoder);
                 mode = now_mode;
-                decoder = open_decoder(client, &dev, mode)?;
+                decoder = open_decoder(client, &dev, mode, &format)?;
                 lent = read_in_place(client, &mut decoder, &dev, lent);
                 split = SplitWindow::default();
             }
@@ -384,7 +384,19 @@ mod imp {
                 Err(_) => break, // session closed
             };
             received += 1;
-            let _ = client.note_frame_index(frame.frame_index);
+            // A decoder keeps the colour it opened with: a new format (the game turned HDR on
+            // or off) opens a new one. This AU is copied into the new decoder's ring.
+            if let Some(next) = frame.new_format.filter(|f| *f != format) {
+                log::info!("pyro: new format {next:?}, rebuilding the decoder");
+                drop(decoder);
+                format = next;
+                decoder = open_decoder(client, &dev, mode, &format)?;
+                lent = read_in_place(client, &mut decoder, &dev, lent);
+                split = SplitWindow::default();
+            }
+            if client.note_frame_index(frame.frame_index) > 0 {
+                decoder.lost_before();
+            }
             let work_started = (Instant::now(), crate::sys::now_monotonic_ns());
 
             // Receipt stamp: core's reassembly-completion time, not the pull instant — a
@@ -431,6 +443,8 @@ mod imp {
             );
             present.follow(opts.surface_size.load(Ordering::Relaxed))?;
             let size = (picture.width, picture.height);
+            let msb_packed = format.bit_depth >= 10;
+            let depth = if msb_packed { 10 } else { 8 };
             let shown =
                 present.show(picture.views, crop, picture.color, depth, msb_packed, size)?;
             if !shown {
@@ -449,7 +463,7 @@ mod imp {
                 h.report_work(work_started.1, to_submit + gpu, cpu, gpu);
             }
 
-            // No latch callback on this path, so the HUD drops the `display` stage. `decode`
+            // This lane reads no latch time, so the HUD drops the `display` stage. `decode`
             // ends when the GPU finishes, as on desktop (stamped by `retire`); present time is
             // in the split log. E2E is stamped whatever the HUD state: the audio plane steers
             // by `video_e2e`.
@@ -476,27 +490,13 @@ mod imp {
     }
 }
 
-#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+#[cfg(target_os = "android")]
 pub(crate) use imp::{available, run};
 
-/// Off 64-bit Android the codec is not built (see the module docs), so the lane is absent and
-/// the client never advertises `CODEC_PYROWAVE`. Ungated — `nativePyrowaveCapable` is one of
-/// the JNI entry points that links into the host workspace build too.
-#[cfg(not(all(target_os = "android", target_pointer_width = "64")))]
+/// Off Android the lane is absent and the client never advertises `CODEC_PYROWAVE`.
+/// Ungated — `nativePyrowaveCapable` is one of the JNI entry points that links into the
+/// host workspace build too.
+#[cfg(not(target_os = "android"))]
 pub(crate) fn available() -> bool {
     false
-}
-
-/// 32-bit Android only: unreachable behind [`available`], and here so the dispatch in
-/// `crate::decode` needs no `cfg` of its own. Not built off Android at all, where there is no
-/// `ndk` crate to name the window with (and no decode module to call it).
-#[cfg(all(target_os = "android", not(target_pointer_width = "64")))]
-pub(crate) fn run(
-    _client: std::sync::Arc<punktfunk_core::client::NativeClient>,
-    _window: ndk::native_window::NativeWindow,
-    _shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _stats: std::sync::Arc<crate::stats::VideoStats>,
-    _opts: crate::decode::DecodeOptions,
-) {
-    log::error!("pyro: PyroWave is not built for this ABI — the session has no video");
 }

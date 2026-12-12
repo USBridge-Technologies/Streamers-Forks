@@ -6,7 +6,7 @@
 // (off → compact → normal → detailed, matching Android) · three-finger swipe up/down =
 // summon/dismiss the local soft keyboard for typing on the host (`onKeyboardGesture`):
 //
-//  * trackpad (default): the cursor STAYS PUT on touch-down and moves by the finger's
+//  * trackpad: the cursor STAYS PUT on touch-down and moves by the finger's
 //    relative delta with mild acceleration — swipe to nudge, lift and re-swipe to walk it
 //    across, tap to click where it is. This is what makes the cursor reachable on a small
 //    screen.
@@ -21,10 +21,10 @@ import PunktfunkShared
 
 /// How touchscreen fingers drive the host — persisted under `DefaultsKey.touchMode`, latched
 /// per gesture by `StreamLayerUIView` (a Settings change applies from the NEXT touch, and a
-/// gesture never splits across models). `trackpad` is the default: a cursor is the
-/// universally workable model; passthrough only helps hosts/apps that actually speak touch.
-/// Every platform (the ring's Touch mode slot names it on tvOS, dimmed); the machine below
-/// is iOS-only.
+/// gesture never splits across models). `SettingDefault.touchMode` is the default: a cursor
+/// (`trackpad`) is the universally workable model; passthrough only helps hosts/apps that
+/// actually speak touch. Every platform (the ring's Touch mode slot names it on tvOS, dimmed);
+/// the machine below is iOS and visionOS only.
 public enum TouchInputMode: String, CaseIterable, Sendable {
     case trackpad
     case pointer
@@ -82,6 +82,17 @@ enum TouchTuning {
     static func accel(forSpeed speed: CGFloat) -> CGFloat {
         min(1 + accelGain * max(speed - accelSpeedFloor, 0), accelMax)
     }
+
+    /// The pair's turn from `a` to `b` in degrees, signed: + is clockwise on a y-down screen.
+    static func twistDegrees(from a: CGVector, to b: CGVector) -> CGFloat {
+        atan2(a.dx * b.dy - a.dy * b.dx, a.dx * b.dx + a.dy * b.dy) * 180 / .pi
+    }
+
+    /// An undecided pair that turned `degrees` with its centroid `travel` pt from where it formed
+    /// becomes the twist. The twist's fingers are the client's, never the host touchpad's.
+    static func twistArms(degrees: CGFloat, travel: CGFloat) -> Bool {
+        travel < dialSlop && abs(degrees) >= dialArmDeg
+    }
 }
 
 #if os(iOS) || os(visionOS)
@@ -127,6 +138,10 @@ final class TouchMouse {
 
     /// No gesture in flight (all fingers up) — the view uses this to release its mode latch.
     var isIdle: Bool { !sessionActive && lastPos.isEmpty }
+    /// Every finger down now, by identity, in view points: the view's touchpad contacts.
+    var fingers: [ObjectIdentifier: CGPoint] { lastPos }
+    /// The twist armed, so this gesture's fingers are the client's, not the host touchpad's.
+    var holdsFingers: Bool { dial?.armed == true }
 
     private var trackpad = true
     /// Last known position per active finger (identity key) — kept because moved events only
@@ -236,10 +251,7 @@ final class TouchMouse {
         guard var d = dial, d.armed || !scrollLocked,
               let a = lastPos[d.keys.0], let b = lastPos[d.keys.1]
         else { return false }
-        let v = CGVector(dx: b.x - a.x, dy: b.y - a.y)
-        let cross = d.vec.dx * v.dy - d.vec.dy * v.dx
-        let dot = d.vec.dx * v.dx + d.vec.dy * v.dy
-        let phi = atan2(cross, dot) * 180 / .pi // signed; + = clockwise on a y-down screen
+        let phi = Tuning.twistDegrees(from: d.vec, to: CGVector(dx: b.x - a.x, dy: b.y - a.y))
         let c = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
         if !d.armed {
             let travel = hypot(c.x - d.anchor.x, c.y - d.anchor.y)
@@ -250,7 +262,7 @@ final class TouchMouse {
                 return false
             }
             // Undecided: the scroll goes out now, provisionally.
-            if abs(phi) < Tuning.dialArmDeg { return false }
+            if !Tuning.twistArms(degrees: phi, travel: travel) { return false }
             rollBackProvisional()
             d.armed = true
             moved = true // a twist is never a tap…
@@ -455,9 +467,8 @@ final class TouchMouse {
         scrollClose(PUNKTFUNK_SCROLL_PHASE_CANCEL)
     }
 
-    /// Three+ fingers → the keyboard swipe, never scroll (the documented vocabulary is
-    /// TWO-finger scroll; 3+ only fell into the scroll path as an accident of its old `>= 2`
-    /// bound). The centroid is anchored per finger count — real fingers never land or lift in
+    /// Three+ fingers → the keyboard swipe, never scroll (the vocabulary is TWO-finger
+    /// scroll). The centroid is anchored per finger count — real fingers never land or lift in
     /// the same event, so a count change must re-anchor rather than read as travel — and the
     /// gesture fires at most once, when the vertical travel crosses the threshold: up = show
     /// the local soft keyboard, down = dismiss it.

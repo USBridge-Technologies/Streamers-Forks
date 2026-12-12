@@ -9,9 +9,16 @@
 //! portal needs an interactive grant a headless host cannot answer. A gamescope
 //! session uses [`gamescope`], text on its Xwayland.
 //! [`windows`] watches `WM_CLIPBOARDUPDATE` and serves via `WM_RENDERFORMAT`.
+//! [`macos`] polls `NSPasteboard`'s change count and writes a client offer once fetched.
 
 #[cfg(target_os = "linux")]
 mod gamescope;
+/// Pasteboard types ↔ wire MIMEs and the change-count ledger. No AppKit, so its tests also
+/// run off macOS; [`macos`] is the only production caller.
+#[cfg(any(target_os = "macos", test))]
+mod macfmt;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
 mod mutter;
 #[cfg(target_os = "linux")]
@@ -19,7 +26,7 @@ mod wayland;
 #[cfg(target_os = "windows")]
 mod windows;
 /// Win32 clipboard ↔ wire bytes (CF_HTML offsets, UTF-16, RTF NULs). No Win32
-/// crate, so tests run on every host; [`windows`] is the only production caller.
+/// crate, so its tests also run on Linux; [`windows`] is the only production caller.
 #[cfg(any(target_os = "windows", test))]
 mod winfmt;
 
@@ -55,11 +62,13 @@ pub enum PasteResponder {
     /// Compositor `send` pipe; write bytes and close (EOF finishes the paste).
     #[cfg(target_os = "linux")]
     Fd(OwnedFd),
-    /// Mutter actor owns the `SelectionWrite` fd and the required `SelectionWriteDone`.
+    /// The backend writes the bytes itself: Mutter's actor owns the `SelectionWrite` fd and the
+    /// required `SelectionWriteDone`; gamescope's thread sets the requestor's X property.
     #[cfg(target_os = "linux")]
     Channel(tokio::sync::oneshot::Sender<Vec<u8>>),
-    /// `WM_RENDERFORMAT` handler blocks the message-loop thread; `std::sync::mpsc`.
-    #[cfg(target_os = "windows")]
+    /// `std::sync::mpsc`: the `WM_RENDERFORMAT` handler blocks the Windows message-loop thread on
+    /// it; the macOS backend polls it from its own thread.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Sync(std::sync::mpsc::Sender<Vec<u8>>),
 }
 
@@ -75,7 +84,7 @@ impl PasteResponder {
             PasteResponder::Channel(tx) => {
                 let _ = tx.send(bytes);
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PasteResponder::Sync(tx) => {
                 let _ = tx.send(bytes);
             }
@@ -132,7 +141,7 @@ impl<R: std::io::Read + AsFd> std::io::Read for Patient<R> {
 }
 
 /// Blocking; reads a host selection transfer to EOF. A selection over [`CLIP_FETCH_CAP`] fails
-/// the read: its first 64 MiB is a broken file, not a smaller one. A source silent for
+/// the read: its truncated prefix is a broken file, not a smaller one. A source silent for
 /// [`READ_TIMEOUT`] fails it too.
 #[cfg(target_os = "linux")]
 fn read_capped(r: impl std::io::Read + AsFd) -> anyhow::Result<Vec<u8>> {
@@ -157,6 +166,8 @@ pub enum HostClipboard {
     Gamescope(gamescope::GamescopeClipboard),
     #[cfg(target_os = "windows")]
     Windows(windows::WindowsClipboard),
+    #[cfg(target_os = "macos")]
+    MacOs(macos::MacClipboard),
 }
 
 impl HostClipboard {
@@ -195,6 +206,12 @@ impl HostClipboard {
             let (b, rx) = windows::WindowsClipboard::open().await?;
             Ok((HostClipboard::Windows(b), rx))
         }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = target;
+            let (b, rx) = macos::MacClipboard::open(macos::Board::General).await?;
+            Ok((HostClipboard::MacOs(b), rx))
+        }
     }
 
     /// Empty means nothing to offer.
@@ -208,6 +225,8 @@ impl HostClipboard {
             HostClipboard::Gamescope(g) => g.current_wire_mimes(),
             #[cfg(target_os = "windows")]
             HostClipboard::Windows(w) => w.current_wire_mimes(),
+            #[cfg(target_os = "macos")]
+            HostClipboard::MacOs(m) => m.current_wire_mimes(),
         }
     }
 
@@ -225,6 +244,11 @@ impl HostClipboard {
             #[cfg(target_os = "windows")]
             HostClipboard::Windows(w) => {
                 w.set_offer(wire_mimes);
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            HostClipboard::MacOs(m) => {
+                m.set_offer(wire_mimes);
                 Ok(())
             }
         }
@@ -246,11 +270,16 @@ impl HostClipboard {
                 w.clear_offer();
                 Ok(())
             }
+            #[cfg(target_os = "macos")]
+            HostClipboard::MacOs(m) => {
+                m.clear_offer();
+                Ok(())
+            }
         }
     }
 
     /// Data-control blocks on a pipe (offloaded); Mutter round-trips D-Bus; gamescope
-    /// converts on its Xwayland; Windows reads on a blocking thread.
+    /// converts on its Xwayland; Windows and macOS read on their own backend thread.
     pub async fn read_current(self: &Arc<Self>, wire_mime: &str) -> anyhow::Result<Vec<u8>> {
         match &**self {
             #[cfg(target_os = "linux")]
@@ -270,6 +299,8 @@ impl HostClipboard {
             HostClipboard::Gamescope(g) => g.read_current(wire_mime).await,
             #[cfg(target_os = "windows")]
             HostClipboard::Windows(w) => w.read_current(wire_mime).await,
+            #[cfg(target_os = "macos")]
+            HostClipboard::MacOs(m) => m.read_current(wire_mime).await,
         }
     }
 }
@@ -322,17 +353,35 @@ pub fn wayland_candidates(wire: &str) -> &'static [&'static str] {
     }
 }
 
+/// KeePassXC and other KDE-aware password managers add this type to a secret copy.
+#[cfg(target_os = "linux")]
+const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Whether `raw` offers a copy a password manager marked secret. Klipper drops it the same way.
+#[cfg(target_os = "linux")]
+fn secret(raw: &[String]) -> bool {
+    raw.iter().any(|m| m == SECRET_HINT)
+}
+
+/// The type to read `wire` as. A secret copy reads as none.
 #[cfg(target_os = "linux")]
 pub fn pick_wayland_mime(wire: &str, available: &[String]) -> Option<String> {
+    if secret(available) {
+        return None;
+    }
     wayland_candidates(wire)
         .iter()
         .find(|c| available.iter().any(|a| a == *c))
         .map(|c| c.to_string())
 }
 
+/// The wire kinds `raw` offers, aliases folded. A secret copy offers none.
 #[cfg(target_os = "linux")]
 pub fn offer_wire_mimes(raw: &[String]) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
+    if secret(raw) {
+        return out;
+    }
     for m in raw {
         if let Some(wire) = wayland_to_wire(m) {
             if !out.contains(&wire) {
@@ -465,6 +514,17 @@ mod tests {
             "text/html".to_string(),
         ];
         assert_eq!(offer_wire_mimes(&raw), vec![WIRE_TEXT, WIRE_HTML]);
+    }
+
+    /// A copy a password manager marked secret offers nothing and reads nothing.
+    #[test]
+    fn a_secret_copy_offers_nothing() {
+        let raw = vec![
+            "text/plain".to_string(),
+            "x-kde-passwordManagerHint".to_string(),
+        ];
+        assert!(offer_wire_mimes(&raw).is_empty());
+        assert_eq!(pick_wayland_mime(WIRE_TEXT, &raw), None);
     }
 
     #[test]

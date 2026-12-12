@@ -10,6 +10,7 @@ use pf_seats::ipc::{ApiError, Command};
 use pf_seats::{RuntimeState, Seat, SeatId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A profile played within this long gets its seat started at boot.
@@ -81,7 +82,7 @@ impl Supervisor for Socket {
 /// box's host, and not a Linux row on a person's own account: its desktop may hold unsaved work,
 /// and it never starts without its person. A Windows row on an existing account is managed.
 fn managed(seat: &Seat) -> bool {
-    !seat.owner && seat.adopted_uid.is_none()
+    seat.kind.upkeep()
 }
 
 /// The rows of the `wanted` most recent players, newest first, once each, but no row on a
@@ -93,11 +94,11 @@ fn warm_rows(
     now: u64,
     wanted: usize,
 ) -> Vec<String> {
-    let owner = ledger.iter().find(|s| s.owner);
+    let owner = ledger.iter().find(|s| s.kind.is_owner());
     let person = |row: &str| {
         ledger
             .iter()
-            .any(|s| s.id.as_str() == row && s.adopted_uid.is_some())
+            .any(|s| s.id.as_str() == row && s.kind.starts_on_proof())
     };
     let mut recent: Vec<(u64, &str)> = profiles
         .iter()
@@ -152,21 +153,35 @@ fn idle_since(since: Instant, now: Instant, busy: bool, placed: Option<Instant>)
     placed.map_or(since, |placed| since.max(placed))
 }
 
+/// Wakes every [`wait_stop`] once [`wake_stopped`] runs.
+static STOP_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Sleeps for `period`, or until `stop` is raised and [`wake_stopped`] runs. True when stopped.
+/// A flag nothing raises sleeps the whole period.
+pub(crate) fn wait_stop(stop: &AtomicBool, period: Duration) -> bool {
+    let (lock, wake) = &STOP_WAKE;
+    let held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(wake.wait_timeout_while(held, period, |()| !stop.load(Ordering::SeqCst)));
+    stop.load(Ordering::SeqCst)
+}
+
+/// Wakes every [`wait_stop`]. Call it after raising a stop flag. Taking the lock first means a
+/// waiter between its flag check and its wait still hears this. The Linux door raises none.
+#[cfg(any(windows, test))]
+pub(crate) fn wake_stopped() {
+    let (lock, wake) = &STOP_WAKE;
+    drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
+    wake.notify_all();
+}
+
 /// Stops a running seat once nobody has played on it for [`idle_stop`]. A seat whose host
 /// doesn't answer counts as busy: stopping it would be a guess. Only a [`managed`] row idles
-/// out: the owner's runs the plugins and keeps the library.
+/// out: the owner's runs the plugins and keeps the library. It checks every [`IDLE_CHECK`] and
+/// returns once `stop` is raised.
 pub(crate) fn stop_idle(sup: &dyn Supervisor, stop: &AtomicBool) {
     let Some(limit) = idle_stop() else { return };
     let mut busy_at: HashMap<String, Instant> = HashMap::new();
-    while !stop.load(Ordering::SeqCst) {
-        let mut waited = Duration::ZERO;
-        while waited < IDLE_CHECK {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-            waited += Duration::from_secs(1);
-        }
+    while !wait_stop(stop, IDLE_CHECK) {
         let now = Instant::now();
         for seat in sup.seats().into_iter().filter(managed) {
             let id = seat.id.as_str().to_string();
@@ -205,7 +220,7 @@ fn played(snap: &super::Snapshot, at_desk: impl Fn(&Seat) -> bool) -> bool {
                 .get(s.id.as_str())
                 .is_none_or(|o| !o.is_empty())
         })
-        .any(|s| !(s.owner && at_desk(s)))
+        .any(|s| !(s.kind.is_owner() && at_desk(s)))
 }
 
 /// Holds the box awake while anyone plays on a seat ([`crate::sleep_inhibit`]). A supervisor
@@ -258,6 +273,7 @@ pub(crate) fn run_door() {
 mod tests {
     use super::*;
     use crate::profiles::OsAccount;
+    use pf_seats::model::RowKind;
 
     fn seat(id: &str, owner: bool) -> Seat {
         serde_json::from_value(serde_json::json!({
@@ -379,9 +395,9 @@ mod tests {
     #[test]
     fn a_person_s_own_linux_account_never_warms() {
         let mut person = seat(PERSON, false);
-        person.adopted_uid = Some(1500);
+        person.kind = RowKind::linux_person(1500);
         let mut windows = seat(WINDOWS, false);
-        windows.adopted_sid = Some("S-1-5-21-1-2-3-1001".into());
+        windows.kind = RowKind::windows_person("S-1-5-21-1-2-3-1001".into());
         let ledger = [seat(OWNER, true), person, windows];
         let now = 10_000_000;
         let profiles = [
@@ -400,12 +416,32 @@ mod tests {
     #[test]
     fn the_idle_stop_spares_the_owner_and_a_person_s_own_linux_account() {
         let mut person = seat(PERSON, false);
-        person.adopted_uid = Some(1500);
+        person.kind = RowKind::linux_person(1500);
         let mut windows = seat(WINDOWS, false);
-        windows.adopted_sid = Some("S-1-5-21-1-2-3-1001".into());
+        windows.kind = RowKind::windows_person("S-1-5-21-1-2-3-1001".into());
         assert!(managed(&seat(KID, false)));
         assert!(managed(&windows));
         assert!(!managed(&person));
         assert!(!managed(&seat(OWNER, true)));
+    }
+
+    /// A raised stop ends a long wait at once; an unraised one sleeps the period out.
+    #[test]
+    fn a_raised_stop_ends_the_wait() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let raiser = std::sync::Arc::clone(&stop);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            raiser.store(true, Ordering::SeqCst);
+            wake_stopped();
+        });
+        assert!(wait_stop(&stop, Duration::from_secs(60)));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        thread.join().unwrap();
+        assert!(!wait_stop(
+            &AtomicBool::new(false),
+            Duration::from_millis(10)
+        ));
     }
 }

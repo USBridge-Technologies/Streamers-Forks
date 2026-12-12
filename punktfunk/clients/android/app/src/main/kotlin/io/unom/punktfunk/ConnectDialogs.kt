@@ -33,6 +33,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.asciiDigits
+import io.unom.punktfunk.kit.link.DeepLinks
 import io.unom.punktfunk.kit.security.ClientIdentity
 import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.kit.security.KnownHostStore
@@ -108,8 +109,8 @@ internal fun AddHostSheet(
             Button(
                 enabled = !connecting && host.isNotBlank() && port.isNotBlank(),
                 onClick = {
-                    val h = host.trim()
-                    val p = port.toIntOrNull() ?: 9777
+                    // Stored bare, and a pasted port wins: a bracketed IPv6 address dials as typed.
+                    val (h, p) = DeepLinks.typedHost(host, port.toIntOrNull() ?: 9777)
                     val n = hostName
                     scope.launch { sheetState.hide() }.invokeOnCompletion {
                         onDismiss()
@@ -132,7 +133,7 @@ internal fun PairPinDialog(
     pt: PendingTrust,
     services: HostServices,
     identity: ClientIdentity?,
-    onPaired: (fpHex: String) -> Unit,
+    onPaired: (HostServices.Paired.Ok) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -177,8 +178,8 @@ internal fun PairPinDialog(
                             }
                             pairing = false
                             when (paired) {
-                                // Verified host fp — the caller saves it.
-                                is HostServices.Paired.Ok -> onPaired(paired.fp)
+                                // Verified host fp and its ML-DSA-87 pin — the caller saves them.
+                                is HostServices.Paired.Ok -> onPaired(paired)
                                 // Cause-specific: wrong PIN vs not-armed vs unreachable.
                                 is HostServices.Paired.Failed ->
                                     err = context.getString(ConnectErrors.pairMessage(paired.token))
@@ -195,10 +196,10 @@ internal fun PairPinDialog(
 }
 
 /**
- * Edit how a saved host is reached: name, address, port and the Wake-on-LAN MAC. The MAC is
- * learned from the host's advert while it is online; here it is entered or corrected for a host
- * only ever reached by address. [suggestedMacs] prefills it from the live advert when none is
- * learned yet. Opened from the host page, which holds the record's other settings.
+ * Edit a saved host's name and its Wake-on-LAN MAC. The MAC is learned from the host's advert
+ * while it is online; here it is entered or corrected for a host only ever reached by address.
+ * [suggestedMacs] prefills it from the live advert when none is learned yet. Opened from the
+ * host page, which holds the record's other settings and its addresses.
  */
 @Composable
 internal fun EditHostDialog(
@@ -208,8 +209,6 @@ internal fun EditHostDialog(
     onDismiss: () -> Unit,
 ) {
     var name by remember(target) { mutableStateOf(target.name) }
-    var address by remember(target) { mutableStateOf(target.address) }
-    var port by remember(target) { mutableStateOf(target.port.toString()) }
     var mac by remember(target) {
         mutableStateOf(target.mac.ifEmpty { suggestedMacs }.joinToString(", "))
     }
@@ -229,19 +228,6 @@ internal fun EditHostDialog(
                     singleLine = true,
                 )
                 OutlinedTextField(
-                    value = address,
-                    onValueChange = { address = it },
-                    label = { Text(stringResource(R.string.hosts_field_address)) },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = { v -> port = asciiDigits(v).take(5) },
-                    label = { Text(stringResource(R.string.hosts_field_port)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                OutlinedTextField(
                     value = mac,
                     onValueChange = { mac = it },
                     label = { Text(stringResource(R.string.hosts_field_mac)) },
@@ -252,13 +238,10 @@ internal fun EditHostDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = address.isNotBlank(),
                 onClick = {
                     onSave(
                         target.copy(
                             name = name.trim().ifEmpty { target.address },
-                            address = address.trim(),
-                            port = port.toIntOrNull() ?: target.port,
                             mac = KnownHostStore.parseMacs(mac),
                         ),
                     )

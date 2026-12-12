@@ -4,10 +4,10 @@ use super::config::StreamConfig;
 use super::consume::{consume_frame, realtime_minus_monotonic_ns};
 use super::ledger::{pool_ask, PoolCensus, PoolLedger};
 use super::offers::{
-    hdr_modifier_offers, offer_pacing, packed_modifier_offers, probe_producer, DeviceModifiers,
-    ProducerProbe,
+    hdr_modifier_offers, offer_pacing, packed_modifier_offers, planar_modifier_offer,
+    probe_producer, DeviceModifiers, ProducerProbe,
 };
-use super::pacer::{wire_interval, Pacer, RawTimer, RequestListener, HEARTBEAT};
+use super::pacer::{grid_slack, wire_interval, Pacer, RawTimer, RequestListener, HEARTBEAT};
 use super::plan::{
     consumer_kind, resolved_capture_arm, ImportState, NegotiationPlan, PassthroughFallbacks,
 };
@@ -43,8 +43,39 @@ const UNDELIVERED_SWEEP: std::time::Duration = std::time::Duration::from_millis(
 pub(in crate::linux) enum PwCtl {
     /// Stop the loop; the thread unwinds.
     Quit,
-    /// Raise a wake edge with no frame behind it: the consumer's arrival wait ends now.
-    Poke,
+    /// The viewers' gate flipped: the stream follows it ([`Pausable::follow`]).
+    Active,
+}
+
+/// What a pause reaches: the stream and the undelivered sweep, once the loop thread has made
+/// them. Both pointers belong to the loop thread and outlive every dispatch of `on_ctl`.
+struct Pausable {
+    stream: Cell<*mut pw::sys::pw_stream>,
+    sweep: Cell<Option<RawTimer>>,
+}
+
+impl Pausable {
+    /// Pause the stream and the sweep while no viewer is active, and resume both when one
+    /// is. A paused stream keeps its portal session; the producer stops painting into it,
+    /// and resumes as from a fresh start. Before the stream exists this does nothing.
+    fn follow(&self, active: bool) {
+        let stream = self.stream.get();
+        if stream.is_null() {
+            return;
+        }
+        tracing::debug!(active, "pipewire: stream follows the viewers' gate");
+        // SAFETY: the loop thread runs this, and `stream` is the live stream
+        // `pipewire_thread` made, which no dispatch outlives.
+        unsafe { pw::sys::pw_stream_set_active(stream, active) };
+        if let Some(sweep) = self.sweep.get() {
+            let every = if active {
+                UNDELIVERED_SWEEP
+            } else {
+                std::time::Duration::ZERO
+            };
+            sweep.update(every, every);
+        }
+    }
 }
 
 /// The loop thread's ends of what it shares with the capturer: frames go out through `queue`
@@ -52,7 +83,8 @@ pub(in crate::linux) enum PwCtl {
 pub(super) struct LoopEnds {
     /// Arrivals awaiting their renders. A consumer that falls behind loses the oldest.
     pub(super) queue: FrameQueue,
-    pub(super) wake: SyncSender<()>,
+    /// The only strong reference: the consumer sees the channel close when the loop ends.
+    pub(super) wake: Arc<SyncSender<()>>,
     pub(super) viewers: Arc<super::share::Viewers>,
     pub(super) shared: StreamShared,
     pub(super) cursor_slot: CursorSlot,
@@ -78,13 +110,15 @@ pub(super) fn pipewire_thread(
     // instead of blocking to process exit. Hold the attachment for the loop's life. The
     // registry probe below also runs the loop; `quit_seen` keeps a quit during it terminal.
     let quit_seen = Rc::new(Cell::new(false));
+    let pausable = Rc::new(Pausable {
+        stream: Cell::new(std::ptr::null_mut()),
+        sweep: Cell::new(None),
+    });
     let _quit_attach = {
         let (quit_loop, seen) = (mainloop.clone(), quit_seen.clone());
-        // This clone dies with the thread, like the one `.process` holds: the consumer
-        // still sees the channel close when the loop ends.
-        let (poke_wake, viewers) = (ends.wake.clone(), ends.viewers.clone());
+        let (pause, gate) = (pausable.clone(), ends.shared.active.clone());
         quit_rx.attach(loop_, move |ctl| {
-            on_ctl(ctl, &quit_loop, &seen, &poke_wake, &viewers)
+            on_ctl(ctl, &quit_loop, &seen, &pause, &gate)
         })
     };
     let context = pw::context::ContextRc::new(&mainloop, None).context("pw Context")?;
@@ -92,7 +126,7 @@ pub(super) fn pipewire_thread(
     // Lazy driver (PipeWire ≥ 1.2.7 "headless server" scheduling): the producer paints only
     // in a graph cycle this stream starts, so the encode loop owns the tick and no second
     // clock beats against it. Only a producer that emits RequestProcess (Mutter ≥ 49 virtual
-    // monitors) may be driven this way; any other stays the driver as before.
+    // monitors) may be driven this way; any other stays the driver.
     let probe = probe_producer(&core, &mainloop, cfg.node_id);
     let lazy = cfg.opts.lazy && probe.supports_request;
     if quit_seen.get() {
@@ -122,7 +156,10 @@ pub(super) fn pipewire_thread(
     // A driven producer paints only in cycles this stream starts; the pacer starts one per
     // request, no sooner than a wire interval after the last. Every entry point runs on this
     // thread. The stream pointer lands once the stream exists.
-    let pacer = lazy.then(|| Pacer::new(wire_interval(cfg.preferred, cfg.opts.stream_hz)));
+    let pacer = lazy.then(|| {
+        let interval = wire_interval(cfg.preferred, cfg.opts.stream_hz);
+        Pacer::new(interval, grid_slack(cfg.preferred, interval))
+    });
     let importer_exit = ClearImporter::hand_over(importer, &ends.importer);
     let data = listener_state(
         &cfg,
@@ -136,6 +173,7 @@ pub(super) fn pipewire_thread(
     if let Some(p) = &pacer {
         p.stream.set(stream.as_raw_ptr());
     }
+    pausable.stream.set(stream.as_raw_ptr());
 
     let _listener = stream
         .add_local_listener_with_user_data(data)
@@ -146,7 +184,13 @@ pub(super) fn pipewire_thread(
         .process(|stream, ud| on_process(&stream.as_raw_ptr(), ud))
         .register()
         .context("register stream listener")?;
-    let _requeue = install_ledger(loop_, &stream, &ledger, requeue_rx, sync.is_some());
+    let _requeue = install_ledger(
+        loop_,
+        &stream,
+        &ledger,
+        requeue_rx,
+        sync.is_some().then_some(&*pausable),
+    );
 
     log_format_offer(&cfg.opts);
     let pods = build_params(&cfg, &probe, &offer, sync.is_some())?;
@@ -161,13 +205,14 @@ pub(super) fn pipewire_thread(
     Ok(())
 }
 
-/// The capturer's control channel, on the loop thread.
+/// The capturer's control channel, on the loop thread. A gate flip reads the gate here, so
+/// two flips that arrive out of order still leave the stream as the gate is.
 fn on_ctl(
     ctl: PwCtl,
     mainloop: &pw::main_loop::MainLoopRc,
     quit_seen: &Cell<bool>,
-    wake: &SyncSender<()>,
-    viewers: &super::share::Viewers,
+    pausable: &Pausable,
+    gate: &std::sync::atomic::AtomicBool,
 ) {
     match ctl {
         PwCtl::Quit => {
@@ -175,13 +220,7 @@ fn on_ctl(
             quit_seen.set(true);
             mainloop.quit();
         }
-        // A full channel already holds an edge; the consumer wakes either way.
-        PwCtl::Poke => {
-            let _ = wake.try_send(());
-            if viewers.fanned() {
-                viewers.wake_joined();
-            }
-        }
+        PwCtl::Active => pausable.follow(gate.load(Ordering::Relaxed)),
     }
 }
 
@@ -335,6 +374,8 @@ struct Offer {
     modifiers_bgra: Vec<u64>,
     /// Per-format 10-bit modifiers, in [`HDR_FORMAT_ORDER`].
     hdr_modifiers: Vec<(VideoFormat, Vec<u64>)>,
+    /// The producer's own NV12/P010 modifiers. Empty withholds that pod.
+    planar: Vec<u64>,
     /// The PyroWave device's Vulkan list joined the packed offer.
     extend_pyrowave: bool,
     /// Ask for dmabufs at all.
@@ -370,8 +411,8 @@ fn open_importer(plan: &NegotiationPlan, full_range: bool) -> Option<pf_zerocopy
             } else {
                 "NV12"
             },
-            "zero-copy: offering the producer's own planar LINEAR DMA-BUF first (no host \
-             RGB CSC; PUNKTFUNK_PIPEWIRE_NV12=0 restores the packed-RGB negotiation)"
+            "zero-copy: offering the producer's own planar DMA-BUF first (no host RGB CSC; \
+             PUNKTFUNK_PIPEWIRE_NV12=0 restores the packed-RGB negotiation)"
         );
     }
     importer
@@ -384,6 +425,7 @@ fn resolve_offer(cfg: &StreamConfig, ladder: &Ladder, lists: &DeviceModifiers) -
     // and the PyroWave Vulkan list, finalized by `dmabuf_modifiers_for_producer`.
     let (modifiers, modifiers_bgra, extend_pyrowave) = packed_modifier_offers(cfg, ladder, lists);
     let hdr_modifiers = hdr_modifier_offers(cfg, ladder, lists);
+    let planar = planar_modifier_offer(cfg, ladder);
     if extend_pyrowave {
         tracing::info!(
             count = modifiers.len(),
@@ -396,6 +438,7 @@ fn resolve_offer(cfg: &StreamConfig, ladder: &Ladder, lists: &DeviceModifiers) -
         modifiers,
         modifiers_bgra,
         hdr_modifiers,
+        planar,
         extend_pyrowave,
         want_dmabuf,
     }
@@ -468,17 +511,16 @@ fn log_resolved_arm(cfg: &StreamConfig, offer: &Offer, ladder: &Ladder) {
     } else if consumer.cpu_is_downgrade() {
         // No dmabuf advertised: this is the CPU path. `raw_dmabuf_latched` already caught a
         // latched downgrade. Warn for every GPU consumer; software wants CPU frames.
-        // `consumer_kind` is per-session so a PyroWave session on an NVIDIA host still warns
-        // (the host-global encoder pref would have called it NVENC and logged nothing).
+        // `consumer_kind` is per-session, so a PyroWave session on an NVIDIA host warns as
+        // PyroWave, not NVENC.
         tracing::warn!(
             consumer = consumer.as_str(),
             "{} encode with the CPU capture path (per-frame de-pad + CSC + upload) — \
-             zero-copy is off for this capture ({}); set PUNKTFUNK_ZEROCOPY=1 to restore the \
-             dmabuf default",
+             zero-copy is off for this capture ({})",
             consumer.as_str(),
             // The knob's own grammar decided (`pf_zerocopy`); a set-but-on value is not the cause.
             if !pf_zerocopy::enabled() {
-                "PUNKTFUNK_ZEROCOPY is off"
+                "PUNKTFUNK_ZEROCOPY is off; set it to 1 to restore the dmabuf default"
             } else if opts.want_hdr && !policy.hdr_cuda_ok {
                 // `build_importer` drops HDR when the encoder cannot take packed 10-bit
                 // CUDA. Naming the output format would send the reader to the wrong knob.
@@ -516,7 +558,7 @@ fn log_format_offer(opts: &CaptureOpts) {
     if opts.want_hdr {
         tracing::info!(
             "HDR capture: offering xBGR_210LE/xRGB_210LE DMA-BUF modifiers (LINEAR always) \
-             with MANDATORY BT.2020 + SMPTE-2084 (PQ) colorimetry"
+             with mandatory BT.2020 + SMPTE-2084 (PQ) colorimetry"
         );
     }
 }
@@ -546,10 +588,10 @@ fn build_params(
             // downgrade. Order is the fix — see the NVIDIA note on `HDR_FORMAT_ORDER`. First
             // compatible pod wins, so gamescope's P010 pass leads when the encoder takes it.
             let mut pods = Vec::with_capacity(HDR_FORMAT_ORDER.len() + 1);
-            if plan.prefer_native_p010 {
+            if plan.prefer_native_p010 && !offer.planar.is_empty() {
                 pods.push(build_hdr_dmabuf_format(
                     VideoFormat::P010_10LE,
-                    &[0],
+                    &offer.planar,
                     preferred,
                     pacing,
                     range,
@@ -584,10 +626,10 @@ fn build_params(
             // gamescope's own 10-bit SDR, in the HDR set's order: P010 leads when the encoder
             // takes it, then packed 10-bit. The 8-bit pods stay behind as the fallback, so a
             // gamescope whose 10-bit pods are PQ-only still links.
-            if plan.prefer_native_p010 {
+            if plan.prefer_native_p010 && !offer.planar.is_empty() {
                 pods.push(build_sdr10_dmabuf_format(
                     VideoFormat::P010_10LE,
-                    &[0],
+                    &offer.planar,
                     preferred,
                     pacing,
                     range,
@@ -599,12 +641,12 @@ fn build_params(
                 )?);
             }
         }
-        if plan.prefer_native_nv12 {
+        if plan.prefer_native_nv12 && !offer.planar.is_empty() {
             // First compatible consumer pod wins. Pinning BT.709 at the session's range selects
             // gamescope's RGB→NV12 shader with our bitstream colorimetry.
             pods.push(build_dmabuf_format(
                 VideoFormat::NV12,
-                &[0],
+                &offer.planar,
                 preferred,
                 pacing,
                 range,
@@ -793,11 +835,11 @@ fn on_param_changed(ud: &mut UserData, id: u32, param: Option<&Pod>) {
 }
 
 /// `.process`, over the buffers of the stream that runs it: latest frame only. The newest
-/// buffer passes the birth gate, then a stale-frame skip, then [`consume_frame`]. It is
-/// requeued exactly once, unless a hold took it: then the hold owns the requeue
-/// ([`PoolLedger::done`]), and doing both hands the producer the buffer twice. Dequeue and
-/// requeue stay outside `catch_unwind`, where a panic would strand the buffer and shrink the
-/// fixed pool.
+/// buffer passes the birth gate, a stale-frame skip and the damage gate, then
+/// [`consume_frame`]. It is requeued exactly once, unless a hold took it: then the hold owns
+/// the requeue ([`PoolLedger::done`]), and doing both hands the producer the buffer twice.
+/// Dequeue and requeue stay outside `catch_unwind`, where a panic would strand the buffer and
+/// shrink the fixed pool.
 fn on_process(stream: &dyn StreamBuffers, ud: &mut UserData) {
     let Some((newest, drained)) = drain_to_newest(stream, ud) else {
         return;
@@ -810,7 +852,7 @@ fn on_process(stream: &dyn StreamBuffers, ud: &mut UserData) {
             pool_depth = depth,
             high_water = ud.pool.high_water,
             drained,
-            "pipewire buffer pool negotiated — the producer's ACTUAL count \
+            "pipewire buffer pool negotiated — the producer's actual count \
              (add_buffer/remove_buffer): the deferred-requeue budget, and the rewrite \
              window for any frame published without a hold"
         );
@@ -993,10 +1035,10 @@ fn drain_to_newest(
 /// (the real mode never applied).
 const GATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Sacrificial birth mode (kwin.rs `create`): frame and cursor meta are in the doomed size
-/// until renegotiation, so `false` holds this buffer back. Self-disarms on the expected size,
-/// or after [`GATE_DEADLINE`]: degraded dims beat a first-frame-timeout retry loop if the
-/// promised renegotiation never comes.
+/// Sacrificial birth mode (`create` in pf-vdisplay's `kwin/mod.rs`): frame and cursor meta
+/// are in the doomed size until renegotiation, so `false` holds this buffer back.
+/// Self-disarms on the expected size, or after [`GATE_DEADLINE`]: degraded dims beat a
+/// first-frame-timeout retry loop if the promised renegotiation never comes.
 fn birth_gate(ud: &mut UserData) -> bool {
     let Some((ew, eh)) = ud.expect_dims else {
         return true;
@@ -1175,15 +1217,16 @@ struct LedgerSources<'l> {
 }
 
 /// Wire the ledger to the loop: the receiver where a withheld buffer rejoins, and, with
-/// explicit sync (`sweep`), the timer that recovers buffers that never arrived. Holds on
-/// published frames park their release from whichever thread drops last and wake `requeue_rx`;
-/// a withheld buffer rejoins only on the loop thread — here or in `try_defer`.
+/// explicit sync, the timer that recovers buffers that never arrived. `sweep` is where a
+/// pause finds that timer. Holds on published frames park their release from whichever
+/// thread drops last and wake `requeue_rx`; a withheld buffer rejoins only on the loop
+/// thread — here or in `try_defer`.
 fn install_ledger<'l>(
     loop_: &'l pw::loop_::Loop,
     stream: &pw::stream::Stream,
     ledger: &Arc<PoolLedger>,
     requeue_rx: pw::channel::Receiver<()>,
-    sweep: bool,
+    sweep: Option<&Pausable>,
 ) -> LedgerSources<'l> {
     // A `BufferHold` dropping on any thread only parks and wakes; this loop-thread callback
     // (or `try_defer`, whichever runs first) is where a withheld buffer rejoins.
@@ -1196,12 +1239,17 @@ fn install_ledger<'l>(
     });
     // On a timer, not from `.process`: a producer whose whole pool went undelivered sends
     // nothing more, and `.process` never runs again.
-    let undelivered = sweep.then(|| {
+    let undelivered = sweep.map(|pausable| {
         let ledger = ledger.clone();
         // SAFETY: the loop thread dispatches this between callbacks, and the ledger lists only
         // buffers the stream still has.
         let timer = loop_.add_timer(move |_| unsafe { ledger.recover_undelivered() });
         let _ = timer.update_timer(Some(UNDELIVERED_SWEEP), Some(UNDELIVERED_SWEEP));
+        use pw::loop_::IsSource;
+        pausable.sweep.set(Some(RawTimer {
+            utils: loop_.as_raw().utils,
+            source: timer.as_ptr(),
+        }));
         timer
     });
     LedgerSources {
@@ -1316,6 +1364,7 @@ mod tests {
             modifiers: vec![0],
             modifiers_bgra: vec![0],
             hdr_modifiers: Vec::new(),
+            planar: vec![0],
             extend_pyrowave: false,
             want_dmabuf: true,
         }
@@ -1876,6 +1925,7 @@ mod callbacks {
         fn new() -> Rig {
             static IDENTITY: AtomicU64 = AtomicU64::new(0x5e55_1200_0000);
             let (wake, _wake) = std::sync::mpsc::sync_channel(1);
+            let wake = Arc::new(wake);
             let (requeue, _requeue) = pipewire::channel::channel::<()>();
             let health = pf_zerocopy::zero_copy_health(IDENTITY.fetch_add(1, Relaxed));
             let shared = StreamShared::new(health);
@@ -2033,8 +2083,9 @@ mod callbacks {
         assert_eq!(rig.back(), [c]);
     }
 
-    /// PipeWire below 1.6: the producer sends a buffer again while its hold is out. The
-    /// new frame re-holds it, the stale hold releases nothing, and it rejoins once.
+    /// A producer without `node.reliable` (PipeWire 1.6+, off by default) can send a buffer
+    /// again while its hold is out. The new frame re-holds it, the stale hold releases
+    /// nothing, and it rejoins once.
     #[test]
     fn a_resent_buffer_is_reheld_under_the_new_frame() {
         let pool = dmabufs::<4>();

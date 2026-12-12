@@ -18,7 +18,7 @@ struct ConsoleHomeView: View {
     /// Something to say that has no screen of its own — a deep link that went nowhere. The
     /// console shows it as a toast; the app's alert stays out of the way while the console is up.
     @Binding var notice: String?
-    /// A pairing asked for outside the console (the trust card's "Pair instead", a Mac host
+    /// A pairing asked for outside the console (the trust card's "Pair with PIN…", a Mac host
     /// window): the console's Pair screen takes it. Cleared once taken.
     @Binding var pairing: StoredHost?
     /// A link waiting on the player's word: the console asks, in place of a system alert.
@@ -26,18 +26,15 @@ struct ConsoleHomeView: View {
     let runLink: (ContentView.DeepLinkConfirm) -> Void
     /// The console could not be built (no Metal device, or the shell refused).
     let onFailed: () -> Void
-    let onPaired: (StoredHost, Data) -> Void
+    let onPaired: (StoredHost, PairedHost) -> Void
     /// The last argument is the profile the console's own picker chose, and what opens it.
     let connect: (StoredHost, PresetSelection, ConnectFlow.ProfileChoice) -> Void
     let connectDiscovered: (DiscoveredHost) -> Void
-    let requestAccess: (StoredHost) -> Void
-    let requestAccessDiscovered: (DiscoveredHost) -> Void
     let launchTitle: (LibraryTarget, String, ConnectFlow.ProfileChoice) -> Void
     let connectShelf: (LibraryTarget) -> Void
     let wakeOnly: (StoredHost) -> Void
     /// The console asked to quit: a Mac's exit question answered yes, or a Back the console
-    /// did not take. On a TV the press is the system's, so nothing is bound while the console
-    /// sits at its root and this never fires there.
+    /// did not take. Only a Mac acts on it (`ContentView.quitApp`).
     var onQuit: () -> Void = {}
     /// The host parked the connect for its operator; the console draws the wait.
     var awaitingApproval = false
@@ -105,18 +102,19 @@ struct ConsoleHomeView: View {
         entry = nil
         guard
             let built = ConsoleModel(
-                entry: opening?.host, pin: opening.flatMap(preset(of:)), store: store,
+                entry: opening?.host, stream: opening?.stream ?? false,
+                pin: opening.flatMap(preset(of:)), store: store,
                 discovery: discovery, presets: presets, power: .shared, nowPlaying: .shared,
                 waker: waker,
                 actions: ConsoleModel.Actions(
                     connect: connect, connectDiscovered: connectDiscovered,
-                    requestAccess: requestAccess, requestAccessDiscovered: requestAccessDiscovered,
                     launchTitle: launchTitle, connectShelf: connectShelf, wakeOnly: wakeOnly,
                     cancelConnect: { self.model.disconnect() },
                     showStream: { self.model.revealStream() },
                     holding: { self.model.consoleHold = $0 },
                     paired: onPaired, quit: onQuit))
         else {
+            entry = opening // the app's own UI takes the shelf, and its stream, instead
             onFailed()
             return
         }

@@ -10,6 +10,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import Section from "@unom/ui/section";
 import { toast } from "@unom/ui/toast";
+import { motion } from "motion/react";
 import { type FC, useState } from "react";
 import {
 	getGetDisplayMonitorsQueryKey,
@@ -36,7 +37,7 @@ import { usePlatform } from "@/api/platform";
 import { useDialogs } from "@/components/dialogs";
 import { DocsLink } from "@/components/docs-link";
 import { QueryState } from "@/components/query-state";
-import { Stagger } from "@/components/stagger";
+import { ROW, Stagger } from "@/components/stagger";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { RowActions } from "@/components/ui/menu";
 import { apiErrorMessage } from "@/lib/errors";
@@ -58,7 +59,7 @@ export const SectionDisplays: FC = () => {
 	const settings = useGetDisplaySettings();
 	const monitors = useGetDisplayMonitors();
 	// Create/release arrive on the event stream, so the timer only covers the one thing events
-	// cannot express: the per-second countdown on a kept display.
+	// cannot express: the countdown on a kept display.
 	const state = useGetDisplayState({
 		query: {
 			refetchInterval: (q) =>
@@ -110,9 +111,9 @@ export const SectionDisplays: FC = () => {
 	const write = (patch: Partial<DisplayPolicy>) => {
 		if (!policy) return;
 		save.mutate(
-			// `screen` is read back from the server on every write rather than carried
-			// through a component: the monitor rows own it, and a stale copy here is exactly how
-			// applying a preset used to un-pin a mirroring host.
+			// `screen` rides along from the stored policy rather than from a copy kept in a
+			// component: the monitor rows own it, and a stale copy would un-pin a mirroring host
+			// when a preset applies.
 			{ data: { ...policy, ...patch } },
 			{
 				onSuccess: () => {
@@ -148,10 +149,21 @@ export const SectionDisplays: FC = () => {
 		// along or an offline device's saved placement is deleted.
 		const positions = { ...(policy?.layout?.positions ?? {}) };
 		positions[String(d.identity_slot)] = { x, y };
+		// The box stays where it was dropped while the host arranges; the refetch confirms it.
+		qc.setQueryData(getGetDisplayStateQueryKey(), (old: typeof state.data) =>
+			old
+				? {
+						...old,
+						displays: old.displays.map((it) =>
+							it.slot === slot ? { ...it, x, y } : it,
+						),
+					}
+				: old,
+		);
 		saveLayout.mutate(
 			{ data: { positions } },
 			{
-				onSuccess: () => {
+				onSettled: () => {
 					invalidate();
 					qc.invalidateQueries({ queryKey: getGetDisplayStateQueryKey() });
 				},
@@ -173,7 +185,7 @@ export const SectionDisplays: FC = () => {
 				data: {
 					name,
 					fields: effective,
-					game_session: policy?.game_session ?? "auto",
+					game_session: policy?.game_session ?? "dedicated",
 				},
 			},
 			{ onSuccess: invalidate },
@@ -183,7 +195,7 @@ export const SectionDisplays: FC = () => {
 	const renamePreset = async (p: CustomPreset) => {
 		const name = (
 			await promptText({
-				title: m.display_preset_edit(),
+				title: m.common_rename(),
 				label: m.display_preset_name(),
 				defaultValue: p.name,
 			})
@@ -195,7 +207,7 @@ export const SectionDisplays: FC = () => {
 				data: {
 					name,
 					fields: p.fields,
-					game_session: p.game_session ?? "auto",
+					game_session: p.game_session ?? "dedicated",
 				},
 			},
 			{ onSuccess: invalidate },
@@ -205,7 +217,7 @@ export const SectionDisplays: FC = () => {
 	const removePreset = async (p: CustomPreset) => {
 		const ok = await confirm({
 			title: m.display_preset_delete_confirm(),
-			confirmLabel: m.display_preset_delete(),
+			confirmLabel: m.common_delete(),
 			destructive: true,
 		});
 		if (ok) deletePreset.mutate({ id: p.id }, { onSuccess: invalidate });
@@ -216,7 +228,10 @@ export const SectionDisplays: FC = () => {
 	return (
 		<Section maxWidth={false}>
 			<div className="flex flex-col gap-card">
-				<div className="flex flex-wrap items-center gap-3">
+				<motion.div
+					variants={ROW}
+					className="flex flex-wrap items-center gap-3"
+				>
 					<h1 className="text-2xl font-semibold">{m.nav_displays()}</h1>
 					<DocsLink path="virtual-displays" className="text-sm" />
 					{kept.length > 0 && (
@@ -232,11 +247,13 @@ export const SectionDisplays: FC = () => {
 							/>
 						</div>
 					)}
-				</div>
+				</motion.div>
 
-				{/* One group, mounted once both queries settle. Errors stay with each card. */}
+				{/* One group, mounted once all three queries settle. The map card shows the settings and monitors errors. */}
 				<QueryState
-					isLoading={settings.isLoading || monitors.isLoading}
+					isLoading={
+						settings.isLoading || monitors.isLoading || state.isLoading
+					}
 					error={undefined}
 				>
 					<Stagger className="flex flex-col gap-card">
@@ -346,7 +363,7 @@ export const SectionDisplays: FC = () => {
 													data: {
 														name: p.name,
 														fields: effective,
-														game_session: policy.game_session ?? "auto",
+														game_session: policy.game_session ?? "dedicated",
 													},
 												},
 												{ onSuccess: invalidate },

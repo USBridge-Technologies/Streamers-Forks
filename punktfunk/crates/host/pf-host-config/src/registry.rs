@@ -437,6 +437,7 @@ impl Setting {
     }
 }
 
+use pf_paths::seat::{DEFAULT_SEAT_LIMIT, SEAT_SLOTS};
 use Apply::{NextSession, Now, Restart};
 use DefaultValue as D;
 use Group::{Audio, GameMode, Input, Network, Seats, Streaming, System, Video};
@@ -487,15 +488,13 @@ pub static SETTINGS: &[Setting] = &[
     // 0 is the host's pick per compositor (`HostConfig::vdisplay_hz_mult_for`); 1 is off.
     row("vdisplay_hz_mult", "PUNKTFUNK_VDISPLAY_HZ_MULT", Kind::Int { min: 0, max: 4, unit: "×" }, D::Int(0), Video, NextSession, "Display refresh multiple", "configuration").advanced().only(LINUX_WINDOWS),
     // `WIDTHxHEIGHT` sizes the virtual display offers beside the stream's own. The driver skips
-    // any larger than the stream; ADD carries the first 16.
+    // any larger than the stream, and a seat takes none; ADD carries the first 16.
     row("vdisplay_resolutions", "PUNKTFUNK_VDISPLAY_RESOLUTIONS", Kind::List, D::List(VDISPLAY_RESOLUTIONS), Video, NextSession, "Extra resolutions", "configuration").advanced().only(WINDOWS),
     row("portal_cursor_mode", "PUNKTFUNK_PORTAL_CURSOR_MODE", Kind::Enum(&["auto", "embedded", "metadata", "hidden"]), D::Str("auto"), Video, NextSession, "Cursor capture", "configuration")
         .advanced()
         .only(LINUX)
         .spellings(&[("composited", "embedded"), ("meta", "metadata"), ("none", "hidden")]),
-    // usbridge: off by default. Vulkan Video HEVC on AMD/Intel streamed smeared,
-    // flickering colours where VAAPI on the same box is clean; opt in per host.
-    row("vulkan_encode", "PUNKTFUNK_VULKAN_ENCODE", Kind::Bool, D::Bool(false), Video, NextSession, "Vulkan encoding", "configuration").advanced().only(LINUX),
+    row("vulkan_encode", "PUNKTFUNK_VULKAN_ENCODE", Kind::Bool, D::Bool(true), Video, NextSession, "Vulkan encoding", "configuration").advanced().only(LINUX),
     row("direct_capture", "PUNKTFUNK_DIRECT_CAPTURE", Kind::Bool, D::Bool(true), Video, NextSession, "Direct capture", "configuration").advanced().only(LINUX),
     row("lazy_capture", "PUNKTFUNK_LAZY_CAPTURE", Kind::Bool, D::Bool(true), Video, NextSession, "On-demand capture", "configuration").advanced().only(LINUX),
     row("kwin_paced", "PUNKTFUNK_KWIN_PACED", Kind::Bool, D::Bool(false), Video, NextSession, "KWin capture pacing", "kde").advanced().only(LINUX),
@@ -531,10 +530,10 @@ pub static SETTINGS: &[Setting] = &[
         .advanced()
         .spellings(TRI_SPELLINGS),
     // --- Input
-    row("gamepad", "PUNKTFUNK_GAMEPAD", Kind::Enum(GAMEPADS), D::Str("auto"), Input, NextSession, "Default gamepad", "input")
+    row("gamepad", "PUNKTFUNK_GAMEPAD", Kind::Enum(GAMEPADS), D::Str("auto"), Input, NextSession, "Default controller", "input")
         .only(LINUX_WINDOWS)
         .spellings(GAMEPAD_SPELLINGS),
-    row("pen", "PUNKTFUNK_PEN", Kind::Bool, D::Bool(true), Input, NextSession, "Pen input", "input").only(LINUX_WINDOWS),
+    row("pen", "PUNKTFUNK_PEN", Kind::Bool, D::Bool(true), Input, NextSession, "Pen input", "input"),
     row("steam_gadget", "PUNKTFUNK_STEAM_GADGET", TRI, D::Str("auto"), Input, NextSession, "Steam USB gadget", "input")
         .advanced()
         .only(LINUX)
@@ -549,7 +548,7 @@ pub static SETTINGS: &[Setting] = &[
     row("gamescope_splash", "PUNKTFUNK_GAMESCOPE_SPLASH", Kind::Bool, D::Bool(true), GameMode, NextSession, "Startup splash", "gamescope").advanced().only(LINUX),
     row("gamescope_isolate", "PUNKTFUNK_GAMESCOPE_ISOLATE", Kind::Bool, D::Bool(true), GameMode, NextSession, "Per-session isolation", "gamescope").advanced().only(LINUX),
     row("gamescope_grab_cursor", "PUNKTFUNK_GAMESCOPE_GRAB_CURSOR", Kind::Bool, D::Bool(false), GameMode, NextSession, "Grab the cursor", "gamescope").advanced().only(LINUX),
-    row("gamescope_bind", "PUNKTFUNK_GAMESCOPE_BIND", TRI, D::Str("auto"), GameMode, NextSession, "Bind patched gamescope", "gamescope")
+    row("gamescope_bind", "PUNKTFUNK_GAMESCOPE_BIND", TRI, D::Str("auto"), GameMode, NextSession, "Use Punktfunk's gamescope", "gamescope")
         .advanced()
         .only(LINUX)
         .spellings(TRI_SPELLINGS),
@@ -559,8 +558,13 @@ pub static SETTINGS: &[Setting] = &[
         .spellings(TRI_SPELLINGS),
     // --- Network
     row("mdns", "PUNKTFUNK_MDNS", Kind::Bool, D::Bool(true), Network, Restart, "Local discovery", "troubleshooting-connect").advanced(),
+    // Default OFF: without NAT a router decides who reaches an IPv6 listener.
+    row("ipv6", "PUNKTFUNK_IPV6", Kind::Bool, D::Bool(false), Network, Restart, "IPv6", "ports").advanced(),
     row("idle_timeout_ms", "PUNKTFUNK_IDLE_TIMEOUT_MS", Kind::Int { min: 1_000, max: 120_000, unit: "ms" }, D::Int(8_000), Network, Restart, "Disconnect timeout", "configuration").advanced(),
     // --- Seats: what every seat shares (design/web-console-structure-2026-10.md §2.1)
+    // The most seats the box holds. On Windows each takes a display connector from the console
+    // host (`pf_paths::seat::seat_slots`).
+    row("seat_limit", "PUNKTFUNK_SEAT_LIMIT", Kind::Int { min: 1, max: SEAT_SLOTS.len() as i64, unit: "seats" }, D::Int(DEFAULT_SEAT_LIMIT as i64), Seats, Restart, "Seat limit", "profiles").only(LINUX_WINDOWS),
     row("steam_prewarm", "PUNKTFUNK_STEAM_PREWARM", Kind::Int { min: 0, max: 8, unit: "seats" }, D::Int(1), Seats, Restart, "Seats kept warm", "profiles").only(LINUX_WINDOWS),
     // 0 never stops one. The box's seat upkeep reads it once, at start.
     row("seat_idle_stop", "PUNKTFUNK_SEAT_IDLE_STOP_MIN", Kind::Int { min: 0, max: 1_440, unit: "min" }, D::Int(240), Seats, Restart, "Stop idle seats", "profiles").only(LINUX_WINDOWS),
@@ -697,6 +701,14 @@ mod tests {
         );
     }
 
+    /// Linux, Windows and macOS hosts each inject a pen, so the console shows the row on all.
+    #[test]
+    fn pen_input_applies_on_every_host() {
+        let s = find("pen").expect("the row exists");
+        assert!(s.os.is_empty(), "{:?}", s.os);
+        assert_eq!(s.env, "PUNKTFUNK_PEN");
+    }
+
     /// One seat starts with the host by default; a box with no seats has none to start.
     #[test]
     fn seats_are_kept_warm_one_at_a_time() {
@@ -709,11 +721,12 @@ mod tests {
         );
     }
 
-    /// Every Seat default is one group the console shows only while seats are on, and none of
-    /// them caps or stops anything until an operator asks.
+    /// Every Seat default is in one group, which the console shows only while seats are on. No
+    /// mode cap is set by default, and `0` turns the idle stop off.
     #[test]
     fn the_seat_defaults_share_one_group() {
         for id in [
+            "seat_limit",
             "steam_prewarm",
             "seat_idle_stop",
             "seat_end_on_game_exit",

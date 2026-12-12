@@ -8,15 +8,14 @@
 # it, spawned by the shell), plus punktfunk-cli, whose `punktfunk.exe` alias the MSIX manifest
 # references.
 #
-# ⚠ ONE FILE, ONE RELEASE BUILD PER ARCH. Build, clippy and fmt share it. Tests build under the
+# ⚠ ONE FILE, ONE RELEASE BUILD PER ARCH. Build and clippy share it. Tests build under the
 # `ci-test` profile (release without LTO), the only second tree. Every extra tree costs disk, and
 # `cabac_decoder.cpp: fatal error C1069` in openh264-sys2's vendored C++ means the disk ran out,
 # not a source error. Do not add a debug leg.
 #
-# Renamed from windows-msix.yml deliberately, and safely: `github.run_number` is REPO-WIDE in Gitea
-# (consecutive runs of DIFFERENT workflows get consecutive numbers), so the canary MSIX version
-# `<minor>.<run>.0` keeps climbing across the rename — on GitHub, where run_number is per-workflow,
-# this same rename would have reset it to 1 and made every canary sort below the published ones.
+# `github.run_number` is REPO-WIDE in Gitea (consecutive runs of DIFFERENT workflows get
+# consecutive numbers), so the canary MSIX version `<major>.<minor>.<run>.0` keeps climbing
+# across a workflow rename.
 #
 # Two architectures from ONE x64 runner: x86_64-pc-windows-msvc natively and aarch64-pc-windows-msvc
 # by cross-compiling. The x64 MSVC toolset ships an ARM64 cross compiler
@@ -26,13 +25,13 @@
 # build can't do is *run* on the x64 host, so fmt + test run only for x64.
 #
 # ARM64 note: the session builds --no-default-features there (no Skia console UI; streaming is
-# unaffected). rust-skia 0.153.3 publishes aarch64-pc-windows-msvc archives, so the
+# unaffected). rust-skia 0.158.0 publishes aarch64-pc-windows-msvc archives, so the
 # flag can go once the console is wanted on ARM64.
 #
-# NO FFmpeg here since M10 (design/client-native-decode.md §6): the client decodes with
+# NO FFmpeg here (design/client-native-decode.md §6): the client decodes with
 # pf-vkdecode / pf-dxvadec / openh264+rav1d and links no libav* at all, so this workflow sets
-# no FFMPEG_DIR, no PF_FFVK_VULKAN_INCLUDE and prepends nothing to PATH. Nor does the host
-# any more, so nothing provisions an FFmpeg tree.
+# no FFMPEG_DIR and prepends nothing to PATH. Nor does the host, so nothing provisions an
+# FFmpeg tree.
 #
 # The MSVC/WinUI toolchain (cargo/rustup on ASCII paths, NASM, CMake, LLVM, CARGO_HOME,
 # CMAKE_POLICY_VERSION_MINIMUM, …) is baked into the runner's daemon env. Per-checkout / per-arch
@@ -57,17 +56,22 @@
 #   punktfunk-client-setup_<arch>.exe   — per-user installer exe, the DEFAULT download
 #                                         (stable path Steam can launch: overlay + Big Picture work)
 #   punktfunk-client-windows_<arch>-portable.zip — the same file set, no installer
-#   punktfunk-client-windows_<arch>.msix — kept for Microsoft Store compatibility
+#   punktfunk-client-windows_<arch>.msix — the signed MSIX for direct install
+#   punktfunk-client-windows_<arch>_store.msix — unsigned, under the Partner Center identity, for
+#                                         upload to the Microsoft Store. Packed only when the three
+#                                         MSSTORE_* repo variables are set; never on the Release.
 #
 # Registry (public, unom org): https://git.unom.io/unom/-/packages  (generic group)
 # Packaging internals: clients/windows/packaging/README.md.
+# winget: on a stable tag the `winget` job attaches the manifests for both installers, and
+# `winget-source` republishes the REST source (packaging/winget/server).
 #
 # Versioning — single project version; MSIX requires a strictly 4-part numeric version, so:
 #   vX.Y.Z tag -> X.Y.Z.0  (THE release; any -rc/+meta pre-release suffix is dropped for MSIX).
 #                Published to the generic registry + the stable `latest/` alias + attached to the
 #                unified Gitea Release alongside every other platform's artifact.
-#   main push / dispatch -> <next-minor>.<run_number>.0  (canary; base is one minor ahead of the
-#                latest stable tag via scripts/ci/pf-version.ps1, run number climbs monotonically).
+#   main push / dispatch -> <major>.<next-minor>.<run_number>.0  (canary; base is one minor ahead
+#                of the latest stable tag via scripts/ci/pf-version.ps1, run number climbs).
 # Both arches share the version; artifacts are arch-suffixed (..._x64.msix / ..._arm64.msix).
 #
 # Signing (clients/windows/packaging/pack-msix.ps1), first match wins:
@@ -88,7 +92,7 @@ name: windows-client
 # One pending run per workflow+ref: a newer push supersedes the queued/running one and cancels
 # it (a canary only needs the latest commit; each release tag is its own ref so tag runs never
 # cancel each other). Keeps a busy push cadence from piling ~10 queued runs per commit onto the
-# runner fleet. Gitea honors this for push triggers (PR triggers: see gitea#35933).
+# runner fleet. Gitea applies it to push and pull_request runs alike.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -114,6 +118,7 @@ on:
       - 'crates/core/pf-fluent/**'
       - 'crates/core/pf-update-check/**'
       - 'crates/core/punktfunk-core/**'
+      - 'crates/core/vendor/mdns-sd/**'
       - 'l10n/**'
       - 'Cargo.lock'
       - 'Cargo.toml'
@@ -137,6 +142,7 @@ on:
       - 'crates/core/pf-fluent/**'
       - 'crates/core/pf-update-check/**'
       - 'crates/core/punktfunk-core/**'
+      - 'crates/core/vendor/mdns-sd/**'
       - 'l10n/**'
       - 'Cargo.lock'
       - 'Cargo.toml'
@@ -152,7 +158,7 @@ on:
 # NOTE the C/C++ launcher wiring the Linux workflows carry (CMAKE_*_COMPILER_LAUNCHER, CC_*) is
 # deliberately NOT set here. This runner's failure mode under extra compiler processes is the
 # C1069 disk/temp exhaustion documented in windows-host.yml, so sccache-for-MSVC is its own
-# change, to be made with a measurement rather than folded into a reorganisation.
+# change, to be made with a measurement.
 env:
   REGISTRY: git.unom.io
   OWNER: unom
@@ -226,7 +232,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             td: C:\t-a64
             # The session ships without the Skia console UI on ARM64 (streaming unaffected).
-            # rust-skia 0.153.3 publishes the aarch64-pc-windows-msvc archive.
+            # rust-skia 0.158.0 publishes the aarch64-pc-windows-msvc archive.
             session_flags: '--no-default-features'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -244,8 +250,8 @@ jobs:
         shell: pwsh
         run: |
           # CARGO_TARGET_DIR (per-arch, short) dodges the MAX_PATH wall in the CMake-from-source
-          # crates (see this file's header). No FFMPEG_DIR: nothing in this package links libav*
-          # (M10), and pack-msix.ps1 no longer copies runtime DLLs from one.
+          # crates (see this file's header). No FFMPEG_DIR: nothing in this package links libav*,
+          # and pack-msix.ps1 copies no FFmpeg DLLs.
           "CARGO_TARGET_DIR=${{ matrix.td }}" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           rustup target add ${{ matrix.target }}
           rustc --version
@@ -276,20 +282,20 @@ jobs:
         shell: pwsh
         # A daemon that cannot reach S3 fails cargo at `rustc -vV`, before a line compiles — and
         # cargo PINS that failed probe in <target-dir>/.rustc_info.json, so one transient 401
-        # wedges this leg on every later run until the file is deleted. A 2026-09-04 blip cost the
-        # arm64 leg 11 runs that way. Probe once here and drop the wrapper when it fails, so the
-        # cached probe records a success.
+        # wedges this leg on every later run until the file is deleted. Probe once here and drop
+        # the wrapper when it fails, so the cached probe records a success.
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          # Capture before truncating: piping a native command into `Select-Object -First`
-          # stops it early, so $LASTEXITCODE stays unset and $null -ne 0 reads as a failure -
-          # which dropped the cache on a daemon that had just answered.
-          $stats = & sccache --show-stats 2>&1
-          $code = $LASTEXITCODE
-          $stats | Select-Object -First 12 | Write-Output
-          if ($code -ne 0) {
+          # Cargo's own first call. It starts the daemon, which `--show-stats` never does: with
+          # none running that prints zeros and exits 0 against a dead store. Captured before it
+          # is truncated: a native command piped into `Select-Object -First` sets no exit code.
+          $probe = & sccache rustc -vV 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            $probe | Select-Object -First 12 | Write-Output
             Write-Warning "sccache daemon failed to start - building this leg without the cache"
             "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            # The runner ends the step on the last native exit code, and the probe's is handled.
+            $global:LASTEXITCODE = 0
           }
           # A probe that failed on an earlier run stays pinned in the target dir and fails every
           # build after it, whatever the daemon does now. Drop it so cargo probes again.
@@ -299,10 +305,9 @@ jobs:
             Write-Warning "dropped a failed compiler probe cached in $info"
           }
 
-      # All three client binaries, ONCE, in release. The shell spawns punktfunk-session.exe (a
+      # All three client packages, ONCE, in release. The shell spawns punktfunk-session.exe (a
       # package sibling) for every stream, and punktfunk-cli builds the `punktfunk.exe` the manifest
-      # aliases and pack-msix.ps1 requires (bf981027 added the requirement without the build — the
-      # same gap 90c84ef4 closed for deb). --no-default-features on ARM64 is a no-op for the shell.
+      # aliases and pack-msix.ps1 requires. --no-default-features on ARM64 is a no-op for the shell.
       #
       # Release, not debug, for the lint legs below too; tests build under `ci-test` (see the header).
       - name: Build (release)
@@ -312,9 +317,9 @@ jobs:
       - name: Clippy (-D warnings)
         shell: pwsh
         run: |
-          # Every crate in the `paths:` trigger above but punktfunk-core is named here: `cargo
-          # clippy -p X` BUILDS a dependency but only LINTS the packages it is given. The arm64
-          # build has no Skia console and no PyroWave, so those two are x64 only.
+          # `cargo clippy -p X` BUILDS a dependency but only LINTS the packages it is given. Of
+          # the `paths:` crates above, punktfunk-core, pf-fluent and pf-l10n are not named here.
+          # The arm64 build has no Skia console and no PyroWave, so those two are x64 only.
           $pkgs = @('-p','punktfunk-client-windows','-p','punktfunk-client-session','-p','punktfunk-cli','-p','pf-client-core','-p','pf-client-video','-p','pf-presenter','-p','pf-bitstream','-p','pf-vkdecode','-p','pf-dxvadec','-p','pf-update-check')
           $sf = @()
           if ('${{ matrix.target }}' -eq 'aarch64-pc-windows-msvc') { $sf = @('--no-default-features') } else { $pkgs += @('-p','pf-console-ui','-p','pyrowave-sys') }
@@ -373,6 +378,10 @@ jobs:
           # Legacy self-signed path, kept as the fallback for builds without Azure access.
           MSIX_CERT_PFX_B64: ${{ secrets.MSIX_CERT_PFX_B64 }}
           MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+          # The Store package's identity, copied from Partner Center's Product identity page.
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
         run: |
           & clients/windows/packaging/pack-msix.ps1 `
             -Version $env:MSIX_VERSION -Arch ${{ matrix.arch }} `
@@ -437,17 +446,16 @@ jobs:
           # stable release -> `latest/` alias; canary main build -> `canary/` alias.
           $alias = if ($env:GITHUB_REF -like 'refs/tags/v*') { 'latest' } else { 'canary' }
           # version-less, arch-suffixed alias names so each channel keeps one predictable URL.
-          # Under Azure signing there is no .cer, so MSIX_CER_PATH is unset. The quotes below are
-          # load-bearing: "$($env:UNSET)" interpolates to an empty string (a legal key), whereas a
-          # BARE $env:UNSET is $null and a null key is a hard error in a hash literal — which is
-          # exactly how windows-host.yml's publish step broke. Added explicitly rather than relying
-          # on that accident, so removing the quotes can't silently reintroduce it.
+          # Under Azure signing there is no .cer, so MSIX_CER_PATH is unset. An unset $env: var is
+          # $null, and a null key is a hard error in a hash literal, so the .cer entry is added
+          # below only when the path is set.
           $aliasNames = @{ "$($env:MSIX_PATH)" = "$($env:PKG)_${{ matrix.arch }}.msix" }
           if ($env:MSIX_CER_PATH) { $aliasNames[$env:MSIX_CER_PATH] = "$($env:PKG)_${{ matrix.arch }}.cer" }
           # The installer + portable zip (the default download; docs point at these alias URLs).
           if ($env:CLIENT_SETUP_PATH) { $aliasNames[$env:CLIENT_SETUP_PATH] = "punktfunk-client-setup_${{ matrix.arch }}.exe" }
           if ($env:CLIENT_ZIP_PATH) { $aliasNames[$env:CLIENT_ZIP_PATH] = "$($env:PKG)_${{ matrix.arch }}-portable.zip" }
-          $files = @($env:MSIX_PATH, $env:MSIX_CER_PATH, $env:CLIENT_SETUP_PATH, $env:CLIENT_ZIP_PATH) | Where-Object { $_ -and (Test-Path $_) }
+          if ($env:MSIX_STORE_PATH) { $aliasNames[$env:MSIX_STORE_PATH] = "$($env:PKG)_${{ matrix.arch }}_store.msix" }
+          $files = @($env:MSIX_PATH, $env:MSIX_CER_PATH, $env:CLIENT_SETUP_PATH, $env:CLIENT_ZIP_PATH, $env:MSIX_STORE_PATH) | Where-Object { $_ -and (Test-Path $_) }
           if (-not $files) { throw "pack produced no artifacts to publish" }
           function Put($f, $url) {
             # The generic registry makes a versioned path immutable and 409s a re-upload, so a tag
@@ -485,3 +493,98 @@ jobs:
           foreach ($f in @($env:CLIENT_SETUP_PATH, $env:CLIENT_ZIP_PATH, $env:MSIX_PATH, $env:MSIX_CER_PATH)) {
             if ($f -and (Test-Path $f)) { Upsert-GiteaAsset -ReleaseId $rid -File $f }
           }
+
+  # winget manifests for the release the two client legs just attached. A job of its own: one
+  # manifest lists both architectures and each matrix leg holds only its own installer. It hashes
+  # the assets as published, so the manifest cannot disagree with what winget downloads. Stable
+  # tags only, for the reason windows-host.yml gives. It needs both legs, so a failed arm64 leg
+  # holds back the x64 manifest too.
+  winget:
+    needs: client
+    if: startsWith(gitea.ref, 'refs/tags/v')
+    runs-on: windows-amd64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Emit + attach winget manifests
+        shell: pwsh
+        env:
+          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          . scripts/ci/gitea-release.ps1
+          $tag = $env:GITHUB_REF_NAME
+          $rid = Ensure-GiteaRelease -Tag $tag -Name $tag -Prerelease 'auto'
+          $api = "$($env:GITHUB_SERVER_URL)/api/v1/repos/$($env:GITHUB_REPOSITORY)/releases/$rid/assets"
+          $h = @{ Authorization = "token $($env:GITEA_TOKEN)" }
+          $in = Join-Path $env:RUNNER_TEMP 'winget-in'
+          New-Item -ItemType Directory -Force -Path $in | Out-Null
+          $setup = @{}
+          # From a variable, so the pipe walks the assets: piped straight on, the response is one array.
+          $assets = Invoke-RestMethod -Uri $api -Headers $h
+          foreach ($arch in 'x64', 'arm64') {
+            # `*_<arch>.exe` skips the `.sha256` sidecar next to each asset.
+            $asset = @($assets | Where-Object { $_.name -like "punktfunk-client-setup-*_$arch.exe" })
+            if ($asset.Count -ne 1) { throw "expected one $arch client installer on $tag, found $($asset.Count)" }
+            $setup[$arch] = Join-Path $in $asset[0].name
+            Invoke-WebRequest -Uri $asset[0].browser_download_url -Headers $h -OutFile $setup[$arch]
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'winget-out'
+          & scripts/ci/winget-manifest.ps1 -Package PunktfunkClient -Version ($tag -replace '^v', '') `
+            -InstallerPath $setup['x64'] -Arm64InstallerPath $setup['arm64'] -OutDir $out
+          foreach ($f in (Get-ChildItem $out -Filter *.yaml)) {
+            Upsert-GiteaAsset -ReleaseId $rid -File $f.FullName
+          }
+
+  # Republish the winget REST source once the release carries the client manifests.
+  # windows-host.yml's winget-source job does not wait for this workflow, so it can run first and
+  # miss them. Both jobs rebuild the whole catalogue from the releases; the verify step fails if
+  # the other one's upload landed last.
+  winget-source:
+    needs: winget
+    if: startsWith(gitea.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build + test the source catalogue
+        working-directory: packaging/winget/server
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          node build-data.mjs --out data/data.json
+          node test.mjs
+
+      - name: Ship the catalogue to unom-1
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          source: "packaging/winget/server/data/data.json"
+          target: "~/unom-winget/data"
+          strip_components: 4
+          overwrite: true
+
+      # No restart: server.mjs reloads on mtime change. A 404 here means the served catalogue
+      # lacks this version of the client.
+      - name: Verify the served catalogue
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            curl -fsS http://127.0.0.1:3240/healthz
+            echo
+            curl -fsS -o /dev/null "http://127.0.0.1:3240/packageManifests/unom.PunktfunkClient?Version=${GITHUB_REF_NAME#v}"
+            echo "winget source serving the client ${GITHUB_REF_NAME#v}"
+          # `envs:` forwards the runner's variable into the remote shell, as in windows-host.yml.
+          envs: GITHUB_REF_NAME
+        env:
+          GITHUB_REF_NAME: ${{ gitea.ref_name }}

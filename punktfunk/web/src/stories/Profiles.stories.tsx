@@ -12,6 +12,7 @@ import {
 	SeatsDialog,
 } from "@/sections/Profiles/view";
 import {
+	deskPads,
 	profilesDoor,
 	profilesEvery,
 	profilesOne,
@@ -65,7 +66,7 @@ export const AddOnLinux: Story = {
 	),
 };
 
-/** **Add profile** on a host that is not Linux: sharing the desktop is the one choice today. */
+/** **Add profile** on neither Linux nor Windows: sharing the desktop is the one choice. */
 export const AddElsewhere: Story = {
 	render: () => (
 		<AddProfileDialog
@@ -108,6 +109,44 @@ export const WindowsEveryState: Story = {
 	},
 };
 
+/** **Controllers on this host**: one at this PC, a twin of it live on Leon's seat, a DualSense
+ * waiting for Oma's desktop, Kid's Deck live, and Oma's Pro Controller unplugged. */
+export const ControllersOnThisPC: Story = {
+	args: {
+		profiles: { data: profilesWindows, isLoading: false, error: null },
+		seats,
+		pads: { pads: deskPads, busyKey: null, onGive: noop, onRename: noop },
+	},
+};
+
+/** Leon's twin has a name given here: it shows first, the hardware's own name beside it. */
+export const ControllerNamed: Story = {
+	args: {
+		...ControllersOnThisPC.args,
+		pads: {
+			pads: deskPads.map((p) =>
+				p.key === "usb-045e-0b13-s-B20E41" ? { ...p, label: "Leon's pad" } : p,
+			),
+			busyKey: null,
+			onGive: noop,
+			onRename: noop,
+		},
+	},
+};
+
+/** A change is on its way for the DualSense: its select waits, the rest don't. */
+export const ControllerChanging: Story = {
+	args: {
+		...ControllersOnThisPC.args,
+		pads: {
+			pads: deskPads,
+			busyKey: "usb-054c-0ce6-s-94C2D1",
+			onGive: noop,
+			onRename: noop,
+		},
+	},
+};
+
 /** The doctor found a problem: its first error, and **Doctor** to see every check. */
 export const WindowsDoctorError: Story = {
 	args: {
@@ -116,7 +155,7 @@ export const WindowsDoctorError: Story = {
 			...seats,
 			doctor: {
 				message:
-					"The seat display driver isn't installed. Seats put it back when they next start; if this stays, turn seats off and on under Profiles → Seats.",
+					"The seat display driver isn't installed. Seats reinstall it the next time they start. If this message stays, turn seats off and on under Profiles → Seats.",
 				notes: 1,
 				onOpen: noop,
 			},

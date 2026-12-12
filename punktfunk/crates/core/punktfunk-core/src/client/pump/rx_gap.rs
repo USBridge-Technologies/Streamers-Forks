@@ -1,6 +1,7 @@
 //! Splits a receive hole into its two causes: no datagram reached the socket, or this
-//! thread stopped asking. The receive loop wakes on every datagram, else within 1 ms, so
-//! the longest poll-to-poll interval inside a silence is how long the client itself was away.
+//! thread stopped asking. The receive loop wakes on every datagram, else within 8 ms, so
+//! the longest poll-to-poll interval inside a silence, less that wait, is how long the client
+//! itself was away.
 //!
 //! [`IngressWindow`] is the periodic `wire ingress` line beside it: what arrived, what FEC
 //! repaired, what was lost, and the longest silence, including the ones below the warning floor.
@@ -144,7 +145,7 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// One steady second at 120 datagrams/s so the cadence is known; returns the clock.
+    /// One steady second at 125 datagrams/s so the cadence is known; returns the clock.
     fn warmed(g: &mut RxGap, t0: Instant) -> (Instant, u64) {
         let mut count = 0;
         for i in 1..=125u64 {

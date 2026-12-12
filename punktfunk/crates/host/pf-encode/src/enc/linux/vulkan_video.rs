@@ -3,10 +3,12 @@
 //! slot (no IDR): HEVC via an explicit short-term RPS, AV1 via `ref_frame_idx` plus
 //! `primary_ref_frame = NONE` (breaks the CDF chain).
 //!
-//! Capture is packed RGB (dmabuf/CPU). The backend imports it, runs on-GPU RGB→4:2:0 compute CSC,
-//! then encodes: 8-bit BT.709 (`rgb2yuv.comp`) or 10-bit BT.2020 (`rgb2yuv10.comp` + HEVC Main10).
-//! Opt-in via `PUNKTFUNK_VULKAN_ENCODE`; gated to HEVC/AV1 plus a device that advertises the encode
-//! op. AV1 encode structs that pinned `ash 0.38` predates live in `vk_av1_encode.rs`.
+//! Capture is packed RGB (dmabuf/CPU) or a producer's NV12/P010. RGB is imported and converted by
+//! the on-GPU compute CSC, or by the VCN's EFC (`RgbDirect`); planar is imported as the encode
+//! source. The CSC writes 8-bit BT.709 (`rgb2yuv.comp`) or 10-bit, BT.2020 PQ (`rgb2yuv10.comp`)
+//! or BT.709 (`rgb2yuv10_709.comp`). `PUNKTFUNK_VULKAN_ENCODE` switches it; it needs HEVC/AV1 and
+//! a device that advertises the encode op. AV1 encode structs that pinned `ash 0.38` predates
+//! live in `vk_av1_encode.rs`.
 //! Evidence: `design/vkenc-probe-harness`.
 // UNSAFE-LINT EXEMPTION: raw ash/Vulkan Video against an app-owned DPB. Wrapping each call would
 // add one `unsafe {}` plus a SAFETY comment that only restates the signature. Clearing this file
@@ -28,13 +30,14 @@ use crate::env_knobs::Knobs;
 use crate::rfi::{
     plan_frame, FramePlan, FrameRef, MidWave, Pending, Recovery, RecoveryPolicy, Wave,
 };
+use crate::unspent::Unspent;
 use crate::{Codec, EncodedFrame, Encoder, EncoderCaps};
 use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use pf_frame::{CapturedFrame, FramePayload, PixelFormat};
 use pf_zerocopy::vkdev::{VkBufferAlloc, VkImageAlloc};
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::os::fd::AsFd;
 
 const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
@@ -88,7 +91,8 @@ const CSC10_SPV: &[u8] = include_bytes!("rgb2yuv10.spv");
 const CSC10_709_SPV: &[u8] = include_bytes!("rgb2yuv10_709.spv");
 /// The CSC shaders' `FULL_RANGE` specialization constant: studio range when clear.
 const CSC_FULL_RANGE_SPEC_ID: u32 = 0;
-/// DPB ring depth (under RADV `maxDpbSlots=17`); also the RFI recovery window.
+/// DPB ring depth; the session's `DPB_SLOTS + 1` fits RADV's `maxDpbSlots` (Mesa 26.3: HEVC 17,
+/// AV1 9). Also the RFI recovery window.
 const DPB_SLOTS: u32 = 8;
 /// In-flight captures with GPU work outstanding. 2 overlaps CSC+encode with the next capture;
 /// backpressure at the 2nd unread frame. Distinct from `DPB_SLOTS` (reference pool).
@@ -108,7 +112,7 @@ const PHASE_SUBMIT: usize = 1;
 const PHASE_WAIT: usize = 2;
 const PHASE_READ: usize = 3;
 const PHASE_NAMES: [&str; 4] = ["import", "submit", "wait", "read"];
-/// 100 ms is six frames at 60 Hz: a healthy phase ends under 10 ms, a field stall runs 300–900.
+/// 100 ms is six frames at 60 Hz, far past any healthy phase.
 const PHASE_SPIKE: std::time::Duration = std::time::Duration::from_millis(100);
 /// One warning per second at most: a run of short stalls would otherwise log every frame.
 const PHASE_SPIKE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -156,7 +160,8 @@ impl PhaseStats {
         Some(done)
     }
 }
-/// AV1 base quantizer (0..=255). CBR overrides per frame; used as the seed and for constant-Q.
+/// AV1 base quantizer (0..=255) in the frame header. Rate control overrides it per frame; no
+/// mode here is constant-Q.
 const AV1_BASE_Q_IDX: u8 = 128;
 
 /// `VK_KHR_video_encode_intra_refresh` latched at open (see [`intra_refresh_caps`]).
@@ -235,14 +240,15 @@ fn intra_refresh_caps(
 struct RgbDirect {
     x_offset: u32, // vk_valve_rgb::CHROMA_OFFSET_*
     y_offset: u32,
-    /// Mode is not 64×16-aligned, so the capture cannot be the encode source under the session's
-    /// ALIGNED `codedExtent` (EFC would read past it). Each frame copies into a per-slot ALIGNED
-    /// BGRA staging image with edge rows/columns duplicated, then encodes from there.
+    /// Mode is not 64×16-aligned and `true_extent` is off, so the capture cannot be the encode
+    /// source under the session's ALIGNED `codedExtent` (EFC would read past it). Each frame
+    /// copies into a per-slot ALIGNED staging image in the capture's RGB format with edge
+    /// rows/columns duplicated, then encodes from there.
     padded: bool,
     /// Unaligned-mode default (`PUNKTFUNK_VULKAN_RGB_TRUE_EXTENT=0` falls back to `padded`):
     /// import the visible-size buffer and pass TRUE-SIZE source `codedExtent`. RADV programs
-    /// nonzero firmware padding from it (Mesa ≥ 24.2 `session_init` from
-    /// `srcPictureResource.codedExtent`; see [`OpenSpec::native_nv12`]).
+    /// nonzero firmware padding from it (`session_init` reads `srcPictureResource.codedExtent`,
+    /// Mesa 24.1 on; see [`OpenSpec::native_nv12`]).
     /// Session/SPS/DPB stay app-aligned.
     true_extent: bool,
 }
@@ -355,7 +361,7 @@ fn log_rgb_direct_source(
             (Err(e), _, None) => e,
             (Ok(_), true, None) => unreachable!("rgb gate and cfg disagree"),
         },
-        "vulkan-encode: EFC RGB-direct encode source (design/vulkan-rgb-direct-encode.md)"
+        "vulkan-encode: EFC RGB-direct encode source"
     );
 }
 
@@ -435,7 +441,7 @@ unsafe fn query_encode_caps(
             Ok(c) => format!("available(row-based, max cycle {} frames)", c.max_cycle),
             Err(e) => (*e).to_string(),
         },
-        "vulkan-encode: VK_KHR_video_encode_intra_refresh (design/vulkan-intra-refresh.md)"
+        "vulkan-encode: VK_KHR_video_encode_intra_refresh"
     );
     let intra_refresh = intra_refresh.ok();
     // Copy needed caps now: `caps` holds `&mut` borrows of the chained structs.
@@ -443,6 +449,11 @@ unsafe fn query_encode_caps(
     let min_bs_align = caps.min_bitstream_buffer_size_alignment.max(1);
     let max_quality_levels = enc_caps.max_quality_levels;
     let rate_control_modes = enc_caps.rate_control_modes;
+    // DEFAULT and DISABLED need a no-layer shape this backend does not speak.
+    ensure!(
+        rate_controlled(rate_control_modes),
+        "encode without a bitrate mode: the driver has neither CBR nor VBR"
+    );
     let hw_max_bitrate = match enc_caps.max_bitrate {
         0 => u64::MAX, // not filled in — treat as unbounded
         n => n,
@@ -491,19 +502,7 @@ unsafe fn create_encode_device(
     use super::vk_av1_encode as av1b;
     use super::vk_intra_refresh as vir;
     use super::vk_valve_rgb as vrgb;
-    // AV1 extension name is raw — ash 0.38 lacks it.
-    let mut dev_exts = vec![
-        ash::khr::video_queue::NAME.as_ptr(),
-        ash::khr::video_encode_queue::NAME.as_ptr(),
-        if av1 {
-            av1b::EXTENSION_NAME.as_ptr()
-        } else {
-            ash::khr::video_encode_h265::NAME.as_ptr()
-        },
-        ash::khr::external_memory_fd::NAME.as_ptr(),
-        ash::ext::external_memory_dma_buf::NAME.as_ptr(),
-        ash::ext::image_drm_format_modifier::NAME.as_ptr(),
-    ];
+    let mut dev_exts = required_device_exts(av1).map(CStr::as_ptr).to_vec();
     if rgb {
         dev_exts.push(vrgb::EXTENSION_NAME.as_ptr());
     }
@@ -686,9 +685,29 @@ unsafe fn build_csc_pipeline(
     Ok((csc_dsl, csc_layout, csc_pipe))
 }
 
-/// First physical device with a `VIDEO_ENCODE` queue family advertising `codec_op` (llvmpipe
-/// advertises none) whose driver [`super::vk_util::encode_trusted`] accepts. Shared by
-/// [`VulkanVideoEncoder::open_inner`] and [`probe_encode_caps`].
+/// Device extensions every encode open enables, whatever the session's options.
+fn required_device_exts(av1: bool) -> [&'static CStr; 6] {
+    [
+        ash::khr::video_queue::NAME,
+        ash::khr::video_encode_queue::NAME,
+        // ash 0.38 lacks the AV1 name.
+        if av1 {
+            super::vk_av1_encode::EXTENSION_NAME
+        } else {
+            ash::khr::video_encode_h265::NAME
+        },
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+        ash::ext::image_drm_format_modifier::NAME,
+    ]
+}
+
+/// Searches the device that owns the node VAAPI encodes on ([`pf_gpu::linux_render_node`]), or
+/// every device when none does, for one whose driver [`super::vk_util::encode_trusted`] accepts,
+/// with a `VIDEO_ENCODE` queue family for `codec_op` (llvmpipe has none) and every
+/// [`required_device_exts`] entry advertised. Another GPU would read the capture across
+/// devices. The open, [`probe_encode_caps`] and [`vulkan_capture_modifiers`] all pick here, so
+/// capture never offers the modifiers of a device the open then fails to create.
 ///
 /// # Safety
 /// `instance` must be a live `ash::Instance` and `devices` handles enumerated from it.
@@ -697,7 +716,16 @@ unsafe fn find_encode_device(
     devices: &[vk::PhysicalDevice],
     codec_op: vk::VideoCodecOperationFlagsKHR,
 ) -> Option<(vk::PhysicalDevice, u32)> {
-    for &pd in devices {
+    let node = pf_gpu::linux_render_node();
+    let (rdev, pci) = (
+        super::vk_util::node_rdev(&node),
+        super::vk_util::node_pci_address(&node),
+    );
+    let owner = devices
+        .iter()
+        .find(|&&pd| super::vk_util::device_owns_node(instance, pd, rdev, pci));
+    let candidates = owner.map_or(devices, std::slice::from_ref);
+    for &pd in candidates {
         if !super::vk_util::encode_trusted(&instance.get_physical_device_properties(pd)) {
             continue;
         }
@@ -708,16 +736,29 @@ unsafe fn find_encode_device(
             qf[i].p_next = &mut video[i] as *mut _ as *mut c_void;
         }
         instance.get_physical_device_queue_family_properties2(pd, &mut qf);
-        for i in 0..qf_len {
-            if qf[i]
+        let Some(family) = (0..qf_len).find(|&i| {
+            qf[i]
                 .queue_family_properties
                 .queue_flags
                 .contains(vk::QueueFlags::VIDEO_ENCODE_KHR)
                 && video[i].video_codec_operations.contains(codec_op)
-            {
-                return Some((pd, i as u32));
-            }
+        }) else {
+            continue;
+        };
+        let exts = instance
+            .enumerate_device_extension_properties(pd)
+            .unwrap_or_default();
+        let missing: Vec<&CStr> = required_device_exts(codec_op == codec_op_for(true))
+            .into_iter()
+            .filter(|name| !super::vk_util::ext_advertised(&exts, name))
+            .collect();
+        if missing.is_empty() {
+            return Some((pd, family as u32));
         }
+        tracing::info!(
+            ?missing,
+            "Vulkan Video encode device skipped: an extension the open enables is not advertised"
+        );
     }
     None
 }
@@ -776,10 +817,11 @@ pub(crate) fn probe_encode_caps(codec: Codec) -> Option<VulkanEncodeCaps> {
             Some(Some(pd)) => {
                 let vq_inst = ash::khr::video_queue::Instance::new(&entry, &instance);
                 let eight_bit = depth_supported(&vq_inst, pd, codec_op, av1, false);
+                let ten_bit = depth_supported(&vq_inst, pd, codec_op, av1, true);
                 Some(VulkanEncodeCaps {
-                    supported: true,
+                    supported: eight_bit || ten_bit,
                     eight_bit,
-                    ten_bit: depth_supported(&vq_inst, pd, codec_op, av1, true),
+                    ten_bit,
                     efc: build::probe_efc_pairs(&instance, &vq_inst, pd, codec_op, av1, !eight_bit),
                     vcn: build::vcn_firmware_of(&instance, pd),
                 })
@@ -792,8 +834,9 @@ pub(crate) fn probe_encode_caps(codec: Codec) -> Option<VulkanEncodeCaps> {
     }
 }
 
-/// Whether `pd` accepts an encode profile for `codec_op` at this bit depth. Profile chain is
-/// byte-identical to [`VulkanVideoEncoder::open_inner`].
+/// Whether `pd` accepts an encode profile for `codec_op` at this bit depth and drives it to a
+/// bitrate. Profile chain is [`VulkanVideoEncoder::open_inner`]'s, minus the RGB-conversion
+/// struct.
 ///
 /// # Safety
 /// `vq_inst` must wrap the live instance `pd` was enumerated from.
@@ -820,6 +863,7 @@ unsafe fn depth_supported(
     }
     (vq_inst.fp().get_physical_device_video_capabilities_khr)(pd, &profile, &mut caps)
         == vk::Result::SUCCESS
+        && rate_controlled(enc_caps.rate_control_modes)
 }
 
 fn codec_op_for(av1: bool) -> vk::VideoCodecOperationFlagsKHR {
@@ -867,9 +911,10 @@ unsafe fn modifier_importable(
 }
 
 /// DRM modifiers the encode device accepts for a `fourcc` capture dmabuf in every
-/// packed import mode the runtime can create: SAMPLED (compute CSC), TRANSFER_SRC
-/// (padded-copy fallback), and VIDEO_ENCODE_SRC under the session's RGB profile
-/// at `ten_bit`; packed RGB needs the last two only on a device with EFC. Driver
+/// import mode the runtime can create: SAMPLED (compute CSC), TRANSFER_SRC
+/// (padded-copy fallback), and VIDEO_ENCODE_SRC under the session's profile (RGB
+/// conversion for packed RGB, the plain one for NV12/P010) at `ten_bit`; packed RGB
+/// needs the last two only on a device with EFC. Driver
 /// order, LINEAR excluded, deduplicated. Unknown fourcc, or
 /// any loader/instance/device/query failure, is an empty list — the offer stays
 /// LINEAR rather than failing capture.
@@ -950,6 +995,59 @@ pub(crate) fn vulkan_capture_modifiers(codec: Codec, fourcc: u32, ten_bit: bool)
     }
 }
 
+/// What a producer's own NV12 or P010 may arrive as on this lane. Mesa's Intel driver encodes
+/// only from a Y- or 4-tiled picture, so there the offer is those of
+/// [`super::vaapi_native::INTEL_PLANAR_TILED`] the encode device lists and imports as its
+/// source, and never LINEAR; an empty list withholds the planar format. Its format query also
+/// passes X-tiled, which the image create then refuses. Every other device keeps LINEAR.
+pub(crate) fn vulkan_planar_capture_modifiers(codec: Codec, ten_bit: bool) -> Vec<u64> {
+    const INTEL: u32 = 0x8086;
+    let av1 = codec == Codec::Av1;
+    let codec_op = codec_op_for(av1);
+    // SAFETY: fresh instance, physical-device queries only, destroyed on every path;
+    // nothing derived from it escapes.
+    unsafe {
+        let Ok(entry) = ash::Entry::load() else {
+            return vec![0];
+        };
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let Ok(instance) = entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app),
+            None,
+        ) else {
+            return vec![0];
+        };
+        // Same pick as `open_inner`.
+        let pd = instance
+            .enumerate_physical_devices()
+            .ok()
+            .and_then(|devices| find_encode_device(&instance, &devices, codec_op))
+            .map(|(pd, _)| pd);
+        let mods = match pd {
+            Some(pd) if instance.get_physical_device_properties(pd).vendor_id == INTEL => {
+                let fmt = if ten_bit { P010 } else { NV12 };
+                let mut ps = ProfileStack::new(codec_op, ten_bit, false);
+                let profile = ps.wire(av1);
+                let src = vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
+                // Capture hands one fd with an offset and a stride per format plane.
+                let listed: Vec<u64> = pf_zerocopy::vkdev::format_modifiers(&instance, pd, fmt)
+                    .into_iter()
+                    .filter(|p| p.drm_format_modifier_plane_count == 2)
+                    .map(|p| p.drm_format_modifier)
+                    .collect();
+                super::vaapi_native::INTEL_PLANAR_TILED
+                    .into_iter()
+                    .filter(|m| listed.contains(m))
+                    .filter(|&m| modifier_importable(&instance, pd, fmt, m, src, Some(profile)))
+                    .collect()
+            }
+            _ => vec![0],
+        };
+        instance.destroy_instance(None);
+        mods
+    }
+}
+
 /// How `begin_encode_cmd` must acquire this frame's encode-source image.
 #[derive(Clone, Copy, PartialEq)]
 enum SrcAcquire {
@@ -968,8 +1066,8 @@ enum SrcAcquire {
     CpuUpload,
 }
 
-/// Persistently mapped base of a slot's `bs` memory (HOST_VISIBLE|HOST_COHERENT, mapped once).
-/// `vkFreeMemory` implicitly unmaps, so teardown needs no explicit unmap.
+/// Persistently mapped base of a slot's `bs` memory (HOST_VISIBLE, mapped once; coherent per
+/// `Frame::bs_coherent`). `vkFreeMemory` implicitly unmaps, so teardown needs no explicit unmap.
 struct BsPtr(*const u8);
 // SAFETY: a Vulkan host mapping is a property of the allocation, not of the thread that mapped
 // it (the spec places no thread affinity on mapped pointers); every dereference goes through the
@@ -1064,7 +1162,7 @@ struct Frame {
     bs_ptr: BsPtr,
     /// False when `bs` sits in cached, non-coherent memory: `read_slot` invalidates first.
     bs_coherent: bool,
-    // Unaligned RGB-direct only ([`RgbDirect::padded`]): ALIGNED BGRA encode-src.
+    // Padded RGB-direct only ([`RgbDirect::padded`]): ALIGNED encode-src in the capture's format.
     pad: VkImageAlloc,
     csc_set: vk::DescriptorSet, // Y/UV fixed; binding 0 (RGB) rewritten each use
     y: VkImageAlloc,
@@ -1166,6 +1264,8 @@ pub struct VulkanVideoEncoder {
     prev_slot: usize,
     /// The newest frame the client confirmed, while the host holds confirmed references.
     reference_floor: Option<crate::Acked>,
+    /// A wave heals this client's decoder ([`Encoder::set_wave_heals`]).
+    wave_heals: bool,
     /// What the client confirmed it decoded clean, whatever the link.
     confirmed: Option<crate::Acked>,
     /// The two pictures [`setup_slot`] never overwrites: a late loss's anchor.
@@ -1205,8 +1305,8 @@ pub struct VulkanVideoEncoder {
     rc_mode: vk::VideoEncodeRateControlModeFlagsKHR,
     /// HRD window `(virtualBufferSizeInMs, initialVirtualBufferSizeInMs)`. House ~1-frame
     /// window ([`crate::vbv_window_ms`]) under VBR; loose `(1000, 500)` under CBR — tightening
-    /// CBR is a filler regression. Latched so the four `VideoEncodeRateControlInfoKHR` sites
-    /// (two declare, two install) cannot drift (`VUID-vkCmdBeginVideoCodingKHR-pBeginInfo-08254`).
+    /// CBR is a filler regression. Latched so the three `rc_info` sites (one declare, two
+    /// install) cannot drift (`VUID-vkCmdBeginVideoCodingKHR-pBeginInfo-08254`).
     vbv_ms: (u32, u32),
     /// `VkVideoEncodeCapabilitiesKHR::maxBitrate`. Bounds `bitrate` at open and every retarget.
     /// 0 means "not filled in" — treated as unbounded.
@@ -1221,8 +1321,8 @@ pub struct VulkanVideoEncoder {
     phases: PhaseStats,
     /// Lays out CPU payloads for the staging buffer; its scratch is reused across frames.
     cpu_ingest: CpuIngest,
-    /// RGB-direct (EFC) config. `Some` ⇒ picture format is BGRA, VCN does CSC; `None` ⇒ compute
-    /// CSC. Fixed per session (picture format is baked into the video session).
+    /// RGB-direct (EFC) config. `Some` ⇒ picture format is the captured RGB, VCN does CSC;
+    /// `None` ⇒ compute CSC. Fixed per session (picture format is baked into the video session).
     rgb: Option<RgbDirect>,
     /// The host's crop and scale ahead of the CSC ([`Encoder::set_input_crop`]). CSC sessions only.
     reframe: Option<Reframe>,
@@ -1232,6 +1332,9 @@ pub struct VulkanVideoEncoder {
     /// frame, advanced in `post_submit_bookkeeping`. An IDR or an anchor P abandons it.
     wave: Option<Wave>,
 
+    /// What the firmware may carry unspent since the last RESET, on a VCN that carries any
+    /// ([`crate::VcnFirmware::carries_unspent`]).
+    rate_unspent: Option<Unspent>,
     /// Rate not yet installed. Next `record_submit` emits `ENCODE_RATE_CONTROL` (or folds it
     /// into the first frame's RESET+RC), then promotes it into `bitrate` — which must keep
     /// naming the session's current state (every begin-coding declares it).
@@ -1248,7 +1351,7 @@ pub struct VulkanVideoEncoder {
     first_frame: bool, // RESET + DPB layout + RC install + IDR
     /// Whether the session object currently has a non-default RC mode. Not `!first_frame`:
     /// `reset()` re-arms `first_frame` without touching the session, so CBR is still current.
-    /// Keying the begin-coding declaration on `first_frame` omitted it after every reset
+    /// Keying the begin-coding declaration on `first_frame` would omit it after every reset
     /// (`VUID-vkCmdBeginVideoCodingKHR-pBeginInfo-08253`). Set on install; cleared only by a
     /// new session.
     rc_installed: bool,
@@ -1268,15 +1371,16 @@ pub struct VulkanVideoEncoder {
 /// or hides for a moment must not cost an IDR each way.
 const EFC_AFTER_CURSORLESS: std::time::Duration = std::time::Duration::from_secs(2);
 
-// SAFETY: the encoder is used only from the single encode thread; all Vulkan handles are owned and
-// never shared. Matches `NvencCudaEncoder`'s `unsafe impl Send`.
+// SAFETY: the encoder moves to the encode thread once and is used only there. The fence waiter
+// shares the device and slot fences but only waits; `Drop` joins it first. Every other Vulkan
+// handle is owned and never shared. Matches `NvencCudaEncoder`'s `unsafe impl Send`.
 unsafe impl Send for VulkanVideoEncoder {}
 
 impl VulkanVideoEncoder {
     /// Open a session. `cursor_blend` means the encoder may receive cursor bitmaps to composite.
     /// EFC cannot blend, so those sessions default to CSC; everywhere else RGB-direct is the
-    /// default wherever the probe passes. `PUNKTFUNK_VULKAN_RGB_DIRECT` overrides both ways
-    /// (see [`Knobs::vulkan_rgb_direct`]).
+    /// default wherever the probe passes. `PUNKTFUNK_VULKAN_RGB_DIRECT=0` turns it off; `=1` does
+    /// not override a cursor-blend session (see [`Knobs::vulkan_rgb_direct`]).
     pub fn open(
         codec: Codec,
         format: PixelFormat,
@@ -1642,6 +1746,14 @@ impl VulkanVideoEncoder {
             bitrate,
             hw_max_bitrate,
         );
+        let rate_unspent = build::vcn_firmware_of(&instance, pd)
+            .filter(|vcn| vcn.carries_unspent())
+            .map(|_| Unspent::new(rc_mode == vk::VideoEncodeRateControlModeFlagsKHR::CBR));
+        if rate_unspent.is_some() {
+            tracing::info!(
+                "vulkan-encode: VCN before generation 4 — the stream restarts on a count"
+            );
+        }
         // Enable `VK_EXT_queue_family_foreign` when advertised so dmabuf-acquire FOREIGN src
         // is spec-legal.
         let foreign_ok =
@@ -1683,7 +1795,7 @@ impl VulkanVideoEncoder {
             max_level: av1_max_level,
         };
         // RGB-direct: picture format is captured RGB; chained create-info selects EFC conversion.
-        // DPB stays NV12 (reconstruction is YUV). Built unconditionally; chained only when active.
+        // DPB stays YUV (reconstruction is). Built unconditionally; chained only when active.
         let mut rgb_sci = vrgb::VideoEncodeSessionRgbConversionCreateInfoVALVE {
             s_type: vrgb::stype(vrgb::ST_SESSION_CREATE_INFO),
             p_next: std::ptr::null(),
@@ -1749,7 +1861,7 @@ impl VulkanVideoEncoder {
         // Native NV12 (and AV1+RGB true-extent) author TRUE-SIZE headers: RADV programs firmware
         // padding from matching `codedExtent`. AV1 forbids sequence header (`flags-10324`) or
         // reference slots (`flags-10325`) disagreeing with source unless FRAME_SIZE_OVERRIDE /
-        // MOTION_VECTOR_SCALING (RADV has neither). HEVC stays app-aligned (conformance window).
+        // MOTION_VECTOR_SCALING (RADV has neither). HEVC RGB stays aligned (conformance window).
         let (hdr_w, hdr_h) =
             if native_nv12 || (av1 && rgb_cfg.as_ref().is_some_and(|c| c.true_extent)) {
                 (rw, rh)
@@ -1953,6 +2065,7 @@ impl VulkanVideoEncoder {
             dpb_views,
             slot_wire: vec![-1; DPB_SLOTS as usize],
             reference_floor: None,
+            wave_heals: true,
             confirmed: None,
             kept: crate::rfi::Kept::default(),
             slot_poc: vec![-1; DPB_SLOTS as usize],
@@ -1984,6 +2097,7 @@ impl VulkanVideoEncoder {
             reframe: None,
             intra_refresh,
             wave: None,
+            rate_unspent,
             pending_bitrate: None,
             width: w,
             height: h,
@@ -2010,7 +2124,8 @@ impl VulkanVideoEncoder {
 
 impl VulkanVideoEncoder {
     /// Import a DMA-BUF with usage/profile matching this session's source mode. Native NV12 and
-    /// aligned RGB-direct are profiled `VIDEO_ENCODE_SRC`. Padded RGB-direct is transfer-source only.
+    /// unpadded RGB-direct are profiled `VIDEO_ENCODE_SRC`. Padded RGB-direct is transfer-source
+    /// only.
     unsafe fn import_dmabuf(
         &self,
         d: &pf_frame::DmabufFrame,
@@ -2150,8 +2265,8 @@ impl VulkanVideoEncoder {
     ) -> Result<vk::ImageView> {
         let dev = self.device.clone();
         let (w, h) = (self.width, self.height);
-        // CSC: size to the real frame so clamp-to-edge duplicates true content (aligned-size
-        // made the clamp land on unwritten rows). RGB-direct: aligned dims, CPU-side padding below.
+        // CSC: size to the real frame so clamp-to-edge duplicates true content (an aligned size
+        // lands the clamp on unwritten rows). RGB-direct: aligned dims, CPU-side padding below.
         let (iw, ih) = if self.rgb.is_some() {
             (w, h)
         } else {
@@ -2302,7 +2417,7 @@ impl VulkanVideoEncoder {
     fn recovery_policy(&self) -> RecoveryPolicy {
         RecoveryPolicy {
             // RADV's stripe unit is the 64-px CTB row for HEVC and AV1.
-            cycle: self.intra_refresh.map(|ir| {
+            cycle: self.intra_refresh.filter(|_| self.wave_heals).map(|ir| {
                 crate::rfi::wave_cycle(self.height.div_ceil(64), self.fps, ir.max_cycle, ir.pinned)
             }),
             mid_wave: MidWave::Restart,
@@ -2310,9 +2425,10 @@ impl VulkanVideoEncoder {
         }
     }
 
-    /// Read a completed slot's bitstream. HEVC keyframes carry VPS/SPS/PPS; AV1 opens every
-    /// temporal unit with a TD OBU and prepends the sequence-header OBU on keyframes.
-    /// Caller must have confirmed the slot's fence is signaled.
+    /// Read a completed slot's bitstream into a buffer from [`crate::au_pool`]. HEVC keyframes
+    /// carry VPS/SPS/PPS; AV1 opens every temporal unit with a TD OBU and prepends the
+    /// sequence-header OBU on keyframes. Caller must have confirmed the slot's fence is
+    /// signaled.
     unsafe fn read_slot(&mut self, slot: usize) -> Result<EncodedFrame> {
         let dev = self.device.clone();
         let f = &self.frames[slot];
@@ -2398,7 +2514,9 @@ impl VulkanVideoEncoder {
         } else {
             &self.frame_prefix
         };
-        let mut data = Vec::with_capacity(prefix.len() + len);
+        let mut data = crate::au_pool::take();
+        data.clear();
+        data.reserve(prefix.len() + len);
         data.extend_from_slice(prefix);
         // Parameter sets / sequence header first, then the HDR volume, then the picture.
         if let Some(m) = self.hdr_meta.filter(|_| f.keyframe && self.spec.is_hdr) {
@@ -2507,6 +2625,10 @@ impl VulkanVideoEncoder {
                     let done = self.read_slot(s)?;
                     self.note_phase(PHASE_READ, t0.elapsed());
                     self.phases.frames += 1;
+                    if let Some(unspent) = &mut self.rate_unspent {
+                        let budget = self.bitrate / u64::from(self.fps.max(1));
+                        unspent.note(budget, done.data.len() as u64 * 8);
+                    }
                     self.pending.push_back(done);
                     self.report_phases();
                 }
@@ -2523,6 +2645,20 @@ impl VulkanVideoEncoder {
     /// Pipelined, the slot's fence goes to the fence waiter.
     unsafe fn enqueue(&mut self, frame: &CapturedFrame, wire: i64) -> Result<()> {
         self.switch_for_cursor(frame)?;
+        // Restart before the firmware's unspent budget overflows: the RESET the next frame
+        // records initializes its rate control. The frames in flight are read into `pending`
+        // first, because the host pairs each access unit with a frame by order.
+        if self.rate_unspent.is_some_and(|u| u.due()) {
+            while let Some(&slot) = self.ring.in_flight().front() {
+                let answer = self.wait_slot(slot);
+                self.on_fence(slot, answer, |e| fence_error(slot, e, "restart"))?;
+            }
+            tracing::info!(
+                bits = self.rate_unspent.map(|u| u.bits()),
+                "vulkan-encode: rate control carries unspent budget near its limit — restart"
+            );
+            self.restart_stream();
+        }
         let slot = 'acquire: loop {
             for act in self.ring.step(Observation::Acquire) {
                 match act {
@@ -2566,7 +2702,7 @@ impl VulkanVideoEncoder {
     }
 
     /// Ring the loop's AU wake once `slot`'s fence signals, from the fence waiter. Without
-    /// the thread the AU waits for the loop's next tick, as a probe alone left it.
+    /// the thread, a probe alone leaves the AU waiting for the loop's next tick.
     fn arm_fence(&mut self, slot: usize) {
         if self.fence_waiter.is_none() {
             let device = self.device.clone();
@@ -2595,6 +2731,24 @@ fn fence_error(slot: usize, e: vk::Result, verb: &str) -> anyhow::Error {
          wedged; failing the {verb} so the session can reset",
         ENCODE_FENCE_TIMEOUT_NS / 1_000_000
     )
+}
+
+impl VulkanVideoEncoder {
+    /// The next frame opens the stream again: RESET, RC install and an IDR on empty
+    /// references. Nothing may be in flight. A pending retarget survives, folded into that
+    /// frame's RC install.
+    fn restart_stream(&mut self) {
+        self.first_frame = true;
+        self.force_kf = false;
+        self.pending_loss = None;
+        self.wave = None;
+        self.poc = 0;
+        self.slot_wire.iter_mut().for_each(|s| *s = -1);
+        self.slot_poc.iter_mut().for_each(|s| *s = -1);
+        if let Some(unspent) = &mut self.rate_unspent {
+            unspent.restart();
+        }
+    }
 }
 
 impl Encoder for VulkanVideoEncoder {
@@ -2657,7 +2811,8 @@ impl Encoder for VulkanVideoEncoder {
             }
             // No anchor, but a wave heals without one: frame-build starts it from this arm.
             // `true` keeps the caller on its RFI bookkeeping instead of the keyframe path.
-            None if self.intra_refresh.is_some() => {
+            // A client no wave heals needs the keyframe, and the caller decides when.
+            None if self.intra_refresh.is_some() && self.wave_heals => {
                 self.pending_loss = Some(first_frame);
                 true
             }
@@ -2678,6 +2833,10 @@ impl Encoder for VulkanVideoEncoder {
 
     fn set_reference_floor(&mut self, acked: Option<crate::Acked>) {
         self.reference_floor = acked;
+    }
+
+    fn set_wave_heals(&mut self, heals: bool) {
+        self.wave_heals = heals;
     }
 
     fn note_confirmed(&mut self, acked: Option<crate::Acked>) {
@@ -2701,9 +2860,9 @@ impl Encoder for VulkanVideoEncoder {
     }
 
     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
-        // Blocking at depth-1 sync. `pipelined` probes: the fence waiter's ring brings the
-        // loop back for an unready oldest, so encode latency stops bounding its cadence.
-        // `None` = nothing submitted, or (pipelined) the oldest AU is still on the GPU.
+        // Unpipelined, this waits on the oldest fence. `pipelined` probes: the fence waiter's
+        // ring brings the loop back for an unready oldest, so encode latency stops bounding its
+        // cadence. `None` = nothing submitted, or (pipelined) the oldest AU is still on the GPU.
         if !self.pending.is_empty() {
             return Ok(self.pending.pop_front());
         }
@@ -2765,14 +2924,7 @@ impl Encoder for VulkanVideoEncoder {
         for f in &mut self.frames {
             f.src_hold = None;
         }
-        self.first_frame = true;
-        self.force_kf = false;
-        self.pending_loss = None;
-        self.wave = None;
-        self.poc = 0;
-        self.slot_wire.iter_mut().for_each(|s| *s = -1);
-        self.slot_poc.iter_mut().for_each(|s| *s = -1);
-        // Pending retarget survives: the restart's first frame folds it into RESET + RC install.
+        self.restart_stream();
         true
     }
 
@@ -3033,8 +3185,8 @@ mod record;
 mod build;
 use self::build::{
     align_up, av1_coded_frame, build_parameters_av1, build_parameters_h265, h265_block_log2,
-    make_frame, make_video_image, probe_rgb_direct, probe_yuv_storage_planes, rc_plan,
-    rgb_model_for, rgb_range_for,
+    make_frame, make_video_image, probe_rgb_direct, probe_yuv_storage_planes, rate_controlled,
+    rc_plan, rgb_model_for, rgb_range_for,
 };
 
 #[cfg(test)]

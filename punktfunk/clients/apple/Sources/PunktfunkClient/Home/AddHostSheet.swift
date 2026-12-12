@@ -1,6 +1,6 @@
 // Add a host: name (optional) + address + port + Wake-on-LAN MAC → a card in the grid. A blank
 // MAC is learned from the host's advert; the host page edits a saved host in place. The first
-// actual connection still runs the trust-on-first-use prompt.
+// connection runs the trust flow (`ConnectFlow`).
 
 import PunktfunkKit
 import SwiftUI
@@ -125,13 +125,17 @@ struct AddHostSheet: View {
             }
             .padding([.top, .horizontal], Self.margin)
             #endif
+            // A field's title is not its accessibility label in an iOS form, which shows the
+            // prompt alone: unlabelled, the port field reads as a bare number.
             Form {
                 TextField(
                     String(localized: L10n.hostsFieldName), text: $name,
                     prompt: Text(L10n.hostsFieldNamePlaceholder))
+                    .accessibilityLabel(L10n.hostsFieldName)
                 TextField(
                     String(localized: L10n.hostsFieldAddress), text: $address,
                     prompt: Text(L10n.hostsFieldAddressPlaceholder))
+                    .accessibilityLabel(L10n.hostsFieldAddress)
                     .autocorrectionDisabled()
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never)
@@ -140,12 +144,14 @@ struct AddHostSheet: View {
                 TextField(
                     String(localized: L10n.hostsFieldPort), text: $port,
                     prompt: Text(verbatim: String(HostFormDraft.defaultPort)))
+                    .accessibilityLabel(L10n.hostsFieldPort)
                     #if os(iOS) || os(visionOS)
                     .keyboardType(.numberPad)
                     #endif
                 TextField(
                     String(localized: L10n.hostsFieldMac), text: $mac,
                     prompt: Text(L10n.hostsFieldMacPlaceholder))
+                    .accessibilityLabel(L10n.hostsFieldMac)
                     .autocorrectionDisabled()
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.never)
@@ -158,8 +164,9 @@ struct AddHostSheet: View {
             .formStyle(.grouped)
             #endif
             #if os(iOS) || os(visionOS)
-            // The sheet is sized to its content, so there is nothing to scroll.
-            .scrollDisabled(true)
+            // The first detent fits the form, so it only scrolls when a larger text size or the
+            // keyboard crowds it.
+            .scrollBounceBehavior(.basedOnSize)
             #endif
             #if os(visionOS)
             // The form's own margins differ from the sheet's; `margin` below sets every gap.
@@ -177,8 +184,7 @@ struct AddHostSheet: View {
             #if os(macOS)
             // macOS ONLY: the grouped form's default system text is oversized next to the app's
             // Geist typography, so the panel reads out of place at full size. iOS keeps the app's
-            // body size — a touch target and a field label there are not a Mac panel's, and 12pt
-            // made this the one sheet in the app you had to squint at.
+            // body size: a touch target and a field label there are not a Mac panel's.
             .font(.geist(12, relativeTo: .callout))
             .controlSize(.small)
             #endif
@@ -205,8 +211,9 @@ struct AddHostSheet: View {
             #endif
         }
         #if os(iOS)
-        // Sized to its content: four fields, the clipboard toggle and the action row.
-        .presentationDetents([.height(392 + 44)])
+        // The first detent fits four fields, the clipboard toggle and the action row; large is
+        // for the keyboard and bigger text.
+        .presentationDetents([.height(436), .large])
         .presentationDragIndicator(.visible)
         #elseif os(visionOS)
         .presentationSizing(.form.fitted(horizontal: false, vertical: true))

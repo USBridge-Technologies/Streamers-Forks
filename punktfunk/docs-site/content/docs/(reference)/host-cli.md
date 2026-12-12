@@ -92,15 +92,16 @@ punktfunk-host ctl approve 3
 | `rename <FP> <NAME>` | Name a device. |
 | `access <FP> <PRESET>` | `full`, `controller` or `view` — see [Access levels](/docs/access-levels). |
 | `unpair <FP>` | Remove one device. `unpair --all` removes every device on both planes; it asks first, or takes `--yes`. |
-| `stop-session` | Stop the active session. |
-| `end-game` | End the launched game. |
+| `stop-session` | Stop the active session. Returns once its display stops streaming, 5 s at most, so `display release` can follow it. |
+| `end-game` | End the launched game. A game [at the desk](/docs/play-on-this-device) stays: it ends only when named, from an app or the web console. |
+| `launch <ID>` | Start a library title on the host's own screen, with no stream: `launch steam:570`. |
 | `display` | The virtual-display policy, every preset, and the live and kept displays. |
 | `display preset <ID>` | Switch to a preset. The streamed screen and other settings a preset doesn't own stay. |
 | `display release [SLOT]` | Tear down kept displays now; omit `SLOT` for all. Never touches a streaming display. |
 | `stats` | Mode, codec and bitrate of the live stream; frame timings and drops while a capture records. |
 | `stats record start\|stop` | Arm or stop the performance capture. `stop` writes it to disk. The console shares the one slot. |
 | `watch` | Host events as line-JSON. `--kinds pairing.pending,stream.*` filters; `--since <seq>` resumes. |
-| `console-url` | Print a `file://` link that opens the console already logged in. Linux, and inside a Windows seat, where it prints the person's own link and `--open` opens it. |
+| `console-url` | Print a `file://` link that opens the console already logged in, on Linux and macOS. Inside a Windows seat it prints the person's own link. `--open` also opens it, on macOS and Windows. The console must first show this host's certificate; when it doesn't, nothing opens and Linux shows a notification. |
 
 In `stats`, **Target** is the encoder's bitrate; **Sent** is what left the box and exists only while
 a capture records. A still screen sends little, so read **new** fps beside **repeated** fps.
@@ -114,7 +115,7 @@ on failure, both on stdout. That envelope is stable; the human tables are not.
 | `1` | The host refused the request; the message says why. |
 | `2` | Usage error. |
 | `3` | No host reachable, or it never ran on this machine. |
-| `4` | Certificate pin mismatch — something else answers on the management port. Don't retry. |
+| `4` | Certificate pin mismatch — something else answers on the management port. Don't retry. For `console-url`: the console didn't prove it is this host's. Right after a seat starts, a retry clears it. |
 
 `watch` reconnects by itself and starts at the live tail (`--since 0` replays the host's ring). It
 adds two lines of its own: `{"kind":"ctl.resync"}` means it fell behind, so re-read `ctl status`
@@ -147,6 +148,7 @@ host; read [Plugins](/docs/plugins) first.
 | `punktfunk-host plugins disable` | Stop and disable the runner. |
 | `punktfunk-host plugins status` | Show whether the runner is installed, enabled and running. |
 | `punktfunk-host plugins grant <plugin> <dir> [--write]` | Let a plugin reach a folder; read-only unless `--write`. |
+| `punktfunk-host plugins grant <plugin> 127.0.0.1:<port>` | Let a plugin connect to a server on this computer. `revoke` takes it back. |
 | `punktfunk-host plugins access` | List grants, pending requests and denials. |
 | `punktfunk-host plugins revoke <plugin> <dir>` | Take one grant back. |
 

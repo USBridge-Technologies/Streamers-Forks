@@ -49,6 +49,26 @@ The patches here add the missing half, and nothing else. See
 | `0036-pipewire-give-a-streaming-host-a-private-capture-node.patch` | Publish a second capture node, `gamescope-capture`, that the `gamescope_pipewire` protocol never names. It is reliable and always shows the whole session. The announced node goes back to upstream's recycling. Steam's Game Recording links to that node when a game starts and sets its focus appid; PipeWire 1.6 hands a reliable frame to one link only, so a host sharing the node froze. Also stamps `+pfhdr34` | No — upstream has one node and one reader |
 | `0037-pipewire-paint-the-focus-window-s-popups-and-subsurf.patch` | Paint the focus window's xdg popups and subsurfaces into the capture, at the capture's scale. `paint_window` draws them only for the base plane, which the capture does not paint, so a native Wayland app streamed without its menus, dropdowns and tooltips. The repaint test follows the tree: each popup and subsurface, its buffer and its position, so one that opens or closes over a still window pushes a frame. `vulkan_screenshot` waits on their acquire points | **Yes** — upstream's own capture loses them the same way |
 | `0038-punktfunk-stamp-pfhdr35-on-the-3.17.0-base.patch` | Stamp `+pfhdr35`, so a banner tells this base from 3.16.31 | **No** — ours only, as `0005` |
+| `0039-layer-report-the-window-as-an-X11-surface-s-extent-r.patch` | The WSI layer reports an X11 window's size as its surface's minimum, maximum and current extent, as an X11 driver does. It replaced only the current extent and left the Wayland surface's 1x1 minimum. Proton's fullscreen hack sizes its swapchain from the minimum and turns on for every DPI-scaled window, so a game in a prefix above 96 DPI drew into 1x1 and rebuilt its swapchain every frame | **Yes** — upstream's layer gives Proton the same 1x1 |
+| `0040-punktfunk-stamp-pfhdr36.patch` | Stamp `+pfhdr36`, so a banner shows whether the box has `0039` | **No** — ours only, as `0005` |
+| `0041-steamcompmgr-run-a-refresh-that-has-a-fraction-to-th.patch` | `-r` reads a decimal, so 59.94 reaches the vblank timer as 59940 mHz. Under adaptive sync the frame limiter takes the refresh's own cycle for a target that divides it, where it built a whole-hertz cycle: 59.94 fps under a 59.94 Hz display | **Yes** — a client panel at 59.94 Hz drops a frame every 17 s against a 60 Hz session |
+| `0042-punktfunk-stamp-pfhdr37.patch` | Stamp `+pfhdr37`: an older gamescope refuses `-r 59.94` and does not start, so the host passes a fraction only from this level | **No** — ours only, as `0005` |
+| `0043-pipewire-declare-an-exported-LINEAR-capture-image-ex.patch` | On Intel, a capture image exported under no modifier is created as external memory. It was a plain LINEAR image the driver was never told is shared, and since `0024` it lives in device memory. Intel's driver puts such an image in compressed memory from Xe2 (Lunar Lake, Battlemage), while the consumer imports `DRM_FORMAT_MOD_LINEAR` and reads the bytes as they lie: an Arc B580 streamed the NV12 capture as columns of noise | **Yes** — upstream leaves the exported image undeclared too; its host-visible memory hides it |
+| `0044-punktfunk-stamp-pfhdr38.patch` | Stamp `+pfhdr38`, so a banner shows whether the box has `0043` | **No** — ours only, as `0005` |
+| `0045-pipewire-put-a-planar-capture-s-chroma-on-a-16-row-b.patch` | On Intel, an exported NV12/P010 capture image is allocated with its height rounded up to 16, so the driver lays the chroma plane on a 16-row boundary and the export names it there. Intel's encoder reads an imported picture's chroma from such a row whatever row the import names: at 1080 rows it read 8 chroma rows late, so colour sat 16 rows too high over a green bottom edge. The texture keeps the capture's height and the extra rows are never painted | **Yes** — any consumer that hands the capture to Intel's encoder without a copy |
+| `0046-punktfunk-stamp-pfhdr39.patch` | Stamp `+pfhdr39`, so a banner shows whether the box has `0045` | **No** — ours only, as `0005` |
+| `0047-pipewire-let-a-planar-capture-take-a-tiled-modifier-.patch` | On Intel, the NV12/P010 capture formats list the tiled modifiers the Vulkan driver has for them beside LINEAR, and the buffer takes the one the consumer kept, as `0025` does for packed RGB. Each plane is exported where the driver put it. Intel's full encode entrypoint reads its source as tiled: the media driver copies a LINEAR NV12 first and reads a LINEAR P010 as it lies, so a 10-bit capture came out as the picture repeated 32 times across | **Yes** — any consumer that hands a planar capture to Intel's encoder |
+| `0048-punktfunk-stamp-pfhdr40.patch` | Stamp `+pfhdr40`, so the host knows the planar formats list tiled modifiers | **No** — ours only, as `0005` |
+| `0049-pipewire-let-an-HDR-P010-capture-write-full-range.patch` | The HDR P010 format offers full range beside limited, and a consumer that names full gets the BT.2100 full-range matrix. It pinned limited, so a host that encodes HDR at full range fell back to packed 10-bit and converted every frame itself. A consumer that names no range still gets limited | **Yes** — any consumer that encodes HDR at full range |
+| `0050-punktfunk-stamp-pfhdr41.patch` | Stamp `+pfhdr41`, so a banner shows whether the box has `0049` | **No** — ours only, as `0005` |
+| `0051-layer-let-Proton-s-fullscreen-hack-scale-a-game-in-i.patch` | Proton's fullscreen hack scales a DPI-scaled window with a compute pass that views every game image as BGRA8 sRGB and writes an 8-bit BGRA swapchain. The layer offers more formats, so an HDR10 game came out as noise and an RGBA8 game with red and blue swapped. From that swapchain to its last view the layer corrects what Proton creates on the thread: an HDR colorspace gets the layer's own format, each view gets the game image's format, and where that has no sRGB view the pass stores what it samples. A 10-bit SDR game is still stored in Proton's 8 bits | **Yes** — upstream's layer gives Proton the same formats |
+| `0052-punktfunk-stamp-pfhdr42.patch` | Stamp `+pfhdr42`, so a banner shows whether the box has `0051` | **No** — ours only, as `0005` |
+| `0053-wlserver-announce-the-modifiers-of-keys-injected-ove.patch` | A key from the EIS server reached the seat as a key alone, so the seat never announced Shift, Ctrl or Caps Lock for it. Xwayland up to 24.1 worked the modifiers out from the keys; Xwayland 26 takes them from the compositor alone, as 24.1.5 did, and every letter a remote client typed arrived lowercase. The EIS server has the seat's stub keyboard keep the state of its keys in the session keymap and announce each change | **Yes** — every EIS client types lowercase under Xwayland 26 |
+| `0054-punktfunk-stamp-pfhdr43.patch` | Stamp `+pfhdr43`, so a banner shows whether the box has `0053` | **No** — ours only, as `0005` |
+| `0055-headless-take-the-size-of-the-screen-the-display-is-.patch` | `--output-size-mm 598x336` gives the headless output a physical size, and `GAMESCOPE_SET_OUTPUT_SIZE_MM` (two root cardinals, millimetres, zero for unknown) changes it while the session runs. `wl_output` and Xwayland's RandR output carry it, as they carry a real connector's EDID size. Steam reads it there and scales its interface for that screen; with no size it knows the resolution alone. Every other backend refuses through `IBackend`'s default | **Yes** — a headless display is shown on a screen its caller knows |
+| `0056-punktfunk-stamp-pfhdr44.patch` | Stamp `+pfhdr44`: an older gamescope refuses `--output-size-mm` and does not start, so the host passes the size only from this level | **No** — ours only, as `0005` |
+| `0057-steamcompmgr-keep-Steam-s-Xwayland-at-a-virtual-outp.patch` | In Game Mode Steam asks `GAMESCOPE_XWAYLAND_MODE_CONTROL` for a 1920x1080 server 0 on any external display larger than 1920x1200, then calls that size native, so its interface and every game at the default resolution are upscaled. A backend with a virtual output keeps server 0 at the output's size and acknowledges the request. Other servers and other backends are unchanged | **No** — a real external display keeps Valve's default |
+| `0058-punktfunk-stamp-pfhdr45.patch` | Stamp `+pfhdr45`, so a banner shows whether the box has `0057` | **No** — ours only, as `0005` |
 
 ### Why the headless patch matters
 
@@ -160,10 +180,20 @@ The number is a **monotonic patch-set revision**, so one probe answers every cap
 | `+pfhdr33` | …written into a storage buffer, so its bytes sit at that layout; `+pfhdr32` still stripes it on pre-Turing cards (no new capability) |
 | `+pfhdr34` | …and a private `gamescope-capture` node beside the one Steam reads; the host captures it when present |
 | `+pfhdr35` | …on upstream 3.17.0, which carries 31 itself, with a native Wayland app's popups and subsurfaces in the capture (no new capability) |
+| `+pfhdr36` | …and a DPI-scaled Wine game draws at its window's size instead of 1x1 (no new capability) |
+| `+pfhdr37` | …and a refresh with a fraction runs to the millihertz: `-r 59.94`, and the frame limiter paces off it |
+| `+pfhdr38` | …and Intel is told a LINEAR capture image is exported; `+pfhdr37` hands an Xe2 card's compressed bytes out as LINEAR (no new capability) |
+| `+pfhdr39` | …and on Intel a planar capture's chroma starts on a 16-row boundary; `+pfhdr38` streams 1080 rows with the colour 16 rows too high through Intel's encoder (no new capability) |
+| `+pfhdr40` | …and on Intel a planar capture dmabuf takes a tiled modifier its consumer accepts; the host offers them from this level |
+| `+pfhdr41` | …and an HDR P010 capture writes full range when its consumer names it; `+pfhdr40` hands an HDR session packed 10-bit (no new capability) |
+| `+pfhdr42` | …and the WSI layer corrects Proton's fullscreen hack for a game that is not BGRA8; `+pfhdr41` shows such a game in a DPI-scaled prefix with wrong colours (no new capability) |
+| `+pfhdr43` | …and a key injected over EIS carries its modifiers; under Xwayland 26 `+pfhdr42` types every letter lowercase (no new capability) |
+| `+pfhdr44` | …and `--output-size-mm` with `GAMESCOPE_SET_OUTPUT_SIZE_MM`: the headless display reports the size of the client's screen; the host passes it from this level |
+| `+pfhdr45` | …and in Game Mode Steam's own Xwayland keeps the headless output's size; `+pfhdr44` lets Steam draw itself and default its games at 1080p on a larger client (no new capability) |
 
 Require `+pfhdr10` for headless `--adaptive-sync` with a CLI cap: `+pfhdr9` clears that cap
 on the first paint unless Steam or a control command supplies an override. The Arch package is
-`3.17.0.pfhdr35-1`; its build checks the complete upstream version and capability level.
+`3.17.0.pfhdr45-1`; its build checks the complete upstream version and capability level.
 
 Bump it whenever a patch adds or changes something the host must know about before it spawns.
 
@@ -350,6 +380,22 @@ for adaptive_sync in (False, True):
         raise SystemExit("FAIL: the CLI framerate limit did not pace FIFO presents")
 PY
 ```
+
+### Injected modifiers regression
+
+`check-injected-modifiers.py` presses Shift, Ctrl and Caps Lock over a session's EIS socket and
+reads the modifier state its X server stamps on key events. It needs an X11 window with the
+keyboard, so give the staged binary one. gamescope logs its Wayland display and its X display;
+the EIS socket is the Wayland display's name with `-ei`:
+
+```sh
+PATH="$STAGE/usr/lib/punktfunk/gamescope:$PATH" "$STAGE/usr/bin/punktfunk-gamescope" \
+    --backend headless -W 1280 -H 720 -r 60 -- vkcube --wsi xcb &
+python3 "$PF/packaging/gamescope/check-injected-modifiers.py" \
+    "$XDG_RUNTIME_DIR/gamescope-1-ei" :2
+```
+
+Under Xwayland 26 a build below `+pfhdr43`, and upstream's, fails every "sets" line.
 
 ## Rebase policy
 

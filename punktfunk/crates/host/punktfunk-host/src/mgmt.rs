@@ -22,6 +22,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::{middleware, routing::get, Json, Router};
+pub(crate) use library::path_segment;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use utoipa::{Modify, OpenApi};
@@ -43,16 +44,19 @@ mod gpu;
 mod hooks;
 mod host;
 mod library;
+mod library_changes;
 mod locks;
 mod native;
 mod own_account;
 pub(crate) mod owner;
+mod pads;
 pub(crate) mod person;
 mod person_session;
 #[cfg(windows)]
 mod pipes;
 mod plugin_access;
 mod plugin_channel;
+mod plugin_net;
 mod plugins;
 mod profiles;
 mod scope;
@@ -62,6 +66,7 @@ mod session;
 mod settings;
 pub(crate) mod shared;
 mod stats;
+mod steam;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -69,13 +74,16 @@ mod theme;
 mod update;
 mod webtransport;
 
+// The Windows uninstall path names the made accounts as the console does.
+#[cfg(windows)]
+pub(crate) use profiles::seat_account;
 pub(crate) use profiles::{may_wake, start_seat};
 
 /// Default management port — next to the GameStream block (47984…48010).
 ///
 /// Sunshine's web UI is also 47990, so a Sunshine fork and a GameStream-off
-/// host collide here. Move it via [`publish_endpoint`] / `PUNKTFUNK_MGMT_BIND`;
-/// consumers read the bound port rather than assuming this constant.
+/// host collide here. Move it via `--mgmt-bind` / `PUNKTFUNK_MGMT_BIND`; consumers read
+/// the port [`publish_endpoint`] wrote rather than assuming this constant.
 pub const DEFAULT_PORT: u16 = pf_host_config::listen::MGMT_PORT;
 
 /// Filename [`publish_endpoint`] writes next to `mgmt-token`.
@@ -86,8 +94,8 @@ static EFFECTIVE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
 /// Bound mgmt port, or `0` when this process has no management API.
 ///
-/// The native handshake puts this in every `Welcome` so a client learns it
-/// on the already-authenticated connection. Same value as the endpoint file.
+/// The native handshake puts this in the `Welcome` of every host but a seat's, so a client
+/// learns it on the already-authenticated connection. Same value as the endpoint file.
 /// `0` is required — advertising [`DEFAULT_PORT`] with no listener is worse
 /// than omitting the port.
 pub fn effective_port() -> u16 {
@@ -153,7 +161,7 @@ fn write_endpoint(dir: &std::path::Path, port: u16) -> std::io::Result<std::path
 }
 
 /// One `KEY=VALUE` line: systemd `EnvironmentFile` and
-/// `windows::service::read_env_file_value`. No quoting; a URL has no `=`.
+/// `windows::service::web::read_env_file_value`. No quoting; a URL has no `=`.
 fn endpoint_line(port: u16) -> String {
     format!("PUNKTFUNK_MGMT_URL=https://127.0.0.1:{port}\n")
 }
@@ -161,7 +169,7 @@ fn endpoint_line(port: u16) -> String {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub bind: SocketAddr,
-    /// Bearer on `/api/v1` except `/health`. `None` is unauthenticated.
+    /// Bearer on `/api/v1` except `/health`. [`run`] refuses `None`.
     pub token: Option<String>,
     /// Scripting-runner bearer: [`auth::plugin_may_access`] only. `None` disables the lane.
     pub plugin_token: Option<String>,
@@ -232,7 +240,8 @@ pub(crate) struct MgmtState {
 }
 
 /// `native` is the shared native pairing handle when the unified host
-/// runs the native QUIC server.
+/// runs the native QUIC server. On macOS the web console and the plugin runner start
+/// beside the API ([`crate::hostsys::companions`]).
 pub async fn run(
     state: Arc<AppState>,
     opts: Options,
@@ -253,16 +262,8 @@ pub async fn run(
     settings::write_seat_defaults();
     #[cfg(target_os = "windows")]
     crate::windows::background_input::start();
-    // The desk's controllers belong to the console session: the box's host, which runs there,
-    // fences them; a seat host must never claim them for its own session.
-    #[cfg(target_os = "windows")]
-    if !matches!(pf_paths::seat::role(), pf_paths::seat::HostRole::Seat(_))
-        && let Some(session) = pf_win_display::own_session_id()
-    {
-        pf_inject::desk_fence::start(session);
-    }
-    // The tray has no supervisor — HKLM `Run` is a sign-in trigger — so
-    // `StopTrays` and a crash leave no icon until the next logon.
+    // HKLM `Run` starts the tray only at sign-in, so without this watch an installer's stop or
+    // a crash leaves no icon until the next logon.
     #[cfg(target_os = "windows")]
     crate::tray::supervise();
 
@@ -272,10 +273,10 @@ pub async fn run(
         .token
         .filter(|t| !t.trim().is_empty())
         .context("management API has no token — internal error: prepare_serve must provide one")?;
-    // Native identity (the cert clients already pin). Client cert optional:
+    // Native identities, picked per client as on the QUIC plane. Client cert optional:
     // a paired client presents a fingerprint; a browser presents none and
     // uses the bearer. See `require_auth`.
-    let tls = crate::https::server_config_optional_client(&identity.cert_pem, &identity.key_pem)
+    let tls = crate::https::server_config_optional_client(identity.certs()?)
         .context("management API TLS config")?;
     tracing::info!(
         addr = %opts.bind,
@@ -327,12 +328,15 @@ pub async fn run(
     ));
     #[cfg(not(windows))]
     drop(plugin_tokens);
-    // Plain HTTP answers only while the plane runs: a host serving no browsers listens exactly
-    // as it did before.
+    // Plain HTTP answers only while the plane runs; a host serving no browsers drops plaintext
+    // peers.
     let plain = browser_plane.then(bootstrap_app);
-    if opts.restart_runner {
+    // A macOS runner is this host's own child, started fresh below.
+    if opts.restart_runner && !cfg!(target_os = "macos") {
         crate::plugins::restart_stale_runtime();
     }
+    #[cfg(target_os = "macos")]
+    crate::hostsys::companions::start();
     serve_https_with_plain(opts.bind, app, tls, plain).await
 }
 
@@ -359,7 +363,7 @@ fn bootstrap_app() -> Router {
 }
 
 /// Handler tests call this directly (not only [`run`]).
-#[allow(clippy::too_many_arguments)] // composition root: a param per `MgmtState` field, plus CORS
+#[allow(clippy::too_many_arguments)] // composition root: `MgmtState` fields, CORS, library guard
 fn app(
     state: Arc<AppState>,
     token: Option<String>,
@@ -534,7 +538,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(native::deny_pending_device))
         .routes(routes!(session::stop_session))
         .routes(routes!(session::request_idr))
-        // Per-session forms of the same three verbs; the id-less ones above stay host-wide.
+        // Per-session forms of stop and IDR; the id-less ones above stay host-wide.
         .routes(routes!(session::stop_one_session))
         .routes(routes!(session::request_session_idr))
         .routes(routes!(session::set_session_audio))
@@ -549,9 +553,14 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
             session::clear_session_settings
         ))
         .routes(routes!(session::end_game))
+        .routes(routes!(session::launch_game))
         .routes(routes!(session::release_game_hold))
+        .routes(routes!(session::hand_off_game))
+        .routes(routes!(session::report_handoff))
+        .routes(routes!(steam::list_steam_entries, steam::set_steam_entries))
         .routes(routes!(library::get_library))
         .routes(routes!(library::get_library_page))
+        .routes(routes!(library_changes::stream_library_changes))
         .routes(routes!(library::list_library_scanners))
         .routes(routes!(library::set_library_scanner))
         .routes(routes!(library::set_library_entry_hidden))
@@ -624,7 +633,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_channel::attach))
         .routes(routes!(plugins::ingest_plugin_logs))
         // GET and POST share the path — one `routes!` (same-path merge). The plugin lane
-        // reaches these two only; the overview and the decision stay admin by allowlist.
+        // reaches these two and `net/*`; the overview and the decision stay admin by allowlist.
         .routes(routes!(
             plugin_access::get_plugin_access_requests,
             plugin_access::request_plugin_access
@@ -632,6 +641,20 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_access::get_plugin_access))
         .routes(routes!(plugin_access::decide_plugin_access))
         .routes(routes!(plugin_access::release_plugin_access))
+        .routes(routes!(plugin_net::get_net_tree))
+        .routes(routes!(plugin_net::change_net))
+        // A chunk is up to 8 MiB, past axum's 2 MB default. Each plugin's pipe serves this same
+        // router, so the limit holds there too.
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(
+                    plugin_net::read_net_file,
+                    plugin_net::write_net_file
+                ))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::plugins::netfs::MAX_CHUNK,
+                )),
+        )
         .routes(routes!(emulators::get_emulators))
         .routes(routes!(emulators::get_emulator_registry))
         .routes(routes!(emulators::install_emulator))
@@ -657,6 +680,9 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(seating::get_seating, seating::put_seating))
         .routes(routes!(seating::get_seats_doctor))
         .routes(routes!(seating::put_door))
+        .routes(routes!(pads::list_desk_pads))
+        .routes(routes!(pads::set_desk_pad_holder))
+        .routes(routes!(pads::set_desk_pad_label))
         .routes(routes!(profiles::list_profiles, profiles::create_profile))
         .routes(routes!(profiles::list_windows_accounts))
         .routes(routes!(profiles::set_default_profile))

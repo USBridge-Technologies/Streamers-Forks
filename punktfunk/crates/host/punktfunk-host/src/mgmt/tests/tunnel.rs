@@ -61,7 +61,7 @@ async fn a_tunnelled_request_is_the_lan_peer_it_came_from() {
     let via = |head: Head| {
         let app = app.clone();
         async move {
-            dispatch(&app, lan, plane, None, head, Vec::new())
+            dispatch(&app, lan, plane, None, Relay::Direct, head, Vec::new())
                 .await
                 .status()
         }
@@ -108,7 +108,8 @@ async fn a_tunnelled_request_is_the_lan_peer_it_came_from() {
 }
 
 /// A device token earned through the tunnel buys the paired-device lane through the tunnel, and
-/// no more — the roster that names every other device stays admin.
+/// no more — the roster that names every other device stays admin. The door's word on loopback
+/// buys nothing on it, through the tunnel or over HTTPS from the LAN.
 #[tokio::test]
 async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
     use crate::webtransport::mgmt::{dispatch, Head};
@@ -134,7 +135,7 @@ async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
             h,
         };
         async move {
-            let res = dispatch(&app, lan, plane, None, head, body).await;
+            let res = dispatch(&app, lan, plane, None, Relay::Direct, head, body).await;
             let status = res.status();
             let bytes = res.into_body().collect().await.unwrap().to_bytes();
             let json = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -192,8 +193,32 @@ async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
         StatusCode::OK,
         "a device token must not reach the admin lane"
     );
-    let (status, _) = call("GET", "/api/v1/clients", bearer, vec![]).await;
+    let (status, _) = call("GET", "/api/v1/clients", bearer.clone(), vec![]).await;
     assert_ne!(status, StatusCode::OK);
+
+    let mut said = bearer;
+    for (name, value) in [
+        ("content-type", "application/json"),
+        (auth::VOUCH_HEADER, fp.as_str()),
+        (auth::LOOPBACK_HEADER, "1"),
+    ] {
+        said.push((name.to_string(), value.to_string()));
+    }
+    let launch = serde_json::json!({ "app_id": "custom:no-such-desk-title" });
+    let bytes = launch.to_string().into_bytes();
+    let (status, body) = call("POST", "/api/v1/game/launch", said.clone(), bytes).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "through the tunnel");
+    assert_eq!(body["code"], "local_not_this_device");
+    let mut req = json_req(Method::POST, "/api/v1/game/launch", launch);
+    req.extensions_mut().insert(PeerAddr(lan));
+    for (name, value) in &said {
+        let name = axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        let value = axum::http::HeaderValue::from_str(value).unwrap();
+        req.headers_mut().insert(name, value);
+    }
+    let (status, body) = send(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "over HTTPS");
+    assert_eq!(body["code"], "local_not_this_device");
 }
 
 /// A native management connection's proven certificate is the HTTPS client certificate: a
@@ -218,7 +243,7 @@ async fn a_paired_certificate_on_a_native_tunnel_reads_the_library() {
             h: vec![],
         };
         async move {
-            dispatch(&app, lan, plane, cert, head, Vec::new())
+            dispatch(&app, lan, plane, cert, Relay::Direct, head, Vec::new())
                 .await
                 .status()
         }
@@ -232,6 +257,58 @@ async fn a_paired_certificate_on_a_native_tunnel_reads_the_library() {
         StatusCode::OK,
         "a paired device never reaches the admin lane"
     );
+}
+
+/// A tunnelled call is from this machine only when its QUIC peer is and no page server relayed
+/// the session: a paired device with the launch grant on a LAN tunnel or a relayed one is not
+/// this device, and a direct loopback tunnel passes the gate to the route's own answer.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_tunnelled_launch_is_this_device_only_from_loopback() {
+    use crate::webtransport::mgmt::{dispatch, Head};
+    use punktfunk_core::quic::GRANT_LAUNCH;
+    let _dir = ConfigDirOverride::new();
+    let path = crate::test_support::scratch().join("pf-mgmt-desk-tunnel.json");
+    let np =
+        Arc::new(crate::native_pairing::NativePairing::load_with(Some(path), None, false).unwrap());
+    let fp = "ab".repeat(32);
+    let access = crate::native_pairing::Access {
+        grants: GRANT_LAUNCH,
+        expires_unix: None,
+        until_disconnect: false,
+    };
+    np.add_with_access("Phone", &fp, Some(access)).unwrap();
+    let app = test_app_native(test_state(), np);
+    let plane: std::net::SocketAddr = "0.0.0.0:9777".parse().unwrap();
+    let launch = |peer: &str, relay: Relay| {
+        let app = app.clone();
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        let head = Head {
+            m: "POST".into(),
+            p: "/api/v1/game/launch".into(),
+            h: vec![("content-type".into(), "application/json".into())],
+        };
+        let body = br#"{"app_id":"custom:no-such-desk-title"}"#.to_vec();
+        let cert = Some(fp.clone());
+        async move {
+            let res = dispatch(&app, peer, plane, cert, relay, head, body).await;
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, json["code"].as_str().unwrap_or("").to_string())
+        }
+    };
+    let refused = (StatusCode::FORBIDDEN, "local_not_this_device".to_string());
+    assert_eq!(launch("192.168.5.80:40100", Relay::Direct).await, refused);
+    let here = "127.0.0.1:40100";
+    assert_eq!(
+        launch(here, Relay::Direct).await,
+        (StatusCode::NOT_FOUND, "local_no_such_game".into())
+    );
+    let browser = Relay::For("192.168.5.80".parse().unwrap());
+    for relay in [browser, Relay::Unnamed] {
+        assert_eq!(launch(here, relay).await, refused, "{relay:?}");
+    }
 }
 
 /// The browser's whole route into the management API: challenge, sign, exchange, then use the
@@ -462,9 +539,9 @@ async fn a_preflight_is_answered_and_never_allows_credentials() {
         .is_none());
 }
 
-/// `/local/summary` is admitted by network position alone, so the same-origin policy was the
-/// only thing keeping a page off it. A host that serves browsers must still not stamp it: a
-/// page on a machine that trusts the host certificate reaches loopback like anything else.
+/// `/local/summary` is admitted from loopback on the tray token, which a standard local account
+/// may read. A host that serves browsers must still not stamp it: a page on a machine that
+/// trusts the host certificate reaches loopback like anything else.
 #[tokio::test]
 async fn the_loopback_lane_is_never_readable_cross_origin() {
     use axum::http::header;
@@ -516,7 +593,7 @@ async fn a_host_with_no_browser_plane_stamps_nothing() {
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
 
-    // And the preflight is not answered either — `require_auth` refuses it, as it did before.
+    // And the preflight is not answered either — `require_auth` refuses it.
     let preflight = axum::http::Request::builder()
         .method("OPTIONS")
         .uri("/api/v1/library")
@@ -526,4 +603,130 @@ async fn a_host_with_no_browser_plane_stamps_nothing() {
         .unwrap();
     let res = app.oneshot(preflight).await.unwrap();
     assert_ne!(res.status(), StatusCode::NO_CONTENT, "no CORS answer");
+}
+
+/// One device exchange against `app`: `key` signs, and `next` rides along as the next key.
+async fn device_exchange(
+    app: &axum::Router,
+    key: &rcgen::KeyPair,
+    next: Option<&rcgen::KeyPair>,
+) -> (StatusCode, serde_json::Value) {
+    use base64::Engine as _;
+    use rcgen::{PublicKeyData as _, SigningKey as _};
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let req = axum::http::Request::post("/api/v1/auth/device/challenge")
+        .body(Body::empty())
+        .unwrap();
+    let (_, challenge) = send(app, req).await;
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let n = <[u8; 32] as hex::FromHex>::from_hex(&nonce).unwrap();
+    // `[0x5a; 32]` is the binding `test_app_native` installs as the host identity.
+    let msg = punktfunk_core::quic::auth_signed_message(&[0x5a; 32], &n);
+    let mut body = serde_json::json!({
+        "device_key": b64.encode(key.subject_public_key_info()),
+        "nonce": nonce,
+        "signature": b64.encode(key.sign(&msg).unwrap()),
+    });
+    if let Some(next) = next {
+        body["next_key"] = serde_json::json!({
+            "device_key": b64.encode(next.subject_public_key_info()),
+            "signature": b64.encode(next.sign(&msg).unwrap()),
+        });
+    }
+    let req = axum::http::Request::post("/api/v1/auth/device/token")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    send(app, req).await
+}
+
+/// A browser on a P-256 key registers a P-384 key over an exchange the old key signs. The new
+/// key's first exchange makes it the device's key, under the same name, and the old key buys
+/// nothing after that. A P-256 key is never a next key. A key that signed correctly hears why
+/// it is refused; a key no record knows hears nothing.
+#[tokio::test]
+async fn a_device_moves_to_its_next_key_over_the_exchange() {
+    use rcgen::{KeyPair, PublicKeyData as _};
+
+    let path = crate::test_support::scratch().join("pf-mgmt-next-key.json");
+    let np =
+        Arc::new(crate::native_pairing::NativePairing::load_with(Some(path), None, false).unwrap());
+    let old = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let next = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let name = hex::encode(crate::https::sha256(&old.subject_public_key_info()));
+    np.add("Browser", &name).unwrap();
+    let app = test_app_native(test_state(), np.clone());
+
+    let weak = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let (status, grant) = device_exchange(&app, &old, Some(&weak)).await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    assert_eq!(grant["next_key"], false, "a P-256 next key is not taken");
+
+    let (status, grant) = device_exchange(&app, &next, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "not registered yet: {grant}"
+    );
+    assert!(grant["code"].is_null(), "an unknown key hears no reason");
+
+    let (status, grant) = device_exchange(&app, &old, Some(&next)).await;
+    assert_eq!((status, &grant["next_key"]), (StatusCode::OK, &true.into()));
+    assert_eq!(grant["fingerprint"].as_str(), Some(name.as_str()));
+    let (status, _) = device_exchange(&app, &old, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pending: either key proves the device"
+    );
+
+    let (status, grant) = device_exchange(&app, &next, None).await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    assert_eq!(grant["fingerprint"].as_str(), Some(name.as_str()));
+    let (status, body) = device_exchange(&app, &old, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old key is retired");
+    assert_eq!(body["code"], "device_key_moved", "{body}");
+    assert_eq!(np.list()[0].key_algorithm.as_deref(), Some("p384"));
+
+    let ended = crate::native_pairing::Access {
+        grants: punktfunk_core::quic::GRANT_ALL,
+        expires_unix: Some(1),
+        until_disconnect: false,
+    };
+    assert!(np.set_access(&name, ended).unwrap());
+    let (status, body) = device_exchange(&app, &next, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "device_access_expired", "{body}");
+}
+
+/// Once P-256 is refused (1.0.0), a browser on a P-256 key hears that it pairs again, whether
+/// it is paired or not. One that moved to P-384 signs in as before.
+#[tokio::test]
+async fn a_refused_p256_browser_key_is_told_to_pair_again() {
+    use rcgen::{KeyPair, PublicKeyData as _};
+
+    let path = crate::test_support::scratch().join("pf-mgmt-refuse-p256.json");
+    let _ = std::fs::remove_file(&path);
+    let np =
+        Arc::new(crate::native_pairing::NativePairing::load_with(Some(path), None, false).unwrap());
+    let old = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let next = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    np.add(
+        "Browser",
+        &hex::encode(crate::https::sha256(&old.subject_public_key_info())),
+    )
+    .unwrap();
+    let app = test_app_native(test_state(), np.clone());
+    let (status, grant) = device_exchange(&app, &old, Some(&next)).await;
+    assert_eq!((status, &grant["next_key"]), (StatusCode::OK, &true.into()));
+
+    np.refuse_p256();
+    let stranger = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    for key in [&old, &stranger] {
+        let (status, body) = device_exchange(&app, key, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["code"], "device_key_retired", "{body}");
+    }
+    let (status, grant) = device_exchange(&app, &next, None).await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
 }

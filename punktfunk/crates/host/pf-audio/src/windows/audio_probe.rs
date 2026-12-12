@@ -26,7 +26,7 @@ pub const PROBE_MARKER: &str = "PunktfunkAudioProbe";
 /// Device Manager name until the INF install overwrites it.
 const PROBE_DESC: &str = "Punktfunk Audio Probe";
 const ENDPOINT_WAIT: Duration = Duration::from_secs(15);
-/// Tone renders at 0.5; autoconvert may attenuate. Above this is signal.
+/// Tone renders at `pad_capture::TONE_AMP`; autoconvert may attenuate. Above this is signal.
 const SIGNAL_FLOOR: f32 = 0.05;
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -77,7 +77,6 @@ pub fn run(args: &[String]) -> Result<()> {
         // ~220 = some link is half the declared rate.
         Some("micpitch") => {
             super::minted::ensure_blocking();
-            // `minted_ids` hides the mic pair (raw stereo→mono reads an octave low).
             let Some(m) = super::minted::provisioned() else {
                 bail!("nothing minted on this box — run `audio-probe mint` first");
             };
@@ -95,7 +94,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("  VERDICT: pitch-true — the minted pair is innocent; the shift lives elsewhere.");
             } else if (hz - 220.0).abs() < 30.0 {
                 println!(
-                    "  VERDICT: OCTAVE DOWN — the driver forwards the stereo render stream \
+                    "  VERDICT: octave down — the driver forwards the stereo render stream \
                      into the mono capture raw; the render side must run MONO."
                 );
             } else {
@@ -126,13 +125,13 @@ pub fn run(args: &[String]) -> Result<()> {
                             } else {
                                 SampleType::Float
                             };
-                            let fmt = WaveFormat::new(bits, bits, &stype, rate, ch, None);
+                            let fmt = WaveFormat::new(bits, bits, stype, rate, ch, None);
                             let mut verdicts = Vec::new();
                             for (mode_label, mode) in [
                                 ("excl", wasapi::ShareMode::Exclusive),
                                 ("shared", wasapi::ShareMode::Shared),
                             ] {
-                                let v = match client.is_supported(&fmt, &mode) {
+                                let v = match client.is_supported(&fmt, mode) {
                                     Ok(None) => "OK",
                                     Ok(Some(_)) => "alt",
                                     Err(_) => "no",
@@ -169,8 +168,8 @@ fn probe_ssm(keep: bool) -> Result<()> {
         Err(e) => {
             println!("audio-probe ssm: render endpoint {render_ep} appeared, but:");
             println!("  {e:#}");
-            println!("  VERDICT: FAIL (S3) — the minted SSM instance has NO capture endpoint;");
-            println!("  a punktfunk-owned virtual mic cannot come from this driver.");
+            println!("  VERDICT: FAIL — the minted microphone instance has no capture endpoint;");
+            println!("  a Punktfunk-owned virtual mic can't come from this driver.");
             restore_defaults(prev_render, prev_capture);
             if !keep {
                 remove_devnode(&inst);
@@ -191,15 +190,14 @@ fn probe_ssm(keep: bool) -> Result<()> {
     );
     if peak > SIGNAL_FLOOR {
         println!(
-            "  VERDICT: PASS (S3) — the minted Steam Streaming Microphone instance carries \
-             audio render→capture; a punktfunk-owned virtual mic needs no VB-Cable where \
-             Steam is installed."
+            "  VERDICT: PASS — the minted Steam Streaming Microphone instance carries \
+             audio render→capture; the virtual mic needs no VB-Cable where Steam is \
+             installed."
         );
     } else {
         println!(
-            "  VERDICT: FAIL (S3) — both endpoints minted but no audio crossed the pair \
-             (peak {peak:.4} ≤ {SIGNAL_FLOOR}); the drop-VB-Cable decision reverts to \
-             cable-for-mic-only."
+            "  VERDICT: FAIL — both endpoints minted but no audio crossed the pair \
+             (peak {peak:.4} ≤ {SIGNAL_FLOOR}); the virtual mic still needs a cable."
         );
     }
 
@@ -237,15 +235,15 @@ fn probe_sink(keep: bool) -> Result<()> {
     );
     if peak > SIGNAL_FLOOR {
         println!(
-            "  VERDICT: PASS (S2) — default-routed audio reaches the minted Speakers instance \
-             and its WASAPI loopback carries it; \"Punktfunk Speakers\" can be the canonical \
+            "  VERDICT: PASS — default-routed audio reaches the minted Speakers instance \
+             and its WASAPI loopback carries it; \"Punktfunk Speakers\" can be the \
              client-only sink."
         );
     } else {
         println!(
-            "  VERDICT: FAIL (S2) — the minted instance's loopback stayed silent \
-             (peak {peak:.4} ≤ {SIGNAL_FLOOR}) despite default routing; the speakers leg of \
-             Phase 2 dies and Phase 1 remains the fix."
+            "  VERDICT: FAIL — the minted instance's loopback stayed silent \
+             (peak {peak:.4} ≤ {SIGNAL_FLOOR}) despite default routing; it can't be the \
+             client-only sink."
         );
     }
 
@@ -262,7 +260,7 @@ fn probe_sss_primary(secs: u32) -> Result<()> {
     let probes = probe_devnodes()?;
     let en = wasapi::DeviceEnumerator::new().map_err(|e| anyhow!("DeviceEnumerator: {e}"))?;
     let coll = en
-        .get_device_collection(&Direction::Render)
+        .get_device_collection(Direction::Render)
         .map_err(|e| anyhow!("render collection: {e}"))?;
     let n = coll.get_nbr_devices().map_err(|e| anyhow!("count: {e}"))?;
     let mut target: Option<(String, String)> = None;
@@ -304,13 +302,13 @@ fn probe_sss_primary(secs: u32) -> Result<()> {
     println!("audio-probe sss-primary: loopback peak over {secs}s = {peak:.4}, tone 440 Hz read back as {hz:.0} Hz");
     if peak > SIGNAL_FLOOR {
         println!(
-            "  VERDICT: the primary SSS loopback CARRIES audio here (steam.exe running: \
+            "  VERDICT: the primary SSS loopback carries audio here (steam.exe running: \
              {steam_running}) — the \"validated silent\" verdict does not reproduce in this \
              state; record the state alongside."
         );
     } else {
         println!(
-            "  VERDICT: the primary SSS loopback is SILENT (steam.exe running: \
+            "  VERDICT: the primary SSS loopback is silent (steam.exe running: \
              {steam_running}) — consistent with the wiring plan's last-resort tier."
         );
     }
@@ -405,7 +403,7 @@ fn render_tone(target: Option<&str>, seconds: u32, hz: f32, stop: &AtomicBool) -
         Some(id) => pe::open_wasapi_device(id)?,
         None => wasapi::DeviceEnumerator::new()
             .map_err(|e| anyhow!("DeviceEnumerator: {e}"))?
-            .get_default_device(&Direction::Render)
+            .get_default_device(Direction::Render)
             .map_err(|e| anyhow!("default render device: {e}"))?,
     };
     super::pad_capture::play_tone(&device, 2, None, |_| true, seconds, hz, stop)
@@ -420,16 +418,17 @@ fn render_tone(target: Option<&str>, seconds: u32, hz: f32, stop: &AtomicBool) -
 fn measure_peak(endpoint_id: &str, seconds: u32, loopback: bool) -> Result<(f32, f32)> {
     let device = pe::open_wasapi_device(endpoint_id)?;
     let mut client = device.get_iaudioclient().context("IAudioClient")?;
-    let desired = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, 2, None);
+    let desired = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 2, None);
     let (period, _) = client.get_device_period().context("device period")?;
     client
         .initialize_client(
             &desired,
-            &Direction::Capture,
-            &StreamMode::EventsShared {
+            Direction::Capture,
+            StreamMode::EventsShared {
                 autoconvert: true,
                 buffer_duration_hns: period,
             },
+            None,
         )
         .with_context(|| {
             format!(

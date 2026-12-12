@@ -33,8 +33,10 @@ use windows::Win32::System::Threading::{
 };
 
 use super::{DisplayOwnership, Mode, VirtualOutput};
+use crate::client_screens::ScreenAsk;
 use crate::driver::ControlDevice;
 use crate::lifecycle::{self, Acquire, Release};
+use pf_win_display::scale::Arrival;
 use pf_win_display::topology_churn::{self, Finished, Outcome};
 use pf_win_display::win_display::{
     count_other_active, force_extend_topology, resolve_gdi_name, restore_displays_ccd,
@@ -83,12 +85,12 @@ struct Monitor {
     /// re-issued on reuse — [`warn_if_pick_moved`] compares the current pick
     /// against this.
     render_pin: Option<LUID>,
-    /// ADD-time v5 hardware-cursor flag. Survives re-arrival so the new
+    /// ADD-time hardware-cursor flag. Survives re-arrival so the new
     /// monitor keeps the cursor channel.
     hw_cursor: bool,
-    /// OS target carries an irrevocable hardware-cursor declare: DWM drops
-    /// the pointer from frames forever (survives REMOVE→ADD via the stable
-    /// target id). A session without the cursor channel must self-composite.
+    /// The adapter carries an irrevocable hardware-cursor declare (any target, this WUDFHost's
+    /// life), so DWM drops the pointer from frames. A session without the cursor channel must
+    /// self-composite.
     cursor_excluded: bool,
     /// WUDFHost pid from the ADD reply. One process hosts every slot's
     /// publisher, so its death is all-slot shared fate.
@@ -118,22 +120,30 @@ struct Monitor {
     client_fp: Option<[u8; 32]>,
     /// A further screen of a client, held beside its first ([`VirtualDisplayManager::place_beside`]).
     beside: Option<Beside>,
+    /// The desktop scale, in percent, the display ran at when the host last noted it. A
+    /// later read that differs is a scale someone set by hand. `None` before the first look
+    /// and for a display [`settle_scale`] leaves alone.
+    scale_seen: Option<u32>,
+    /// The screen the acquire that made the monitor asked for. Its scale is remembered for it.
+    screen: crate::Screen,
 }
 
-/// Where a further screen's monitor sits: `offset` from the monitor of client `anchor`, as the
-/// client's own monitors sit.
-#[derive(Clone, Copy, Debug)]
+/// Where a further screen's monitor sits: as screen `index` of client `anchor`'s list `asks`
+/// sits on the client, beside that client's first monitor ([`crate::client_screens`]).
+#[derive(Clone, Debug)]
 struct Beside {
     anchor: Option<[u8; 32]>,
-    offset: (i32, i32),
+    index: u8,
+    asks: Arc<[ScreenAsk]>,
 }
 
 impl Monitor {
-    /// The monitor an ADD reply describes, at the origin with no GDI name yet, asked and
-    /// recorded at `mode` until the read-back. `cursor_excluded` comes from the reply: the
-    /// driver's per-target declare registry is ground truth.
+    /// The monitor an ADD reply describes for `screen`, at the origin with no GDI name yet,
+    /// asked and recorded at `mode` until the read-back. `cursor_excluded` comes from the reply:
+    /// the driver's per-target declare registry is ground truth.
     fn arrived(
         added: &AddedMonitor,
+        screen: &crate::Screen,
         mode: Mode,
         render_pin: Option<LUID>,
         hw_cursor: bool,
@@ -155,6 +165,8 @@ impl Monitor {
             generation,
             client_fp: None,
             beside: None,
+            scale_seen: None,
+            screen: screen.clone(),
         }
     }
 
@@ -204,6 +216,8 @@ struct Ask {
     /// The session's topology; `None` reads `client_fp`'s ([`topology_action`]).
     topology: Option<crate::policy::Topology>,
     client_hdr: Option<pf_frame::HdrMeta>,
+    /// The screen asked for: its mode is `mode`, its glass the size the monitor declares.
+    screen: crate::Screen,
     hw_cursor: bool,
     quit: Option<Arc<AtomicBool>>,
     /// An HDR session in a seat: [`VirtualDisplayManager::isolate_group_first`] writes it.
@@ -270,7 +284,7 @@ impl Rungs {
                 tracing::error!(
                     slot,
                     error = %format!("{e:#}"),
-                    "re-arrival rollback ADD also failed — the slot now has NO monitor"
+                    "re-arrival rollback ADD also failed — the slot now has no monitor"
                 );
                 first.context(format!("rollback also failed: {e:#}"))
             }
@@ -406,7 +420,7 @@ fn warn_outside_console_session() {
         tracing::error!(
             own_session = own,
             console_session = console,
-            "punktfunk-host is NOT in the active console session — display activation, \
+            "punktfunk-host is not in the active console session — display activation, \
              mode-set and capture will fail (disconnected RDP session?). Reconnect the \
              console (`tscon {own} /dest:console`) or run the host via the installed \
              service, which follows the console session"
@@ -438,6 +452,9 @@ struct GroupState {
     /// Topology the first member opened the group with: its device's pin over the
     /// host's. Later members and swaps follow it rather than deciding again.
     topology: crate::policy::Topology,
+    /// The console display was off when the first member of an `Exclusive` group woke it.
+    /// Last-member teardown turns it off again; the mark on disk covers a crash.
+    console_was_dark: bool,
 }
 
 /// The 3 s ceiling of a stage of [`VirtualDisplayManager::resolve_target_gdi`]'s ladder.
@@ -518,10 +535,10 @@ fn isolate_txn_outcome(outcome: Option<IsolateOutcome>) -> Outcome {
 
 /// Re-assert rounds before the watchdog CONCEDES the fixed cadence (immunity plan WP10 item 6):
 /// past this, something on the host demonstrably restores the path every cycle, and re-fighting
-/// it every two seconds only multiplies swap-chain bounces for the stream. Counted two ways and
-/// the larger wins: consecutive rounds, and rounds within [`REASSERT_WINDOW`] — a fight that
-/// alternates "lost" and "stable again" every cycle (measured on `.173`: the TV re-activates
-/// ~1 s after each re-assert) never grows a consecutive count, yet is the same fight.
+/// it every [`knobs::exclusive_reassert_ms`] only multiplies swap-chain bounces for the stream.
+/// Counted two ways and the larger wins: consecutive rounds, and rounds within
+/// [`REASSERT_WINDOW`] — a fight that alternates "lost" and "stable again" every cycle never
+/// grows a consecutive count, yet is the same fight.
 const REASSERT_BREAKER_ROUNDS: u32 = 4;
 /// The rolling window the second count uses.
 const REASSERT_WINDOW: Duration = Duration::from_secs(60);
@@ -547,8 +564,7 @@ struct ReassertBreaker {
     fighting: u32,
     /// Every re-assert's stamp, for the rolling count (the alternating fight).
     recent: std::collections::VecDeque<Instant>,
-    /// Tripped: no further write, nor stream rebuild, for the group's life. A doubling
-    /// back-off still cost the client a capture+encoder rebuild per re-assert.
+    /// Tripped: no further write, nor stream rebuild, for the group's life.
     conceded: bool,
 }
 
@@ -628,6 +644,12 @@ fn committed_mode_or(key: CcdTargetKey, requested: Mode) -> Mode {
         );
         return requested;
     }
+    // GDI truncates a rate with a fraction to 59 for 59.94 Hz. The path states it exactly.
+    let exact = pf_win_display::win_display::active_refresh_mhz(key)
+        .filter(|mhz| mhz % 1000 != 0 && (mhz + 500) / 1000 == requested.refresh_hz);
+    if let Some(mhz) = exact {
+        return Mode::exact(width, height, mhz);
+    }
     if refresh_hz != requested.refresh_hz {
         tracing::warn!(
             target = %key,
@@ -641,7 +663,96 @@ fn committed_mode_or(key: CcdTargetKey, requested: Mode) -> Mode {
         width,
         height,
         refresh_hz,
+        refresh_mhz: 0,
     }
+}
+
+/// What `mon` shows: the size it was asked at and the desktop scale it runs at, in percent.
+fn live(mon: &Monitor, percent: Option<u32>) -> crate::screen::Live<'static> {
+    let made = (mon.requested_mode.width, mon.requested_mode.height);
+    crate::screen::Live::new(made, percent.map(|p| f64::from(p) / 100.0))
+}
+
+/// Puts a monitor that just arrived at the desktop scale remembered for its device at that
+/// size, then notes the scale it runs at. Windows files a scale set by hand under the
+/// display's exact EDID, and that EDID follows the refresh rate and the client's panel as
+/// well as the size, so Windows alone forgets the scale when one of those changes. A display
+/// that arrives at a scale set by hand, with nothing remembered yet, has that scale remembered.
+///
+/// A scale the display does not offer lands on the nearest one it does. A seat session keeps
+/// the scale of its own Windows account and is left alone, and so is a display whose screen
+/// remembers no scale: one of a device with no identity of its own.
+fn settle_scale(mon: &mut Monitor) {
+    mon.scale_seen = None;
+    if in_seat_session() || !mon.screen.remembers(&live(mon, None)) {
+        return;
+    }
+    let key = mon.ccd_key();
+    let Some(steps) = pf_win_display::scale::read(key) else {
+        return;
+    };
+    if steps.percent().is_none() {
+        tracing::info!(
+            target = %key,
+            "Windows custom scaling is on, so the display's remembered scale is not applied"
+        );
+        return;
+    }
+    let remembered = mon.screen.scale(&live(mon, steps.percent()));
+    let remembered = remembered.map(|scale| (scale * 100.0).round() as u32);
+    match steps.on_arrival(remembered) {
+        Arrival::MoveTo(step) if pf_win_display::scale::write(key, step) => tracing::info!(
+            target = %key,
+            percent = remembered,
+            "display put at its remembered scale"
+        ),
+        Arrival::MoveTo(_) => tracing::warn!(
+            target = %key,
+            percent = remembered,
+            "remembered scale not applied"
+        ),
+        Arrival::Remember(percent) => remember(mon, percent),
+        Arrival::Nothing => {}
+    }
+    mon.scale_seen = pf_win_display::scale::read(key).and_then(|s| s.percent());
+}
+
+/// Notes the desktop scale a monitor runs at after a resize in place, and leaves it there. The
+/// monitor keeps its EDID, so Windows keeps its own record of the scale, and a scale written
+/// into a running stream restarts its presentation.
+fn note_scale(mon: &mut Monitor) {
+    if mon.scale_seen.is_some() {
+        mon.scale_seen = pf_win_display::scale::read(mon.ccd_key()).and_then(|s| s.percent());
+    }
+}
+
+/// Remembers the desktop scale of a display that is about to change mode or leave, when it is
+/// not the scale last noted for it: someone set it by hand since then. A display a game
+/// moved to another size is skipped, since Windows changes the scale with the size.
+fn remember_scale(mon: &mut Monitor) {
+    let Some(seen) = mon
+        .scale_seen
+        .filter(|_| mon.screen.remembers(&live(mon, None)))
+    else {
+        return;
+    };
+    let key = mon.ccd_key();
+    let size = (mon.mode.width, mon.mode.height);
+    if pf_win_display::win_display::active_resolution(key) != Some(size) {
+        return;
+    }
+    let now = pf_win_display::scale::read(key).and_then(|s| s.percent());
+    let Some(now) = now.filter(|&now| now != seen) else {
+        return;
+    };
+    remember(mon, now);
+    mon.scale_seen = Some(now);
+}
+
+/// Remembers `percent` as `mon`'s desktop scale, for its screen.
+fn remember(mon: &Monitor, percent: u32) {
+    mon.screen.note(&live(mon, Some(percent)));
+    tracing::info!(percent, "display scale remembered for its device");
 }
 
 /// Whether an acquire for `want` on a live monitor needs a mid-stream resize.
@@ -775,18 +886,25 @@ impl DerefMut for Transition<'_> {
     }
 }
 
+/// The thread of [`VirtualDisplayManager::ensure_linger_timer`], parked while no slot lingers.
+static LINGER_TIMER: std::sync::OnceLock<thread::Thread> = std::sync::OnceLock::new();
+
 impl Drop for Transition<'_> {
     fn drop(&mut self) {
         let inner = std::mem::take(&mut self.inner);
         let view = View::of(&inner);
         let (backend, now) = (self.mgr.driver.name(), Instant::now());
         let after = view.managed(backend, now);
+        let lingers = view.lingering();
         *self.mgr.state.lock().unwrap_or_else(|e| e.into_inner()) = inner;
         let before = std::mem::replace(
             &mut *self.mgr.view.lock().unwrap_or_else(|e| e.into_inner()),
             view,
         )
         .managed(backend, now);
+        if let Some(timer) = LINGER_TIMER.get().filter(|_| lingers) {
+            timer.unpark();
+        }
         // After the view, so the console's refetch on the event reads this commit. The sink
         // takes only the event bus's own lock and never blocks, so `turn` held here is safe.
         for event in display_changes(&before, &after) {
@@ -853,8 +971,8 @@ impl Pinger {
 #[derive(Default)]
 struct DeviceSlot {
     current: Option<Arc<ControlDevice>>,
-    /// A global orphan reap is eligible only on the first unreserved open.
-    /// Reopens and seats mode can overlap monitors owned elsewhere.
+    /// Only the first open asks the driver to clear this process's orphaned monitors
+    /// (`CLEAR_ALL`); a reopen would take down sessions this process still believes live.
     opened_once: bool,
 }
 
@@ -866,8 +984,8 @@ pub struct VirtualDisplayManager {
     /// (see [`DeviceSlot`]). Shared via the `&'static` singleton.
     device: Mutex<DeviceSlot>,
     watchdog_s: AtomicU32,
-    /// Handshake protocol version (0 until first open). In-place resize
-    /// needs `>= 4`; a v3 driver keeps the advertised fast path plus re-arrival.
+    /// Handshake protocol version (0 until first open). The host drives drivers from
+    /// [`pf_driver_proto::MIN_DRIVER_PROTOCOL_VERSION`].
     driver_proto: AtomicU32,
     /// Latched after UPDATE_MODES failed to make a new mode settable. The OS
     /// pins a monitor's settable set at arrival, so later attempts only waste
@@ -924,23 +1042,30 @@ pub fn vdm() -> &'static VirtualDisplayManager {
         .expect("VirtualDisplayManager used before a backend initialised it")
 }
 
-/// Whether this host has a pf-vdisplay driver that can run the hardware-cursor channel. Every
-/// driver a v7 host accepts can, so this is the handshake itself: it opens the control device
-/// once if nothing else has, so Welcome never guesses. `false` when the driver is missing or
-/// speaks another protocol.
-///
-/// The first session's Welcome runs before `vdisplay::open` constructs the
-/// backend, so this must not assume an initialised manager. `init` is
-/// idempotent and constructing the driver facade is free.
 /// The protocol the driver answered at the last handshake, for the status surface; `None`
-/// before any session opened the control device. No probe of its own: a v7 driver under a v8
-/// host should show here, not only in the session that fails.
+/// before any session opened the control device. No probe of its own: an older driver under a
+/// newer host should show here, not only in the session that fails.
 pub fn driver_protocol() -> Option<u32> {
     let m = init(Box::new(crate::driver::PfVdisplayDriver));
     let v = m.driver_proto.load(Ordering::Relaxed);
     (v != 0).then_some(v)
 }
 
+/// Whether the driver runs a monitor at a rate that is not whole hertz. A driver nobody
+/// opened yet counts as one that does: the first session asks, and its display's read-back
+/// answers.
+pub fn runs_exact_rates() -> bool {
+    driver_protocol().is_none_or(|v| v >= pf_driver_proto::EXACT_RATE_SINCE)
+}
+
+/// Whether this host has a pf-vdisplay driver that can run the hardware-cursor channel. Every
+/// driver this host accepts ([`pf_driver_proto::MIN_DRIVER_PROTOCOL_VERSION`] and up) can, so
+/// this is the handshake itself: it opens the control device once if nothing else has, so
+/// Welcome never guesses. `false` when the driver is missing or speaks another protocol.
+///
+/// The first session's Welcome runs before `vdisplay::open` constructs the
+/// backend, so this must not assume an initialised manager. `init` is
+/// idempotent and constructing the driver facade is free.
 pub fn hw_cursor_capable() -> bool {
     let m = init(Box::new(crate::driver::PfVdisplayDriver));
     if m.driver_proto.load(Ordering::Relaxed) != 0 {
@@ -974,7 +1099,7 @@ pub(crate) fn invalidate_cached_device(why: &str) {
 /// its rebuild budget — acceptable for a sub-second window.
 fn wudf_alive(pid: u32) -> bool {
     if pid == 0 {
-        return true; // pre-v2 driver reports no pid — never preempt on the probe's account
+        return true; // no pid reported — never preempt on the probe's account
     }
     // SAFETY: plain FFI probe; the opened handle (checked) is closed exactly once below, and the
     // 0 ms wait only reads its signaled state.
@@ -1065,10 +1190,9 @@ impl VirtualDisplayManager {
     }
 
     /// Opens and caches the control device, clearing orphans on the first open
-    /// only. #624 scopes `CLEAR_ALL` to the calling process's own monitors, so
-    /// a seat cannot reap a sibling's and this needs no reservation gate. The
-    /// returned `Arc` keeps each IOCTL's handle alive across concurrent
-    /// retirement.
+    /// only. `CLEAR_ALL` tears down just the calling process's own monitors, so
+    /// a seat cannot reap a sibling's. The returned `Arc` keeps each IOCTL's
+    /// handle alive across concurrent retirement.
     fn ensure_device(&self) -> Result<Arc<ControlDevice>> {
         let mut slot = self.device.lock().unwrap();
         if let Some(d) = &slot.current {
@@ -1123,11 +1247,11 @@ impl VirtualDisplayManager {
     /// generation. A device that dies under the ADD or whose seat adapter left is retired once
     /// that transition commits, then reopened outside any and climbed once more. `hdr` is the
     /// session's verdict, which only a seat needs this early. `topology` is the session's, which
-    /// a group's first monitor applies.
+    /// a group's first monitor applies. The monitor is made at `screen`'s mode.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire(
         &'static self,
-        mode: Mode,
+        screen: &crate::Screen,
         client_fp: Option<[u8; 32]>,
         topology: Option<crate::policy::Topology>,
         client_hdr: Option<pf_frame::HdrMeta>,
@@ -1135,6 +1259,7 @@ impl VirtualDisplayManager {
         hw_cursor: bool,
         quit: Option<Arc<AtomicBool>>,
     ) -> Result<VirtualOutput> {
+        let mode = screen.mode();
         warn_outside_console_session();
         self.ensure_linger_timer();
         let slot =
@@ -1145,6 +1270,7 @@ impl VirtualDisplayManager {
             client_fp,
             topology,
             client_hdr,
+            screen: screen.clone(),
             hw_cursor,
             quit,
             seat_hdr: hdr && in_seat_session(),
@@ -1262,7 +1388,7 @@ impl VirtualDisplayManager {
             );
         }
         self.teardown_removed(Some(dev), t, vec![mon]);
-        // Verified-state wait; the ceiling is the old fixed 400 ms settle (latency plan P0.3).
+        // Verified-state wait, bounded at 400 ms (latency plan P0.3).
         if !wait_target_departed(old_key, Duration::from_millis(400)) && kept {
             tracing::debug!(
                 old_target = %old_key,
@@ -1273,12 +1399,18 @@ impl VirtualDisplayManager {
     }
 
     /// The live monitor resized in place ([`Self::resize_in_place`]); `false` re-arrives it.
+    /// The desktop scale is remembered before the mode moves ([`remember_scale`]). In place,
+    /// Windows carries the scale over itself and the host only notes it ([`note_scale`]).
     fn resize_slot(&self, dev: &ControlDevice, t: &mut MgrInner, ask: &Ask) -> Seen {
         let Some(Slot { mon, .. }) = t.slots.get_mut(&ask.slot) else {
             unreachable!("a resize means a live slot");
         };
+        remember_scale(mon);
         match self.resize_in_place(dev, mon, ask.mode) {
-            Ok(()) => Seen::Resized(true),
+            Ok(()) => {
+                note_scale(mon);
+                Seen::Resized(true)
+            }
             Err(e) => {
                 // First-seen size: the OS pins settable modes at arrival, and the re-arrival
                 // teaches it. Info, not warn.
@@ -1367,9 +1499,10 @@ impl VirtualDisplayManager {
     }
 
     /// A fresh monitor on the slot. The first member decides the group's topology and reads
-    /// the standby baseline before anything moves; a dark console display is woken; the exact
-    /// connector is ADDed, and a driver's fallback connector is removed and refused, since it
-    /// could land in another process's reserved range.
+    /// the standby baseline before anything moves; a dark console display is woken, and an
+    /// `Exclusive` group remembers that it was dark; the exact connector is ADDed, and a
+    /// driver's fallback connector is removed and refused, since it could land in another
+    /// process's reserved range.
     fn add_fresh(
         &'static self,
         dev: &ControlDevice,
@@ -1381,7 +1514,11 @@ impl VirtualDisplayManager {
         if r.first {
             t.group.topology = topology_action(ask.topology, ask.client_fp);
         }
-        wake_console_display()?;
+        let was_dark = wake_console_display()?;
+        if r.first && was_dark && t.group.topology == crate::policy::Topology::Exclusive {
+            t.group.console_was_dark = true;
+            pf_win_display::console_display::mark_was_dark(true);
+        }
         let slot_plan = process_slot_plan().map_err(anyhow::Error::new)?;
         let render_pin = resolve_render_pin();
         // Gate on an opened device: the version is 0 until the handshake ran, and the capture
@@ -1398,13 +1535,22 @@ impl VirtualDisplayManager {
             render_pin,
             ask.slot,
             ask.client_hdr,
+            ask.screen.glass().picture,
             hw_cursor,
         )?;
         self.refuse_cross_slot(dev, slot_plan, &added)?;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let arrived = Monitor::arrived(
+            &added,
+            &ask.screen,
+            ask.mode,
+            render_pin,
+            hw_cursor,
+            generation,
+        );
         Ok(Monitor {
             client_fp: ask.client_fp,
-            ..Monitor::arrived(&added, ask.mode, render_pin, hw_cursor, generation)
+            ..arrived
         })
     }
 
@@ -1431,13 +1577,17 @@ impl VirtualDisplayManager {
             render_pin,
             ask.slot,
             ask.client_hdr,
+            ask.screen.glass().picture,
             old.hw_cursor,
         )?;
+        let (hw_cursor, generation) = (old.hw_cursor, old.generation);
+        let arrived =
+            Monitor::arrived(&added, &old.screen, mode, render_pin, hw_cursor, generation);
         Ok(Monitor {
             position: old.position,
             client_fp: old.client_fp,
-            beside: old.beside,
-            ..Monitor::arrived(&added, mode, render_pin, old.hw_cursor, old.generation)
+            beside: old.beside.clone(),
+            ..arrived
         })
     }
 
@@ -1524,7 +1674,8 @@ impl VirtualDisplayManager {
     }
 
     /// Records the mode the OS committed, not the one asked for ([`committed_mode_or`]); a
-    /// first member with a baseline then parks the standby sinks.
+    /// first member with a baseline then parks the standby sinks. Last, the display takes its
+    /// device's remembered desktop scale ([`settle_scale`]).
     fn verify(&self, t: &mut MgrInner, r: &mut Rungs) -> Seen {
         let mon = r.mon.as_mut().expect("the verify rung follows an ADD");
         let key = mon.ccd_key();
@@ -1535,6 +1686,7 @@ impl VirtualDisplayManager {
         {
             neutralise_standby_sinks(&*self.ccd, t, key, baseline, start);
         }
+        settle_scale(mon);
         Seen::Verified
     }
 
@@ -1589,7 +1741,7 @@ impl VirtualDisplayManager {
                         slot,
                         refs = life.refs(),
                         backend = self.driver.name(),
-                        "virtual monitor resized IN PLACE (identity + swap-chain kept)"
+                        "virtual monitor resized in place (identity + swap-chain kept)"
                     );
                 } else {
                     tracing::info!(
@@ -1643,6 +1795,7 @@ impl VirtualDisplayManager {
         VirtualOutput {
             node_id: 0,
             preferred_mode: Some((mon.mode.width, mon.mode.height, mon.mode.refresh_hz)),
+            refresh_mhz: Some(mon.mode.millihz()),
             win_capture: mon.target(),
             pool_gen: Some(mon.generation),
             keepalive: Box::new(MonitorLease {
@@ -1790,7 +1943,7 @@ impl VirtualDisplayManager {
                                 rounds,
                                 "exclusive topology keeps being re-activated (4 re-asserts in a \
                                  row or within a minute) — something on this host is fighting \
-                                 the isolate; CONCEDING for this session: the display stays \
+                                 the isolate; conceding for this session: the display stays \
                                  active, the stream continues on the shared desktop, no further \
                                  re-assert"
                             );
@@ -1831,58 +1984,68 @@ impl VirtualDisplayManager {
     }
 
     /// Arrange live slots' desktop origins (`auto-row` default, console `manual`
-    /// pins win) and commit them in one CCD apply. No-ops for a single member.
+    /// pins win), put each further screen beside its client's first as the client's monitors
+    /// sit, and commit them in one CCD apply. A pinned further screen stays on its pin. No-ops
+    /// for a single member.
     fn apply_group_layout(&self, inner: &mut MgrInner) {
-        use crate::layout::{arrange, Member};
+        use crate::client_screens::{place_groups, Beside as Record, Shown};
+        use crate::layout::{arrange, pin, Member, Rect};
         if inner.slots.len() < 2 {
             return;
         }
         let layout_policy = crate::policy::prefs().get().effective().layout;
         // Members in acquire (generation) order — the auto-row order; identity slot 0 = anonymous (no
-        // manual pin can address it, so it always auto-rows). `(slot, generation, key, width)`
-        // copied out so the arrangement below can write back through `get_mut`.
-        let mut ordered: Vec<(u32, u64, CcdTargetKey, i32)> = inner
+        // manual pin can address it, so it always auto-rows). `(slot, generation, key, width,
+        // height)` copied out so the arrangement below can write back through `get_mut`.
+        let mut ordered: Vec<(u32, u64, CcdTargetKey, i32, i32)> = inner
             .slots
             .iter()
             .map(|(slot, s)| {
                 let m = &s.mon;
-                (*slot, m.generation, m.ccd_key(), m.mode.width as i32)
+                let (w, h) = (m.mode.width as i32, m.mode.height as i32);
+                (*slot, m.generation, m.ccd_key(), w, h)
             })
             .collect();
-        ordered.sort_by_key(|&(_, generation, _, _)| generation);
+        ordered.sort_by_key(|&(_, generation, ..)| generation);
         let members: Vec<Member> = ordered
             .iter()
-            .map(|&(slot, _, _, width)| Member {
+            .map(|&(slot, _, _, width, _)| Member {
                 identity_slot: (slot != 0).then_some(slot),
                 width,
             })
             .collect();
         let mut placements = arrange(&members, &layout_policy);
-        // A further screen holds its offset from its client's first, wherever that one went.
-        for i in 0..ordered.len() {
-            let Some(b) = inner.slots.get(&ordered[i].0).and_then(|s| s.mon.beside) else {
-                continue;
-            };
-            let at = ordered.iter().position(|&(slot, ..)| {
-                inner
-                    .slots
-                    .get(&slot)
-                    .is_some_and(|s| s.mon.client_fp == b.anchor)
-            });
-            if let Some(j) = at {
-                // Saturating, as `layout` is: the offset is the client's, and a wrapped
-                // origin fails the one CCD call for every member (a debug build panics
-                // inside the transition).
-                placements[i] = crate::layout::Placement {
-                    x: placements[j].x.saturating_add(b.offset.0),
-                    y: placements[j].y.saturating_add(b.offset.1),
-                };
-            }
+        let shown: Vec<Shown> = ordered
+            .iter()
+            .zip(&placements)
+            .zip(&members)
+            .filter_map(|((&(slot, _, _, w, h), p), member)| {
+                let m = &inner.slots.get(&slot)?.mon;
+                Some(Shown {
+                    rect: Rect {
+                        x: p.x,
+                        y: p.y,
+                        w,
+                        h,
+                    },
+                    fp: m.client_fp,
+                    pinned: pin(member, &layout_policy).is_some(),
+                    beside: m.beside.as_ref().map(|b| Record {
+                        anchor: b.anchor,
+                        index: b.index,
+                        asks: &b.asks,
+                    }),
+                })
+            })
+            .collect();
+        let moved = place_groups(&shown);
+        for (p, at) in placements.iter_mut().zip(moved) {
+            *p = at.unwrap_or(*p);
         }
         let positions: Vec<(CcdTargetKey, i32, i32)> = ordered
             .iter()
             .zip(&placements)
-            .map(|(&(_, _, target, _), p)| (target, p.x, p.y))
+            .map(|(&(_, _, target, ..), p)| (target, p.x, p.y))
             .collect();
         pf_win_display::win_display::apply_source_positions(&positions);
         for (&(slot, ..), p) in ordered.iter().zip(&placements) {
@@ -1902,11 +2065,9 @@ impl VirtualDisplayManager {
     /// topology change: bare `SDC_TOPOLOGY_EXTEND` is ACCESS_DENIED from Session 0 on a headless
     /// box and breaks the auto-activate. force-EXTEND is the integrated-screen FALLBACK: a fresh
     /// IDD there is CLONED onto the panel (shared source, no committed path of its own), and the
-    /// EXTEND de-clones it. LAST RESORT is explicit path activation: a closed lid defeats both
-    /// (the clamshell policy suppresses auto-activation and the EXTEND preset "succeeds"
-    /// committing nothing), and `activate_target_path` commits the path directly, which ignores
-    /// the lid policy. A seat has no panel to clone and no lid, so it polls briefly and commits
-    /// the path.
+    /// EXTEND de-clones it. LAST RESORT is explicit path activation: a closed lid can leave both
+    /// earlier stages without a path, and `activate_target_path` commits it directly. A seat has
+    /// no panel to clone and no lid, so it polls briefly and commits the path.
     ///
     /// CAVEAT (unobserved): textbook CCD also allows a clone with a *shared-source ACTIVE* path
     /// (resolve → `Some`), which the `is_none()` gate would miss; widening needs a
@@ -2076,7 +2237,7 @@ impl VirtualDisplayManager {
         seat_hdr: bool,
     ) {
         // DDC off BEFORE isolate: an HMONITOR (and the DDC channel) exists only while the
-        // display is still active. Evidence: `windows/ddc.rs`.
+        // display is still active. Evidence: `crate::ddc`.
         if crate::policy::prefs().ddc_power_off() {
             inner.group.ddc_panels_off = crate::ddc::panel_off_except(gdi);
         }
@@ -2101,7 +2262,7 @@ impl VirtualDisplayManager {
         );
         inner.group.ccd_saved = saved;
         // After isolate, disable deactivated monitor PnP devnodes so standby wake events do
-        // not cascade. Evidence: `windows/monitor_devnode.rs`.
+        // not cascade. Evidence: `pf_win_display::monitor_devnode`.
         if crate::policy::prefs().pnp_disable_monitors() {
             if let Some(saved) = &inner.group.ccd_saved {
                 inner.group.pnp_disabled = pf_win_display::monitor_devnode::disable_for_deactivated(
@@ -2119,7 +2280,7 @@ impl VirtualDisplayManager {
     }
 
     /// Mid-stream resize on the same monitor: refresh the advertised mode list
-    /// (`IOCTL_UPDATE_MODES`, protocol v4), re-enumerate, CCD/GDI force-set.
+    /// (`IOCTL_UPDATE_MODES`), re-enumerate, CCD/GDI force-set.
     /// Target id, GDI name, DPI, swap-chain worker and frame stash survive.
     /// On failure `mon` is untouched and the ladder re-arrives it.
     /// Call inside a transition: CCD/GDI runs inside.
@@ -2223,8 +2384,9 @@ impl VirtualDisplayManager {
         // As above: one isolate for the group, so the topology it opened with.
         match inner.group.topology {
             Topology::Exclusive => {
-                // Grown-set semantics: isolate to the surviving siblings + the new target. The returned
-                // snapshot is DISCARDED — the group keeps the first member's (design §6.1).
+                // Grown-set semantics: isolate to the surviving siblings + the new target. The
+                // returned snapshot is DISCARDED — the group keeps the first member's
+                // (`design/display-management.md` §6.1).
                 let _ = isolate_txn(
                     &*self.ccd,
                     "swap-isolate",
@@ -2246,7 +2408,8 @@ impl VirtualDisplayManager {
 
     /// Put the desktop back the way the group found it: signal the pinger, stop the exclusivity
     /// watchdog, re-enable the monitors we PnP-disabled, restore the saved topology, clear the
-    /// crash journal, wake the panels, release the EDID lock.
+    /// crash journal, wake the panels, release the EDID lock, and turn the console display off
+    /// again if the group woke it.
     ///
     /// Called for the last slot's teardown AND by a re-arrival that lost its monitor. That path
     /// empties the slot and returns, and without this the desktop stays isolated with the pinger
@@ -2301,9 +2464,14 @@ impl VirtualDisplayManager {
             pf_win_display::adl_emul::unlock_after_stream();
             inner.group.edid_locked = false;
         }
+        // Last: the panels are back on their signal, and it goes with the console display.
+        if std::mem::take(&mut inner.group.console_was_dark) {
+            pf_win_display::console_display::sleep_again();
+        }
     }
 
-    /// Tear down `mons`, already out of `inner.slots`: the group regroups once on what
+    /// Tear down `mons`, already out of `inner.slots`: each one's desktop scale is remembered
+    /// while its display is still there ([`remember_scale`]), the group regroups once on what
     /// survives them all ([`Self::regroup`]), then one REMOVE each, then the survivors'
     /// layout. A seat left with no monitor and no display path is disconnected
     /// ([`rebuild_after_last_remove`]). An empty batch is a no-op.
@@ -2311,7 +2479,7 @@ impl VirtualDisplayManager {
         &self,
         dev: Option<&ControlDevice>,
         inner: &mut MgrInner,
-        mons: Vec<Monitor>,
+        mut mons: Vec<Monitor>,
     ) {
         if mons.is_empty() {
             return;
@@ -2331,12 +2499,13 @@ impl VirtualDisplayManager {
                         tracing::error!(
                             target_ids = ?targets,
                             "virtual-display teardown still running after 10s — the driver \
-                             REMOVE/CCD restore looks WEDGED; new sessions will block until it returns"
+                             REMOVE/CCD restore looks wedged; new sessions will block until it returns"
                         );
                     }
                 })
                 .ok();
         }
+        mons.iter_mut().for_each(remember_scale);
         self.regroup(inner);
         for mon in &mons {
             self.remove(dev, mon);
@@ -2414,7 +2583,9 @@ impl VirtualDisplayManager {
     /// of the Reuse preempt's REMOVE→ADD, but never a pin: only `/display/release` frees that.
     /// A stale lease, or a release on a kept slot, is a no-op; a `joined` lease also gives
     /// back its joined hold. The device handle is fetched before the transition, as
-    /// `force_release` does, so `device` is never waited on inside one.
+    /// `force_release` does, so `device` is never waited on inside one. A display that stays
+    /// has its desktop scale remembered now ([`remember_scale`]): the host may stop before the
+    /// display is torn down.
     fn release(&self, slot: u32, generation: u64, quit_now: bool, joined: bool, slept: Duration) {
         use crate::policy::Linger;
         let dev = self.device_handle();
@@ -2433,11 +2604,15 @@ impl VirtualDisplayManager {
             lifecycle::effective_linger(quit_now, linger_for(s.mon.client_fp)),
             slept,
         );
-        match s.life.release(Instant::now(), linger) {
+        let released = s.life.release(Instant::now(), linger);
+        if matches!(released, Release::Pin | Release::Linger) {
+            remember_scale(&mut s.mon);
+        }
+        match released {
             Release::Decref | Release::Noop => {}
             Release::Pin => tracing::info!(
                 slot,
-                "virtual-display: last session left — PINNED (keep_alive=forever); free via /display/release"
+                "virtual-display: last session left — pinned (keep_alive=forever); free via /display/release"
             ),
             Release::Linger => {
                 if let Linger::For(window) = linger {
@@ -2592,8 +2767,9 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Background timer: [`Self::expire`] every 500 ms, so a physical-screen user gets their
-    /// screen back. Marked started only once the spawn succeeded, as
+    /// Background timer: [`Self::expire`] every 500 ms while a slot lingers, so a
+    /// physical-screen user gets their screen back. It parks while none does, and a commit
+    /// that leaves one lingering unparks it. Marked started only once the spawn succeeded, as
     /// `registry::linux::ensure_timer`: a `Once` would spend itself on a failed spawn and leave
     /// every kept monitor unreaped.
     fn ensure_linger_timer(&'static self) {
@@ -2607,13 +2783,22 @@ impl VirtualDisplayManager {
             .spawn(move || {
                 let mut watch = crate::suspend::Watch::new();
                 loop {
-                    thread::sleep(Duration::from_millis(500));
+                    if self.view.lock().unwrap().lingering() {
+                        thread::sleep(Duration::from_millis(500));
+                    } else {
+                        thread::park();
+                        // Sleep while nothing lingered ages nothing.
+                        watch = crate::suspend::Watch::new();
+                    }
                     self.age(watch.missed());
                     self.expire(Instant::now());
                 }
             });
         match spawned {
-            Ok(_) => *started = true,
+            Ok(timer) => {
+                let _ = LINGER_TIMER.set(timer.thread().clone());
+                *started = true;
+            }
             Err(e) => tracing::error!(
                 error = %e,
                 "virtual display: could not start the linger timer — kept monitors will not \
@@ -2703,6 +2888,7 @@ fn process_slot_plan(
         super::identity::windows_slot_plan(
             seat_override.as_deref(),
             pf_win_display::seats_addon_reserves_display_slots(),
+            pf_host_config::config().seat_limit,
         )
     })
 }
@@ -2751,20 +2937,24 @@ pub fn slot_id_for(client_fp: Option<[u8; 32]>, mode: (u32, u32)) -> Option<u32>
 
 /// Wake a dark console display: IddCx commits a new monitor's path inactive while it is off,
 /// and no swap-chain follows. A process outside the console session has nothing to wake.
-fn wake_console_display() -> Result<()> {
-    use pf_win_display::console_display::{ensure_on, Wake};
+/// `true` when the display was off: a dimmed one was still lit.
+fn wake_console_display() -> Result<bool> {
+    use pf_win_display::console_display::{ensure_on, DisplayPower, Wake};
     if pf_win_display::console_session_mismatch().is_some() {
-        return Ok(());
+        return Ok(false);
     }
     match ensure_on(Duration::from_secs(3)) {
-        Wake::Woken(t) => tracing::info!(
-            wake_ms = t.as_millis() as u64,
-            "console display woken for the virtual monitor"
-        ),
-        Wake::StillOff => return Err(crate::DisplayAsleep.into()),
-        Wake::AlreadyOn | Wake::Unknown => {}
+        Wake::Woken { was, took } => {
+            tracing::info!(
+                wake_ms = took.as_millis() as u64,
+                ?was,
+                "console display woken for the virtual monitor"
+            );
+            Ok(was == DisplayPower::Off)
+        }
+        Wake::StillOff => Err(crate::DisplayAsleep.into()),
+        Wake::AlreadyOn | Wake::Unknown => Ok(false),
     }
-    Ok(())
 }
 
 /// Render-GPU pin: IDD-push NVENC runs on the render adapter, so it must be
@@ -2868,14 +3058,15 @@ pub(crate) struct ManagedInfo {
 }
 
 impl VirtualDisplayManager {
-    /// Hold client `fp`'s monitor at `offset` from client `anchor`'s, in this arrangement and
-    /// every later one; `None` leaves it where the layout puts it. Where `fp`'s monitor sits
-    /// now, `None` without one.
+    /// Hold client `fp`'s monitor beside client `anchor`'s as screen `index` of the client's
+    /// list `asks` (screen 0 first) sits, in this arrangement and every later one. Every
+    /// monitor beside `anchor` takes the new list. `None` leaves the monitor where the layout
+    /// puts it. Where `fp`'s monitor sits now, `None` without one.
     pub(crate) fn place_beside(
         &self,
         fp: [u8; 32],
         anchor: Option<[u8; 32]>,
-        offset: Option<(i32, i32)>,
+        at: Option<(u8, &[ScreenAsk])>,
     ) -> Option<(i32, i32)> {
         let mut inner = self.transition();
         let slot = *inner
@@ -2883,9 +3074,19 @@ impl VirtualDisplayManager {
             .iter()
             .find(|(_, s)| s.mon.client_fp == Some(fp))?
             .0;
-        if let Some(offset) = offset {
+        if let Some((index, asks)) = at {
+            let asks: Arc<[ScreenAsk]> = asks.into();
+            for s in inner.slots.values_mut() {
+                if let Some(b) = s.mon.beside.as_mut().filter(|b| b.anchor == anchor) {
+                    b.asks = asks.clone();
+                }
+            }
             if let Some(s) = inner.slots.get_mut(&slot) {
-                s.mon.beside = Some(Beside { anchor, offset });
+                s.mon.beside = Some(Beside {
+                    anchor,
+                    index,
+                    asks,
+                });
             }
             self.apply_group_layout(&mut inner);
         }
@@ -2915,16 +3116,16 @@ impl VirtualDisplayManager {
     }
 }
 
-/// Snapshot managed slots. Empty when no backend has initialised yet.
 /// [`VirtualDisplayManager::place_beside`] on the process manager.
 pub fn place_beside(
     fp: [u8; 32],
     anchor: Option<[u8; 32]>,
-    offset: Option<(i32, i32)>,
+    at: Option<(u8, &[ScreenAsk])>,
 ) -> Option<(i32, i32)> {
-    vdm().place_beside(fp, anchor, offset)
+    vdm().place_beside(fp, anchor, at)
 }
 
+/// Snapshot managed slots. Empty when no backend has initialised yet.
 pub(crate) fn snapshot() -> Vec<ManagedInfo> {
     VDM.get()
         .map(VirtualDisplayManager::snapshot)
@@ -3010,6 +3211,7 @@ mod tests {
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
         }
     }
 
@@ -3087,6 +3289,11 @@ mod tests {
                 generation,
                 client_fp: None,
                 beside: None,
+                scale_seen: None,
+                screen: crate::Screen::without_client(
+                    crate::DisplayKind::Own(crate::Compositor::Windows),
+                    m(1920, 1080, 60),
+                ),
             };
             let life = lifecycle::State::Active { refs: 1 };
             let joined = 0;
@@ -3121,8 +3328,17 @@ mod tests {
         }
         let hold = ccd.hold_next_isolate();
         let acquire = std::thread::spawn(move || {
-            mgr.acquire(m(1920, 1080, 60), None, None, None, false, false, None)
-                .map(|_| ())
+            let kind = crate::DisplayKind::Own(crate::Compositor::Windows);
+            mgr.acquire(
+                &crate::Screen::without_client(kind, m(1920, 1080, 60)),
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
+            .map(|_| ())
         });
         hold.entered
             .recv_timeout(Duration::from_secs(10))
@@ -3450,7 +3666,7 @@ mod tests {
         assert!(inner.group.pnp_disabled.is_empty());
 
         // `PUNKTFUNK_STANDBY_SINK_KEEP` opts the park out, and a test sets no environment; so
-        // does the operator's `pnp_disable_monitors: false`, which this path used to ignore.
+        // does the operator's `pnp_disable_monitors: false`.
         let prefs = crate::policy::prefs();
         let parks = prefs.standby_sink_neutralise() && prefs.pnp_disable_monitors();
         for _ in 0..2 {

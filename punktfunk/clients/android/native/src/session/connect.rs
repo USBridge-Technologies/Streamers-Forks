@@ -5,57 +5,76 @@ use jni::errors::LogErrorAndDefault;
 use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::EnvUnowned;
-use punktfunk_core::client::{ConnectParams, NativeClient};
+use punktfunk_core::client::{ConnectParams, NativeClient, Redial};
 use punktfunk_core::config::{CompositorPref, GamepadPref, Mode};
 use punktfunk_core::quic::v2::hello::ScreenWish;
 use punktfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{hex, jni_guard, lock_recover, parse_hex32, SessionHandle, SESSIONS};
+use super::{hex, jni_guard, lock_recover, parse_hex32, HandleTable, SessionHandle, SESSIONS};
 
 /// Machine token of the most recent `nativeConnect`/`nativePair` failure, taken (and cleared)
-/// by `nativeTakeLastError` so Kotlin can render a cause-specific message instead of the old
-/// catch-all "wrong PIN, or the host isn't armed" (which blamed the PIN for dead network paths
-/// — the moko0878-class support threads). The app runs one attempt at a time, so one slot
-/// suffices; a stale token is harmless (it is taken immediately after the failed call).
+/// by `nativeTakeLastError` so Kotlin can render a cause-specific message. The app runs one
+/// attempt at a time, so one slot suffices; a stale token is harmless (it is taken immediately
+/// after the failed call).
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-/// What the host said with that failure's refusal, beside its token; empty when it said nothing.
-static LAST_SAID: Mutex<String> = Mutex::new(String::new());
+/// What the host said with that failure's refusal, beside its token, as [`refusal_json`]
+/// writes it; empty when it said nothing.
+static LAST_REFUSAL: Mutex<String> = Mutex::new(String::new());
 /// The dial `nativeConnect` is blocked on was parked by the host for its operator.
 static DIAL_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// The stable token and the host's sentence for a failed pair or connect, matched by Kotlin
+/// The stable token and what the host said for a failed pair or connect, matched by Kotlin
 /// (`ConnectErrors.kt`). A typed host rejection gives its `RejectReason::as_str()` token
 /// ("not-armed", "denied", "approval-timeout", …) and what the host said; transport causes give
-/// "crypto", "timeout" or "io", anything else "error", each with no sentence.
-fn error_token(e: &punktfunk_core::error::PunktfunkError) -> (&str, &str) {
+/// "crypto", "timeout" or "io", anything else "error", each with nothing said.
+fn error_token(
+    e: &punktfunk_core::error::PunktfunkError,
+) -> (&str, Option<&punktfunk_core::quic::Refused>) {
     use punktfunk_core::error::PunktfunkError as E;
     match e {
-        E::Rejected(r, said) => (r.as_str(), said.as_str()),
-        E::Crypto => ("crypto", ""),
-        E::Timeout => ("timeout", ""),
-        E::Io(_) => ("io", ""),
-        _ => ("error", ""),
+        E::Rejected(r, said) => (r.as_str(), Some(said)),
+        E::Crypto => ("crypto", None),
+        E::Timeout => ("timeout", None),
+        E::Io(_) => ("io", None),
+        _ => ("error", None),
     }
 }
 
-/// Keep `e`'s token and sentence for `nativeTakeLastError` and `nativeTakeLastSaid`.
+/// Keep `e`'s token and words for `nativeTakeLastError` and `nativeTakeLastRefusal`.
 fn note_error(e: &punktfunk_core::error::PunktfunkError) {
     let (token, said) = error_token(e);
     *lock_recover(&LAST_ERROR) = token.to_string();
-    *lock_recover(&LAST_SAID) = said.to_string();
+    *lock_recover(&LAST_REFUSAL) = said.map(refusal_json).unwrap_or_default();
 }
 
-/// `NativeBridge.nativeTakeLastSaid(): String` — the host's own sentence with the most recent
-/// refusal, cleared on read (`""` when it said none). Read beside `nativeTakeLastError`.
+/// What a host said with a refusal as Kotlin reads it, in `nativeLaunchRefusal`'s shape:
+/// `{"id", "message", "params": {name: value}}`, the id empty from a host that names none.
+/// `""` when it said nothing.
+fn refusal_json(said: &punktfunk_core::quic::Refused) -> String {
+    if said.reason.is_empty() && said.reason_id.is_empty() {
+        return String::new();
+    }
+    let params: serde_json::Map<String, serde_json::Value> = said
+        .reason_params
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone().into()))
+        .collect();
+    serde_json::json!({ "id": said.reason_id, "message": said.reason, "params": params })
+        .to_string()
+}
+
+/// `NativeBridge.nativeTakeLastRefusal(): String` — what the host said with the most recent
+/// refusal ([`refusal_json`]), cleared on read (`""` when it said nothing). Read beside
+/// `nativeTakeLastError`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastSaid<'local>(
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastRefusal<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
-    let said = std::mem::take(&mut *lock_recover(&LAST_SAID));
+    let said = std::mem::take(&mut *lock_recover(&LAST_REFUSAL));
     env.with_env(|env| env.new_string(said))
         .resolve::<LogErrorAndDefault>()
 }
@@ -88,13 +107,37 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastErr
 /// persists it (Keystore-wrapped) and only calls this again when the store is genuinely empty.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentity<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
-    let out = match punktfunk_core::quic::endpoint::generate_identity() {
+    minted(env, punktfunk_core::quic::endpoint::generate_identity())
+}
+
+/// `NativeBridge.nativeGenerateIdentityMldsa87(): String` — mint this device's ML-DSA-87 identity,
+/// in [`Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentity`]'s form. Kotlin keeps it
+/// beside the P-256 one and hands both to `nativeConnect`; pairing stays on the P-256 one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentityMldsa87<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> JString<'local> {
+    minted(
+        env,
+        punktfunk_core::quic::endpoint::generate_identity_mldsa87(),
+    )
+}
+
+/// A minted identity as `"<certPem>\n-----PUNKTFUNK-KEY-----\n<keyPem>"`, or `""` (logged).
+fn minted<'local, E: std::fmt::Display>(
+    mut env: EnvUnowned<'local>,
+    identity: Result<(String, String), E>,
+) -> JString<'local> {
+    let out = match identity {
         Ok((cert, key)) => format!("{cert}\n-----PUNKTFUNK-KEY-----\n{key}"),
         Err(e) => {
-            log::error!("nativeGenerateIdentity failed: {e}");
+            log::error!("identity not minted: {e}");
             String::new()
         }
     };
@@ -119,9 +162,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetLowLaten
 }
 
 /// `debug.punktfunk.force_parts` = 1: arm slice-progressive parts delivery even when the
-/// Kotlin `FEATURE_PartialFrame` probe said no — the rebuild-free on-glass experiment for a
-/// decoder that may accept `BUFFER_FLAG_PARTIAL_FRAME` without declaring the feature (the NP3's
-/// c2.qti decoders declare nothing). Android-only; everywhere else the probe verdict stands.
+/// Kotlin `FEATURE_PartialFrame` probe said no, for a decoder that may accept
+/// `BUFFER_FLAG_PARTIAL_FRAME` without declaring the feature. Android-only; everywhere else the
+/// probe verdict stands.
 fn force_parts_sysprop() -> bool {
     crate::sys::sysprop(c"debug.punktfunk.force_parts").as_deref() == Some("1")
 }
@@ -155,58 +198,26 @@ fn rate_fallback_ladder(rate_hz: u32) -> &'static [u32] {
     }
 }
 
-/// Resolve the audio format this `Hello` should ASK for, from what Kotlin's setting requested —
-/// after proving this device can actually open it.
+/// Resolve the audio format this `Hello` ASKS for from Kotlin's setting, after proving this device
+/// can open it (`design/hi-res-audio.md` §7: a client that cannot open an output at the format it
+/// requests must not set `CLIENT_CAP_AUDIO_HIRES`). It has to happen before the handshake: AAudio
+/// grants an explicitly requested rate or fails the open, and the host does not renegotiate the
+/// plane mid-session (§6), so the fallback is made in the request.
 ///
-/// This is `design/hi-res-audio.md` §7's rule made mechanical: *"a client that cannot open a
-/// 96 kHz output must not set `CLIENT_CAP_AUDIO_HIRES`"*. It has to happen here, before the
-/// handshake, because after it there is no recovery: AAudio grants an explicitly-requested rate or
-/// fails the open (it never substitutes), the host does not renegotiate the plane mid-session
-/// (§6), and the only ways to play a wire of one rate through a stream of another are the wrong
-/// speed or a resampler nobody asked for — which §9 forbids in as many words ("say so and fall
-/// back, not resample quietly"). So the fall back happens where falling back is still free: in the
-/// request.
+/// A rate the device cannot open steps down [`rate_fallback_ladder`] and keeps the depth, so the
+/// session stays lossless. Every rung above the 48 kHz floor is probed with
+/// [`crate::audio::output_rate_is_openable`] until one holds; the floor is never probed, so an
+/// ordinary session opens no stream here.
 ///
-/// **Every rung above the floor is probed, and admitting the 44.1 kHz family made that matter
-/// more, not less.** When the ladder was 96 → 48 there was one uncertain rate; now there are four,
-/// and their odds are nothing alike — 44 100 Hz is granted by very nearly every Android output,
-/// 176 400 Hz by very nearly none, and 88 200 Hz by whatever the HAL happens to think. None of
-/// that is inferable from the number, so [`crate::audio::output_rate_is_openable`] opens a stream
-/// and reads back what it was granted, once per rung, until one holds.
-///
-/// Dropping the RATE keeps the depth, so a device that refuses the rate still gets a 24-bit
-/// lossless session rather than being pushed all the way back to Opus — the depth is where the
-/// plane earns its bandwidth anyway (and it is the half that is audible at all: §12).
-///
-/// The 48 kHz floor is never probed. It is universally supported, and the DEPTH never reaches
-/// AAudio at all (the device is opened as f32 on both planes — see `crate::audio`), so there is
-/// nothing about 16-vs-24-bit for a probe to discover. An ordinary session therefore opens no
-/// stream here and pays nothing.
-///
-/// # ⚠⚠ "Not asking" is `(0, 0)`, and it is NOT `(48 000, 16)`
-///
-/// Core's `advertised_client_caps` sets `CLIENT_CAP_AUDIO_HIRES` when **either field is non-zero**
-/// — it keys on *the caller specified a format*, not on *the format differs from the default*, and
-/// deliberately: 48 kHz/16-bit is the cheapest lossless rung as well as the legacy pair, so a
-/// "differs from the default" rule would make it the one rung on the ladder nobody could ask for.
-///
-/// So returning the legacy-looking `(48 000, 16)` for a user who chose **Standard (Opus)** does not
-/// mean "no request" — it advertises the capability, the host's gate accepts 48 kHz/16-bit as a
-/// perfectly supported format, and the host then silently gives that user the lossless `0xD3` plane
-/// at 1.5 Mbps in place of 256 kbps of Opus. This returned exactly that pair until it was caught by
-/// comparing all four clients; the desktop client and every pre-v24 `punktfunk_connect_ex*` send
-/// `(0, 0)`, and so does this now.
-///
-/// ⚠⚠ The reach of that slip grew on 2026-08-17: `PUNKTFUNK_AUDIO_HIRES` went default-ON, so where
-/// this used to need a host whose operator had opted in, it now lands on every host that has not
-/// deliberately opted out.
-///
-/// `(0, 0)` is also what keeps the `Hello` byte-identical to a legacy one, because the wire encodes
-/// an explicit 48 000/16 the same as absent — the difference lives entirely in the capability bit.
+/// "Not asking" is `(0, 0)`, not `(48 000, 16)`. Core's `advertised_client_caps` sets
+/// `CLIENT_CAP_AUDIO_HIRES` when either field is non-zero, so `(48 000, 16)` for the Standard
+/// (Opus) setting would request the lossless `0xD3` plane. A rate or depth core cannot carry
+/// resolves to `(0, 0)`. That pair also keeps the `Hello` byte-identical to a legacy one: the
+/// wire encodes an explicit 48 000/16 the same as absent, so the difference is the capability bit.
 fn resolve_requested_audio_format(rate_hz: u32, bits: u8, channels: u8) -> (u32, u8) {
     const HZ48: u32 = punktfunk_core::audio::SAMPLE_RATE_HZ;
-    /// "This session did not ask for the lossless plane" — see the ⚠⚠ section above for why this
-    /// is a pair of zeroes and not the legacy 48 000/16.
+    /// "This session did not ask for the lossless plane" — see the fn docs for why this is a
+    /// pair of zeroes and not the legacy 48 000/16.
     const UNSPECIFIED: (u32, u8) = (0, 0);
     // A format core would not carry — including Kotlin's `0`/`0` for the Opus setting — asks for
     // nothing, rather than being an error: the request is a preference, and an unrecognized one
@@ -336,6 +347,28 @@ fn device_label(name: Option<String>) -> Option<String> {
     non_empty(name.map(|s| s.trim().to_string()))
 }
 
+/// The ML-DSA-87 half of a request: `Some(None)` with no identity. `None` for a pin with no
+/// identity to dial it on, or one that is not 64 hex.
+fn pq_trust_of(
+    (cert, key): (String, String),
+    pin_hex: &str,
+    confirmed: bool,
+) -> Option<Option<punktfunk_core::client::PqTrust>> {
+    use punktfunk_core::client::{PqPin, PqTrust};
+    let held = match pin_hex {
+        "" => None,
+        hex => Some(parse_hex32(hex)?),
+    };
+    let host_pin = held.map(|p| match confirmed {
+        true => PqPin::Confirmed(p),
+        false => PqPin::Pending(p),
+    });
+    match identity_of(cert, key) {
+        Some(identity) => Some(Some(PqTrust { identity, host_pin })),
+        None => host_pin.is_none().then_some(None),
+    }
+}
+
 /// The persistent identity as `(cert, key)` PEMs; anonymous unless both are present.
 fn identity_of(cert: String, key: String) -> Option<(String, String)> {
     if cert.is_empty() || key.is_empty() {
@@ -412,6 +445,10 @@ struct ConnectRequest {
     width: u32,
     height: u32,
     refresh_hz: u32,
+    /// The display's exact rate in millihertz, `59940` beside `refresh_hz` 60. `0`, or a rate
+    /// that is not `refresh_hz`'s fraction, asks for the whole rate.
+    #[serde(default)]
+    refresh_mhz: u32,
     /// Both non-empty ⇒ presented as the persistent identity, else anonymous.
     #[serde(default)]
     cert_pem: String,
@@ -420,6 +457,19 @@ struct ConnectRequest {
     /// Empty ⇒ TOFU; else 64-hex SHA-256 of the host cert (mismatch ⇒ 0).
     #[serde(default)]
     pin_hex: String,
+    /// This device's ML-DSA-87 identity, both or neither: a connect on `cert_pem` offers it,
+    /// and a host that takes the offer moves this device's pin to it (`nativePqPin`).
+    #[serde(default)]
+    pq_cert_pem: String,
+    #[serde(default)]
+    pq_key_pem: String,
+    /// The host's ML-DSA-87 pin as `nativePqPin` gave it, 64 hex, or empty. Dialed first, on
+    /// `pq_cert_pem`.
+    #[serde(default)]
+    pq_pin_hex: String,
+    /// The saved pin was confirmed: a connect on it that fails does not fall back to `pin_hex`.
+    #[serde(default)]
+    pq_pin_confirmed: bool,
     /// 0 = host default.
     #[serde(default)]
     bitrate_kbps: u32,
@@ -504,6 +554,18 @@ struct ConnectRequest {
     /// none.
     #[serde(default)]
     host_screen: String,
+    /// The size the picture has on the glass, in millimetres
+    /// ([`ConnectParams::display_mm`]); `0` on either side is unknown.
+    #[serde(default)]
+    display_width_mm: u16,
+    #[serde(default)]
+    display_height_mm: u16,
+    /// The size of the whole monitor the picture is on, in millimetres
+    /// ([`ConnectParams::monitor_mm`]); `0` on either side is unknown.
+    #[serde(default)]
+    monitor_width_mm: u16,
+    #[serde(default)]
+    monitor_height_mm: u16,
 }
 
 /// A `w`×`h` view, or `None` when either side is not positive.
@@ -608,7 +670,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
 }
 
 /// `NativeBridge.nativeProfileUnlockMessage(challenge, seatId, deviceFp, boxFp): ByteArray?` —
-/// the 152 bytes a profile's unlock key signs, with SHA-256 as the digest
+/// the [`msg::UNLOCK_SIGNED_LEN`] bytes a profile's unlock key signs, with SHA-256 as the digest
 /// ([`punktfunk_core::quic::v2::msg::unlock_signed_message`]). `seatId` is the seat's 32
 /// lowercase hex characters; the three arrays are 32 bytes each. Null for anything else.
 #[unsafe(no_mangle)]
@@ -626,7 +688,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeProfileUnlo
 }
 
 /// `NativeBridge.nativeLockedProfileUnlockMessage(challenge, profileId, deviceFp, boxFp):
-/// ByteArray?` — the 187 bytes a locked profile's unlock key signs, with SHA-256 as the digest
+/// ByteArray?` — the [`msg::PROFILE_UNLOCK_SIGNED_LEN`] bytes a locked profile's unlock key signs,
+/// with SHA-256 as the digest
 /// ([`msg::profile_unlock_signed_message`]). `profileId` is 1 to 64 of `[A-Za-z0-9_-]`; the three
 /// arrays are 32 bytes each. Null for anything else.
 #[unsafe(no_mangle)]
@@ -683,9 +746,14 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         width,
         height,
         refresh_hz,
+        refresh_mhz,
         cert_pem: cert,
         key_pem: key,
         pin_hex,
+        pq_cert_pem,
+        pq_key_pem,
+        pq_pin_hex,
+        pq_pin_confirmed,
         bitrate_kbps,
         pyrowave_bpp_x100,
         compositor_pref,
@@ -715,6 +783,10 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         view_width,
         view_height,
         host_screen,
+        display_width_mm,
+        display_height_mm,
+        monitor_width_mm,
+        monitor_height_mm,
     } = req;
     // Which shell asked, for the host's `handshake complete` line. Set before the dial: core reads
     // it once the host says it parses the block.
@@ -726,15 +798,19 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     let profile = non_empty(profile);
     let device_name = device_label(device_name);
     let identity = identity_of(cert, key);
-    // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe) — with a
-    // sysprop escape hatch for the on-glass science question the probe can't answer: does the
-    // decoder ACTUALLY choke on BUFFER_FLAG_PARTIAL_FRAME input, or does it merely not declare
-    // the feature? (`adb shell setprop debug.punktfunk.force_parts 1` + stream restart; a codec
-    // that can't take parts errors recoverably and the reanchor gate + keyframe path recovers.)
+    let Some(pq) = pq_trust_of((pq_cert_pem, pq_key_pem), &pq_pin_hex, pq_pin_confirmed) else {
+        log::error!("nativeConnect: an ML-DSA-87 pin with no identity, or not 64 hex");
+        // The saved pin can't be dialed, and a new pairing replaces it: say so, not "unreachable".
+        note_error(&punktfunk_core::error::PunktfunkError::Crypto);
+        return 0;
+    };
+    // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe), or forced
+    // on by `debug.punktfunk.force_parts` for a decoder that may take BUFFER_FLAG_PARTIAL_FRAME
+    // input without declaring the feature.
     let force_parts = force_parts_sysprop();
     let frame_parts = frame_parts_ok || force_parts;
-    // The connect-time capability readout (`adb logcat -s pf.caps`): the P2 slice pipeline is
-    // inert client-side unless BOTH probes pass — this line is the one place that says which.
+    // The connect-time capability readout (`adb logcat -s pf.caps`): slice-progressive delivery
+    // needs multi_slice and partial_frame (or the sysprop), and this line says which it has.
     log::info!(
         target: "pf.caps",
         "decoder caps: multi_slice={} partial_frame={}{} hdr={} ten_bit_sdr={} studio_range={} \
@@ -762,10 +838,12 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         width,
         height,
         refresh_hz,
-    };
+        refresh_mhz: 0,
+    }
+    .stating(refresh_mhz);
     // Requested surround layout (2 = stereo / 6 = 5.1 / 8 = 7.1); anything else is stereo. The
     // host clamps it and echoes the resolved count in `connector.audio_channels`, which drives the
-    // decoder + AAudio layout (read in `crate::audio::AudioPlayback::start`).
+    // decoder + AAudio layout (read through `client.audio_format()` in `AudioPlayback::start`).
     let audio_channels = punktfunk_core::audio::normalize_channels(audio_channels);
     // The audio format, downgraded to something this device has PROVED it can open before the
     // `Hello` carries it — see `resolve_requested_audio_format` for why it cannot wait until
@@ -782,12 +860,10 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         reopens_audio: true,
         video_caps: video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok),
         audio_channels,
-        // The audio format this session ASKS for (resolved above). A non-default pair is what
-        // makes core set `CLIENT_CAP_AUDIO_HIRES` in the `Hello` — capable AND the user turned it
-        // on, the `VIDEO_CAP_444` precedent — and it is answered by the host re-formatting the
-        // wire, so it must never be advertised on a device that cannot open the output. The host
-        // may still decline; `connector.audio_codec`/`audio_sample_rate_hz`/`audio_bits` are what
-        // actually happened, and `crate::audio` opens the device from those, never from these.
+        // The audio format this session ASKS for (resolved above). A non-zero pair makes core set
+        // `CLIENT_CAP_AUDIO_HIRES`, so it must never name a format this device cannot open. The
+        // host may still decline: the device opens from `connector.audio_codec`,
+        // `audio_sample_rate_hz` and `audio_bits`, never from these.
         audio_rate_hz,
         audio_bits,
         // Legacy coupling: libopus here decodes either, and nothing on Android needs the other.
@@ -797,8 +873,8 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         // pick in `connector.codec`.
         video_codecs: advertised_codecs(video_codecs),
         preferred_codec,
-        // No display-volume forwarding from Android yet (the panel tone-maps PQ itself via the
-        // Surface dataspace + static metadata) — the host keeps its virtual-display EDID defaults.
+        // Android forwards no display volume (the panel tone-maps PQ itself via the Surface
+        // dataspace + static metadata); the host keeps its virtual-display EDID defaults.
         display_hdr: None,
         client_caps: client_caps(pad_audio_ok, keep_host_audio, client_cursor),
         // Slice-progressive delivery, by decoder truth (Kotlin probes FEATURE_PartialFrame on
@@ -809,20 +885,26 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         // The decode loop rebuilds its codec on a frame in a new format (`RunEnd::Reformat`).
         rebuilds_decoder: true,
         launch, // a store-qualified library id to boot into a game, or None for the desktop
-        name: device_name, // Kotlin's Build.MODEL — the host's approval-list / trust-store label
+        name: device_name, // Kotlin's `deviceName()` — the host's approval-list / trust-store label
         pin,    // Some → Crypto on host-fp mismatch
         identity, // owned (cert, key) PEM, or None (anonymous)
+        pq,
         preset,
         profile,
-        // An older Qualcomm display shows full-range BT.709 as studio, so ask for studio SDR. The
-        // decode path takes the range from the Welcome either way.
+        // An older Qualcomm display HAL (sm8150's `SelectCscType`) shows full-range BT.709 as
+        // studio, so ask for studio SDR. The decode path takes the range from the Welcome either
+        // way.
         studio_range,
         view: view_of(view_width.into(), view_height.into()),
         screen_wish: ScreenWish::parse(&host_screen),
-        // Handshake budget from Kotlin: ~10 s for a normal connect, ~185 s for "request access"
-        // (the host parks the connection until the operator approves the device — see ConnectScreen).
-        // No `cancel`: Kotlin drops the result (`Dial.cancelled`) rather than abort the dial — its
-        // connect runs on a pool thread, so a parked one costs a thread, not a stuck UI.
+        display_mm: (display_width_mm > 0 && display_height_mm > 0)
+            .then_some((display_width_mm, display_height_mm)),
+        monitor_mm: (monitor_width_mm > 0 && monitor_height_mm > 0)
+            .then_some((monitor_width_mm, monitor_height_mm)),
+        // Handshake budget from Kotlin: `CONNECT_TIMEOUT_MS`, or `REQUEST_ACCESS_TIMEOUT_MS` for
+        // "request access" (the host parks the connection until the operator approves the device).
+        // No `cancel`: Kotlin drops the result (`HostServices.Ticket`) rather than abort the dial;
+        // its connect runs on a pool thread, so a parked one costs a thread, not a stuck UI.
         on_pending: Some(Arc::new(|| DIAL_PENDING.store(true, Ordering::Relaxed))),
         prompts_unlock,
         unlock,
@@ -834,8 +916,8 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     match dialed {
         Ok(client) => {
             let client = Arc::new(client);
-            // A forwarded cursor starts out of the picture: the host composites it until the
-            // mouse takes it (Kotlin's HostCursor), so no session starts without a pointer.
+            // A forwardable cursor starts composited by the host until the mouse takes it
+            // (Kotlin's HostCursor), so no session starts without a pointer.
             if client.host_caps() & punktfunk_core::quic::HOST_CAP_CURSOR != 0 {
                 let _ = client.set_cursor_render(false);
             }
@@ -851,7 +933,7 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
                 mic: Default::default(),
                 #[cfg(target_os = "android")]
                 pad_audio: Default::default(),
-                // A fresh session is never muted (mute is per-session UI state, not a setting).
+                // The app seeds the mute the player last left (`nativeSetMicMuted`) before the capture opens.
                 mic_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 access_seq: std::sync::atomic::AtomicU32::new(0),
                 // Reported by Kotlin at `surfaceCreated` and on every resize after it.
@@ -925,6 +1007,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode
     width: jint,
     height: jint,
     refresh_hz: jint,
+    refresh_mhz: jint,
     view_width: jint,
     view_height: jint,
 ) -> jboolean {
@@ -939,7 +1022,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode
             width: width as u32,
             height: height as u32,
             refresh_hz: refresh_hz as u32,
-        };
+            refresh_mhz: 0,
+        }
+        .stating(refresh_mhz.max(0) as u32);
         if view_width < 0 || view_height < 0 {
             return session.client.request_mode(mode).is_ok();
         }
@@ -962,6 +1047,28 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostFingerp
         .unwrap_or_default();
     env.with_env(|env| env.new_string(out))
         .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativePqPin(handle): ByteArray?` — the host's ML-DSA-87 pin this connect
+/// learned: 33 bytes, `1` (pending: the next connect dials it) or `2` (confirmed: this connect
+/// ran on it), then the pin. Save it beside the host. Null: nothing learned, keep what is saved.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePqPin<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    use punktfunk_core::client::PqPin;
+    let learned = SESSIONS.get(handle).and_then(|s| s.client.pq_pin);
+    let out = learned.map(|pin| match pin {
+        PqPin::Pending(fp) => (1u8, fp),
+        PqPin::Confirmed(fp) => (2u8, fp),
+    });
+    env.with_env(|env| match out {
+        Some((state, fp)) => env.byte_array_from_slice(&[&[state][..], &fp[..]].concat()),
+        None => Ok(JByteArray::default()),
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
 /// Report whether the keyed session started on a screen another device opened and sized.
@@ -1012,12 +1119,11 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionEnde
     })
 }
 
-/// Return the session's `PunktfunkEndReason` byte for Kotlin's disconnect message.
-///
-/// `0` means no reason, including a missing or concurrently closed key. A retained lookup
-/// distinguishes deliberate host closure from network loss without exposing session memory.
+/// `NativeBridge.nativeEndClass(handle)` — the session's `PunktfunkEndClass` byte
+/// (`SessionEndClass.fromNative`): its end reason and typed close, read together by the core.
+/// `0` (unknown) before it ends, and for a missing or concurrently closed key.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndReason(
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndClass(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -1025,25 +1131,98 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndReason(
     jni_guard(0, || {
         SESSIONS
             .get(handle)
-            .map(|session| session.client.end_reason() as jint)
-            .unwrap_or(0)
+            .map_or(0, |session| session.client.end_class() as jint)
     })
 }
 
-/// `NativeBridge.nativeRedialDelayMs(endReason, attempt)` — milliseconds before redial `attempt`
-/// (0-based) of a session that ended with `endReason`, on the schedule every client shares; `-1`
-/// means stay ended. Only a lost connection redials.
+/// `NativeBridge.nativeEndReject(handle)` — the token of the session's typed close
+/// (`RejectReason::as_str`, matched by `ConnectErrors.kt`); `""` for none or a missing key.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialDelayMs(
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndReject<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    let token = jni_guard(None, || {
+        SESSIONS.get(handle).and_then(|s| s.client.end_reject())
+    })
+    .map_or("", |r| r.as_str());
+    env.with_env(|env| env.new_string(token))
+        .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativeEndRejectMessage(handle)` — what the host said with that close
+/// ([`refusal_json`]), already stripped and capped by the core; `""` when it said nothing.
+/// Render the token's own message then.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndRejectMessage<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    let said = jni_guard(String::new(), || {
+        SESSIONS
+            .get(handle)
+            .and_then(|s| s.client.end_reject_words().map(refusal_json))
+            .unwrap_or_default()
+    });
+    env.with_env(|env| env.new_string(said))
+        .resolve::<LogErrorAndDefault>()
+}
+
+/// The redial budgets Kotlin holds (`RedialBudget`), one per chain of redials.
+static REDIALS: HandleTable<Mutex<Redial>> = HandleTable::new(0x5000_0000_0000_0001);
+
+/// `NativeBridge.nativeRedialNew()` — the key of a new redial budget. Free it with
+/// `nativeRedialFree`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialNew(
     _env: EnvUnowned,
     _this: JObject,
-    end_reason: jint,
-    attempt: jint,
+) -> jlong {
+    jni_guard(0, || REDIALS.insert(Mutex::new(Redial::default())))
+}
+
+/// `NativeBridge.nativeRedialFree(key)` — drop the budget. A stale key is a no-op.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialFree(
+    _env: EnvUnowned,
+    _this: JObject,
+    key: jlong,
+) {
+    jni_guard((), || {
+        REDIALS.remove(key);
+    })
+}
+
+/// `NativeBridge.nativeRedialNextMs(key)` — milliseconds before dialing again after a lost link
+/// or a redial that did not connect; `-1` once the budget is spent, and for a stale key.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialNextMs(
+    _env: EnvUnowned,
+    _this: JObject,
+    key: jlong,
 ) -> jlong {
     jni_guard(-1, || {
-        punktfunk_core::client::PunktfunkEndReason::from_u8(end_reason as u8)
-            .redial_delay(attempt.max(0) as u32)
+        REDIALS
+            .get(key)
+            .and_then(|r| lock_recover(&r).next(Instant::now()))
             .map_or(-1, |d| d.as_millis() as jlong)
+    })
+}
+
+/// `NativeBridge.nativeRedialStreamed(key)` — a redial connected and its stream is up. A minute
+/// of streaming fills the budget again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialStreamed(
+    _env: EnvUnowned,
+    _this: JObject,
+    key: jlong,
+) {
+    jni_guard((), || {
+        if let Some(r) = REDIALS.get(key) {
+            lock_recover(&r).streamed(Instant::now());
+        }
     })
 }
 
@@ -1102,10 +1281,24 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionWake
     })
 }
 
-/// `NativeBridge.nativePair(host, port, certPem, keyPem, pin, name): String` — run the SPAKE2 PIN
-/// ceremony, presenting our persistent identity. On success returns the host's verified fingerprint
-/// (64-hex) to persist + pin; on any failure (wrong PIN / MITM / host reject / unreachable) returns
-/// `""` (logged). Blocking — Kotlin calls it off the UI thread.
+/// What a pairing gave, as the JNI pairing calls return it: the host's fingerprint, 64 hex.
+/// With the host's ML-DSA-87 pin, a space, `1` (pending) or `2` (confirmed) as `nativePqPin`
+/// says it, a space and the pin, 64 hex.
+fn paired_answer(paired: punktfunk_core::client::PairedHost) -> String {
+    use punktfunk_core::client::PqPin;
+    match paired.pq {
+        None => hex(&paired.host),
+        Some(PqPin::Pending(pin)) => format!("{} 1 {}", hex(&paired.host), hex(&pin)),
+        Some(PqPin::Confirmed(pin)) => format!("{} 2 {}", hex(&paired.host), hex(&pin)),
+    }
+}
+
+/// `NativeBridge.nativePair(host, port, certPem, keyPem, pqCertPem, pqKeyPem, pin, name): String`
+/// — run the SPAKE2 PIN ceremony, presenting our persistent identity and offering the
+/// ML-DSA-87 one when both its PEMs are given. Returns [`paired_answer`]: the host's verified
+/// fingerprint to persist and pin, and its ML-DSA-87 pin. `""` on any failure (wrong PIN,
+/// MITM, host reject, unreachable), with the cause in `nativeTakeLastError`. Blocking: Kotlin
+/// calls it off the UI thread.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local>(
@@ -1115,6 +1308,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
     port: jint,
     cert_pem: JString<'local>,
     key_pem: JString<'local>,
+    pq_cert_pem: JString<'local>,
+    pq_key_pem: JString<'local>,
     pin: JString<'local>,
     name: JString<'local>,
 ) -> JString<'local> {
@@ -1125,6 +1320,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
         let host = g(env, &host);
         let cert = g(env, &cert_pem);
         let key = g(env, &key_pem);
+        let pq = identity_of(g(env, &pq_cert_pem), g(env, &pq_key_pem));
         let pin = g(env, &pin);
         let name = g(env, &name);
 
@@ -1136,11 +1332,12 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
                 &host,
                 port as u16,
                 (&cert, &key), // borrowed identity
+                pq.as_ref().map(|(cert, key)| (cert.as_str(), key.as_str())),
                 &pin,
                 &name,
                 Duration::from_secs(60),
             ) {
-                Ok(host_fp) => hex(&host_fp),
+                Ok(paired) => paired_answer(paired),
                 Err(e) => {
                     // Crypto error == wrong PIN / MITM; anything else == transport/host reject.
                     // The token lets Kotlin say WHICH (`nativeTakeLastError`).
@@ -1155,10 +1352,11 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
     .resolve::<LogErrorAndDefault>()
 }
 
-/// `NativeBridge.nativeRequestAccess(host, port, certPem, keyPem, pinHex, name): String` — ask
-/// for access with no PIN and wait for the host's operator. `pinHex` is the advertised
-/// fingerprint, `""` to trust on first use. Returns the host fingerprint (64-hex) to persist as
-/// paired, or `""` with the cause in `nativeTakeLastError`. Never streams. Blocking.
+/// `NativeBridge.nativeRequestAccess(host, port, certPem, keyPem, pqCertPem, pqKeyPem, pinHex,
+/// name): String` — ask for access with no PIN and wait for the host's operator, offering the
+/// ML-DSA-87 identity when both its PEMs are given. `pinHex` is the advertised fingerprint.
+/// Returns [`paired_answer`] to persist as paired, or `""` with the cause in
+/// `nativeTakeLastError`. Never streams. Blocking.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAccess<'local>(
@@ -1168,6 +1366,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
     port: jint,
     cert_pem: JString<'local>,
     key_pem: JString<'local>,
+    pq_cert_pem: JString<'local>,
+    pq_key_pem: JString<'local>,
     pin_hex: JString<'local>,
     name: JString<'local>,
 ) -> JString<'local> {
@@ -1178,6 +1378,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
         let host = g(env, &host);
         let cert = g(env, &cert_pem);
         let key = g(env, &key_pem);
+        let pq = identity_of(g(env, &pq_cert_pem), g(env, &pq_key_pem));
         let pin = punktfunk_core::fp::parse_hex32(&g(env, &pin_hex));
         let name = g(env, &name);
 
@@ -1189,12 +1390,13 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
                 &host,
                 port as u16,
                 (&cert, &key),
+                pq.as_ref().map(|(cert, key)| (cert.as_str(), key.as_str())),
                 pin,
                 &name,
                 pf_client_core::trust::REQUEST_ACCESS_TIMEOUT,
                 None,
             ) {
-                Ok(host_fp) => hex(&host_fp),
+                Ok(paired) => paired_answer(paired),
                 Err(e) => {
                     log::error!("nativeRequestAccess to {host}:{port} failed: {e}");
                     note_error(&e);
@@ -1217,21 +1419,18 @@ mod tests {
     use punktfunk_core::audio::pcm::{BITS_16, BITS_24};
     use punktfunk_core::audio::SAMPLE_RATE_HZ;
 
-    /// The rule this leg exists to enforce: the `Hello` never asks for an audio format this device
-    /// has not proved it can open, because after the handshake there is no way back — AAudio grants
-    /// an explicit rate or fails the open, the host does not renegotiate the plane mid-session, and
-    /// playing a 96 kHz wire through a 48 kHz stream is not a fallback, it is the wrong audio.
+    /// The `Hello` never asks for an audio format this device has not proved it can open: after
+    /// the handshake there is no way back, because AAudio grants an explicit rate or fails the
+    /// open and the host does not renegotiate the plane mid-session.
     ///
-    /// Off-device (this test's target) `audio_rate_is_openable` answers `false` for everything, so
-    /// what is pinned here is the DOWNGRADE, which is the half that has to be right: a device that
-    /// cannot do the rate still gets a lossless session at 48 kHz rather than being pushed all the
-    /// way back to Opus, and the depth — the thing lossless is actually for — survives.
+    /// Off-device `audio_rate_is_openable` answers `false` for everything, so what is pinned here
+    /// is the DOWNGRADE: a device that cannot do the rate still gets a lossless session at 48 kHz
+    /// rather than Opus, and the depth survives.
     #[test]
     fn an_unopenable_rate_is_downgraded_before_the_hello_and_keeps_its_depth() {
-        // 48 kHz/16-bit is the cheapest LOSSLESS rung, not a way of spelling "default" — asking
-        // for it explicitly passes through and probes nothing. What a default session sends is
-        // `(0, 0)`, pinned in `an_opus_session_asks_for_nothing_and_a_lossless_one_asks_for_
-        // something`, and conflating the two is what silently upgraded every Opus user.
+        // 48 kHz/16-bit is the cheapest LOSSLESS rung, not a way of spelling "default": asking
+        // for it passes through and probes nothing. A default session sends `(0, 0)`, pinned in
+        // `an_opus_session_asks_for_nothing_and_a_lossless_one_asks_for_something`.
         assert_eq!(
             resolve_requested_audio_format(SAMPLE_RATE_HZ, BITS_16, 2),
             (SAMPLE_RATE_HZ, BITS_16)
@@ -1242,9 +1441,8 @@ mod tests {
             (SAMPLE_RATE_HZ, BITS_24)
         );
         // Every rung above the floor IS probed, is refused here, and lands on 48 kHz with the
-        // depth intact — including the whole 44.1 kHz family, which this pass admitted. AAudio
-        // never substitutes a rate, so a device that would not grant 176 400 Hz and was asked for
-        // it anyway is silence, not a slower session.
+        // depth intact, the 44.1 kHz family included. AAudio never substitutes a rate, so a
+        // device asked for 176 400 Hz it would not grant gets silence, not a slower session.
         for rate in [44_100u32, 88_200, 96_000, 176_400] {
             assert_eq!(
                 resolve_requested_audio_format(rate, BITS_24, 2),
@@ -1252,10 +1450,8 @@ mod tests {
                 "{rate} Hz should have fallen to 48 kHz and kept 24-bit"
             );
         }
-        // Surround asks exactly as stereo does. The lossless plane was stereo-only while a
-        // surround frame did not fit a datagram; the frame ladder is channel-aware, the host
-        // decides, and this leg's only job is to prove the OUTPUT opens (at the layout it will
-        // actually be opened with).
+        // Surround asks exactly as stereo does: the host decides the frame ladder per channel
+        // count, and this leg only proves the OUTPUT opens, at the layout it will be opened with.
         assert_eq!(
             resolve_requested_audio_format(SAMPLE_RATE_HZ, BITS_24, 6),
             (SAMPLE_RATE_HZ, BITS_24)
@@ -1263,13 +1459,10 @@ mod tests {
     }
 
     /// A settings string, a preset written by a newer build, or a corrupted preference must never
-    /// reach the wire as a format the plane cannot carry — and must never block a connect either.
+    /// reach the wire as a format the plane cannot carry, and must never block a connect either.
     /// Every one resolves to the "did not ask" sentinel, which every host can answer.
     ///
-    /// The rate set is `pcm::rate_is_supported`'s, not a second copy of it: 44 100 Hz used to sit
-    /// in this table because §4.1's integer samples-per-millisecond arithmetic could not express
-    /// it, and the day that stopped being true a locally re-expressed set would have kept refusing
-    /// it with a stale reason.
+    /// The rate set is `pcm::rate_is_supported`'s, not a second copy of it.
     #[test]
     fn an_unrepresentable_request_falls_back_instead_of_failing() {
         for (rate, bits) in [
@@ -1289,20 +1482,16 @@ mod tests {
         }
     }
 
-    /// ⚠⚠ **The one that decides whether a user who chose Opus is quietly given 1.5 Mbps of PCM.**
+    /// The one that decides whether a user who chose Opus is quietly given lossless PCM.
     ///
     /// Core's `advertised_client_caps` sets `CLIENT_CAP_AUDIO_HIRES` when **either** field of the
     /// pair below is non-zero. It keys on "a format was specified" rather than "the format differs
-    /// from the default", and deliberately: 48 kHz/16-bit is the legacy pair AND the cheapest
-    /// lossless rung, so the other rule would make that rung the one nobody could request.
+    /// from the default": 48 kHz/16-bit is the legacy pair AND the cheapest lossless rung, so the
+    /// other rule would make that rung the one nobody could request.
     ///
-    /// The consequence is that `(48 000, 16)` is not a way of saying "default" — it is a request,
-    /// the host's gate accepts it as a supported format, and the user who chose Standard gets the
-    /// lossless `0xD3` plane instead of Opus on every host that has not opted out of it (which,
-    /// since the host gate went default-ON on 2026-08-17, is all of them). Nothing surfaces it: the
-    /// settings screen shows what was asked for, and a granted
-    /// session and a declined one look identical from there. This function returned that pair until
-    /// all four clients were compared against each other.
+    /// So `(48 000, 16)` is not a way of saying "default": it is a request, and a host whose gate
+    /// accepts that format gives the user who chose Standard the lossless `0xD3` plane instead of
+    /// Opus.
     ///
     /// The rule is restated here rather than called, because it is private to core; core's own
     /// tests pin the other half of it. What this test owns is that **this** client never hands it a
@@ -1472,7 +1661,11 @@ mod decoder_tests {
     const TRANSPORT_TOKENS: [&str; 4] = ["crypto", "timeout", "io", "error"];
 
     fn rejected(reason: RejectReason, said: &str) -> PunktfunkError {
-        PunktfunkError::Rejected(reason, said.to_string())
+        let said = punktfunk_core::quic::Refused {
+            reason: said.to_string(),
+            ..Default::default()
+        };
+        PunktfunkError::Rejected(reason, said)
     }
 
     #[test]
@@ -1532,7 +1725,9 @@ mod decoder_tests {
             ("a closed session", PunktfunkError::Closed, "error", ""),
         ];
         for (name, err, token, said) in rows {
-            assert_eq!(error_token(&err), (token, said), "{name}");
+            let (got, words) = error_token(&err);
+            let sentence = words.map_or("", |w| w.reason.as_str());
+            assert_eq!((got, sentence), (token, said), "{name}");
         }
     }
 
@@ -1542,7 +1737,7 @@ mod decoder_tests {
             let err = rejected(reason, "said");
             let (token, said) = error_token(&err);
             assert_eq!(token, reason.as_str(), "{reason:?}");
-            assert_eq!(said, "said", "{reason:?}");
+            assert_eq!(said.map(|s| s.reason.as_str()), Some("said"), "{reason:?}");
             assert!(
                 !TRANSPORT_TOKENS.contains(&token),
                 "{reason:?} reads as a transport failure"
@@ -1550,19 +1745,38 @@ mod decoder_tests {
         }
     }
 
-    /// The one test that writes `LAST_ERROR` and `LAST_SAID`, so it cannot race another.
+    /// The one test that writes `LAST_ERROR` and `LAST_REFUSAL`, so it cannot race another.
     #[test]
     fn a_later_failure_without_a_sentence_clears_the_earlier_sentence() {
         let kept = || {
             (
                 lock_recover(&LAST_ERROR).clone(),
-                lock_recover(&LAST_SAID).clone(),
+                lock_recover(&LAST_REFUSAL).clone(),
             )
         };
         note_error(&rejected(RejectReason::Busy, "one session at a time"));
-        assert_eq!(kept(), ("busy".into(), "one session at a time".into()));
+        let said = r#"{"id":"","message":"one session at a time","params":{}}"#;
+        assert_eq!(kept(), ("busy".into(), said.into()));
         note_error(&PunktfunkError::Timeout);
         assert_eq!(kept(), ("timeout".into(), String::new()));
+    }
+
+    /// A refusal reaches Kotlin as its message, English and values; one that said nothing as "".
+    #[test]
+    fn a_refusal_carries_its_message_and_values() {
+        let missing = punktfunk_core::quic::Refused {
+            reason: "The monitor DP-9 isn't connected.".into(),
+            ..Default::default()
+        }
+        .worded("close_monitor_missing", &[("monitor", "DP-9")]);
+        let parsed: serde_json::Value = serde_json::from_str(&refusal_json(&missing)).unwrap();
+        let want = serde_json::json!({
+            "id": "close_monitor_missing",
+            "message": "The monitor DP-9 isn't connected.",
+            "params": { "monitor": "DP-9" },
+        });
+        assert_eq!(parsed, want);
+        assert_eq!(refusal_json(&Default::default()), "");
     }
 
     #[test]
@@ -1692,6 +1906,34 @@ mod decoder_tests {
         for (name, input, want) in rows {
             assert_eq!(device_label(input), want, "{name}");
         }
+    }
+
+    /// A saved ML-DSA-87 pin needs the identity it is dialed on, and 64 hex; the flag says
+    /// whether it was confirmed.
+    #[test]
+    fn an_ml_dsa_pin_needs_its_identity() {
+        use punktfunk_core::client::PqPin;
+        let pin = "ab".repeat(32);
+        let read = |c: &str, hex: &str, confirmed| {
+            let held = pq_trust_of((c.to_string(), c.to_string()), hex, confirmed);
+            held.map(|t| t.map(|t| t.host_pin))
+        };
+        assert_eq!(read("", "", false), Some(None), "none at all");
+        assert_eq!(
+            read("pem", "", false),
+            Some(Some(None)),
+            "an identity, no pin yet"
+        );
+        assert_eq!(
+            read("pem", &pin, false),
+            Some(Some(Some(PqPin::Pending([0xab; 32]))))
+        );
+        assert_eq!(
+            read("pem", &pin, true),
+            Some(Some(Some(PqPin::Confirmed([0xab; 32]))))
+        );
+        assert_eq!(read("", &pin, false), None, "a pin with no identity");
+        assert_eq!(read("pem", "abc", false), None, "not 64 hex");
     }
 
     #[test]

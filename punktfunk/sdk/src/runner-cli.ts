@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // `punktfunk-scripting` — the plugin/script runner AND the `punktfunk-host plugins …` package ops.
 //
-// With NO subcommand it RUNS the runner: discover the operator's scripts + punktfunk-plugin-*
+// With NO subcommand it RUNS the runner: discover the operator's scripts + installed plugin
 // packages and supervise them (see ./runner.ts). SIGINT/SIGTERM interrupt the whole tree
 // structurally, so every plugin's finalizers run before exit (the systemd-stop story). This bare
 // form is what the systemd unit / Windows scheduled task launch — do not change its behavior.
@@ -154,16 +154,25 @@ switch (process.argv[2]) {
 
 // ---- one unit, inside its sandbox (spawned by the supervisor; never run by hand) --------------
 //
-// The other half of runner-linux.ts's sandbox: `bwrap` re-execs this bundle with one unit to run,
+// The other half of a sandbox: `bwrap` or `sandbox-exec` re-execs this bundle with one unit to run,
 // so a plugin's code gets a process — and a token — of its own. Everything it can see was decided
 // by the argv on the outside; there is nothing left to enforce in here. The exit code is how the
 // supervisor learns the plugin failed, and what makes it restart on the usual backoff.
 const runUnit = arg("--run-unit");
 if (runUnit) {
 	const unit = { name: arg("--unit-name") ?? runUnit, file: runUnit };
-	// Set only for a plugin without network, whose UI the supervisor forwards.
+	// Set only on Linux and macOS, where the supervisor forwards every plugin's UI. macOS names the
+	// socket: it has no bind to put it at the fixed path.
 	const uiPort = Number(process.env.PUNKTFUNK_UI_PORT);
-	if (uiPort > 0) redirectUiServe(uiPort);
+	if (uiPort > 0) redirectUiServe(uiPort, process.env.PUNKTFUNK_UI_SOCKET);
+	// macOS has no parent-death signal: a plugin whose runner died ends itself within a second,
+	// before the restarted runner starts it again.
+	if (process.platform === "darwin") {
+		const parent = process.ppid;
+		setInterval(() => {
+			if (process.ppid !== parent) process.exit(1);
+		}, 1000).unref();
+	}
 	// Set only for a Windows container, whose page goes over the host's channel on its pipe.
 	const channel = process.env.PUNKTFUNK_UI_CHANNEL;
 	const pipe = process.env.PUNKTFUNK_MGMT_UNIX;
@@ -175,6 +184,8 @@ if (runUnit) {
 	};
 	process.on("SIGTERM", stopUnit);
 	process.on("SIGINT", stopUnit);
+	// A sandbox's supervisor stops it by closing stdin: bwrap forwards no signal.
+	if (process.argv.includes("--stop-on-eof")) process.stdin.on("end", stopUnit).resume();
 	const failed = await Effect.runPromise(Fiber.await(unitFiber)).then(
 		(exit) => exit._tag !== "Success",
 	);
@@ -194,8 +205,7 @@ if (process.argv.includes("--list")) {
 // (our shutdown is the bespoke two-signal one below) — and a bun process whose only pending work
 // is an unresolved promise BUSY-SPINS rather than blocking. With units running there is usually a
 // socket or timer to park on, but in the documented no-op state (no scripts, no plugins) there is
-// nothing at all: field report 2026-07-25 had it pinning a full core indefinitely, `strace`
-// showing a bare `clock_gettime` loop and nothing else. One idle handle is the whole fix.
+// nothing at all, and the process would pin a full core. One idle handle prevents that.
 const keepAlive = setInterval(() => {}, 2 ** 31 - 1);
 
 // Follow the host's REAL mgmt port before anything dials it. Plugins run in this process and

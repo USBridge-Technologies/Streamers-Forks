@@ -160,7 +160,7 @@ fun LaunchHoldOverlay(hold: LaunchHold, handle: Long, onRetry: () -> Unit, onSho
     LaunchedEffect(hold) {
         val (id, art) = withContext(Dispatchers.IO) {
             IdentityHolder.shared(context).await()?.let { me ->
-                runCatching { me to posterLoader(context, me, hold.address, hold.fpHex, hold.streamPort) }.getOrNull()
+                runCatching { me to posterLoader(context, me, hold.address, hold.pins, hold.streamPort) }.getOrNull()
             }
         } ?: run {
             onShow()
@@ -171,14 +171,14 @@ fun LaunchHoldOverlay(hold: LaunchHold, handle: Long, onRetry: () -> Unit, onSho
         while (isActive) {
             val status = withContext(Dispatchers.IO) {
                 LibraryClient.fetchStatus(
-                    hold.address, hold.mgmtPort, id.certPem, id.privateKeyPem, hold.fpHex, hold.streamPort,
+                    hold.address, hold.mgmtPort, id, hold.pins, hold.streamPort,
                 )
             }
             val game = status.games.firstOrNull { it.appId == hold.game.id }
             val state = game?.state
             val dl = status.downloads.firstOrNull { it.appId == hold.game.id }
             // The host's own sentence for a launch it did not start: nothing outwaits it.
-            val refused = HostText.launch(NativeBridge.nativeLaunchRefusal(handle))
+            val refused = HostText.message(NativeBridge.nativeLaunchRefusal(handle))
             // The host fetches the title's files before it starts it: no cap while they come, and
             // the clocks start over once they are in.
             if (refused == null && dl?.live == true) {
@@ -288,8 +288,7 @@ fun LaunchHoldOverlay(hold: LaunchHold, handle: Long, onRetry: () -> Unit, onSho
                 .graphicsLayer {
                     rotationY = 360f * p
                     // Viewer distance in pixels, taken from the card rather than a constant, so
-                    // the turn has the same depth at any size — a couple of card widths, which
-                    // is the Apple hold's `CoverFlip.distance`.
+                    // the turn has the same depth at any size — a couple of card widths.
                     cameraDistance = 2.2f * size.width
                 }
                 .shadow(24.dp, RoundedCornerShape(14.dp))
@@ -451,7 +450,7 @@ fun LaunchHoldOverlay(hold: LaunchHold, handle: Long, onRetry: () -> Unit, onSho
                             } else {
                                 withContext(Dispatchers.IO) {
                                     LibraryClient.endGame(
-                                        id, hold.address, hold.mgmtPort, hold.fpHex, hold.game.id, hold.streamPort,
+                                        id, hold.address, hold.mgmtPort, hold.pins, hold.game.id, hold.streamPort,
                                     )
                                 }
                             }

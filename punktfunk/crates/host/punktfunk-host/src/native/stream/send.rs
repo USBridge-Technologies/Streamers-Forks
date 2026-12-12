@@ -1,8 +1,8 @@
 //! The send thread: sealed access units out of the encode loop and onto the wire.
 //!
-//! [`send_loop`] owns the socket side — chunking under `send_pacing`, the reconfig gate, and
-//! the per-second [`SendStats`] line. The encode loop hands it [`FrameMsg`]s and never blocks
-//! on a write.
+//! [`send_loop`] owns the socket side — chunking under `send_pacing`, NACK resends, and the
+//! 2 s [`SendStats`] sample. The encode loop hands it [`SendMsg`]s and never blocks on a
+//! write. [`reconfig_allowed`], the mid-stream `Reconfigure` gate, lives here too.
 
 use super::recovery::ResendRing;
 use super::*;
@@ -53,7 +53,8 @@ pub(super) enum SendMsg {
 }
 
 /// The client's NACKs for the send thread, which sends them before its next message: one per
-/// frame, the newest ask replacing an older one. Past the ring's three frames the oldest goes.
+/// frame, the newest ask replacing an older one. Past the ring's `RESEND_FRAMES` frames the
+/// oldest goes.
 #[derive(Default)]
 pub(super) struct ResendAsks(std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u16>)>>);
 
@@ -120,7 +121,8 @@ impl ChunkMsg {
 }
 
 /// Open at `first`, seal+pace completed FEC blocks, close at `last`. `None` mid-AU. One
-/// frame on the pacer from the first chunk to the last.
+/// frame on the pacer from the first chunk to the last. A sealed chunk's buffer goes back to
+/// `au_pool`.
 fn handle_chunk(
     session: &mut Session,
     open: &mut Option<punktfunk_core::packet::StreamedAu>,
@@ -161,6 +163,8 @@ fn handle_chunk(
     let wires = session
         .seal_streamed_chunk(au, &c.data, true)
         .map_err(|e| anyhow!("seal_streamed_chunk: {e:?}"))?;
+    // Sealed: the bytes are in the wires, so the buffer goes back for the encoder's next AU.
+    pf_encode::au_pool::give(c.data);
     session.drain_plaintext(|p| ring.note(p));
     if !wires.is_empty() {
         pace_sealed(session, wires, pacer)?;
@@ -262,11 +266,13 @@ impl PerfWindow {
 
 /// 0xCF, stamped against the same capture anchor the wire pts carries. On the driver, queue
 /// is its pool wait and encode its encode; the client's residual is hand-off, copy and seal.
+/// `ready_us` is Sunshine's span, `0` on a repeat.
 fn send_host_timing(
     tc: &crate::native::link::SessionLink,
     m: &AuMeta,
     stat: &PaceStat,
     host_us: u32,
+    ready_us: u32,
 ) {
     let t = punktfunk_core::quic::HostTiming {
         pts_ns: m.capture_ns,
@@ -276,6 +282,7 @@ fn send_host_timing(
             encode_us: m.encode_us,
             pace_us: stat.spread_us,
         }),
+        ready_us: Some(ready_us),
     };
     let _ = tc.send_datagram(punktfunk_core::quic::encode_host_timing_datagram(&t));
 }
@@ -309,23 +316,24 @@ pub(super) struct SendStats {
     pub(super) driver_dropped: Arc<AtomicU64>,
     /// The encode loop's `keyframe_left`, stamped when a keyframe's last packet leaves.
     pub(super) keyframe_left: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// Sealed wire bytes go here each aggregation tick; the control task diffs them into the
-    /// per-minute `link health` line's `egress_mbps`.
+    /// Sealed wire bytes go here after every turn of the loop; the control task diffs them into
+    /// the per-minute `link health` line's `egress_mbps` and the shared-path share window.
     pub(super) counters: Arc<crate::session_status::SessionCounters>,
 }
 
 /// Whether this session may accept a mid-stream `Reconfigure`.
 ///
-/// Off for gamescope (a resize respawns the nested game), a per-client-mode identity (the mode
-/// is part of the slot key, so a resize is a different display), and a `shared` display, a
-/// monitor mirror (`design/per-monitor-portal-capture.md`), whose mode belongs to someone else.
-/// The client scales. A `mode_conflict: join` session is asked at each switch instead.
+/// Off on the game's one output (a resize respawns the nested game), a per-client-mode identity
+/// (the mode is part of the slot key, so a resize is a different display), and a `shared`
+/// display, a monitor mirror (`design/per-monitor-portal-capture.md`), whose mode belongs to
+/// someone else. The client scales. A `mode_conflict: join` session is asked at each switch
+/// instead.
 pub(crate) fn reconfig_allowed(
     compositor: Option<crate::vdisplay::Compositor>,
     per_client_mode: bool,
     shared: bool,
 ) -> bool {
-    compositor != Some(crate::vdisplay::Compositor::Gamescope) && !per_client_mode && !shared
+    !compositor.is_some_and(|c| c.output().is_the_game()) && !per_client_mode && !shared
 }
 
 /// The send loop's idle tick: with no AU in hand it still revisits `stop`, the FEC target and
@@ -336,9 +344,10 @@ const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 /// socket write is stuck, and the thread is left to it rather than holding the session's end.
 pub(super) const SEND_JOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The send thread and the one strong sender to it. A client's NACK reaches the thread
-/// through a weak sender, so dropping this one ends the loop; the drop then waits for the
-/// thread, so a summary built after it holds every counter the thread writes.
+/// The send thread and a strong sender to it; the session's screen set holds the others.
+/// A client's NACK reaches the thread through a weak sender, so dropping them all ends the
+/// loop; the drop then waits for the thread, so a summary built after it holds every counter
+/// the thread writes.
 pub(super) struct SendThread {
     tx: Option<Arc<std::sync::mpsc::SyncSender<SendMsg>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -439,6 +448,8 @@ pub(super) fn send_loop(
     probe_seq: bool,
 ) {
     pf_frame::thread_qos::boost_thread_priority(false);
+    let (_, _, hz) = unpack_mode(stats.mode.load(Ordering::Relaxed));
+    pf_frame::thread_qos::raise_to_frame_rate(std::time::Duration::from_secs(1) / hz.max(1));
     // A large frame waits on the session's seal and parity lanes: they run at this priority.
     punktfunk_core::session::set_lane_boost(|| pf_frame::thread_qos::boost_thread_priority(false));
     let wire = WireLine::new(stats.wire_sock.take());
@@ -575,10 +586,10 @@ impl SendLoop {
         // report window. A counter published on a 2 s clock gives that window
         // nothing twice and then 2 s of bytes, which reads as a path refusing
         // everything it was offered ([`crate::session_status::share_for`]).
-        self.stats
-            .counters
-            .link
-            .publish_egress_bytes(self.session.stats().bytes_sent);
+        let sent = self.session.stats();
+        let link = &self.stats.counters.link;
+        link.publish_egress_bytes(sent.bytes_sent);
+        link.publish_send_dropped(sent.packets_send_dropped);
         apply_fec_target(&mut self.session, &self.fec_target);
         if self.streamed.is_none() {
             let mut want_shard = None;
@@ -654,8 +665,9 @@ impl SendLoop {
         );
     }
 
-    /// One message off the encode loop, after the NACKs waiting: pace it out and account for
-    /// it. `false` when a send failed and the stream ends.
+    /// One message off the encode loop, after the NACKs waiting: pace it out, account for it and
+    /// hand its AU buffer back to `au_pool`. `false` when a send failed and the stream ends.
+    /// Taking it up is where Sunshine stamps its host latency: before seal, FEC and pacing.
     fn step(&mut self, send_msg: SendMsg) -> bool {
         while let Some((frame, shards)) = self.asks.take() {
             self.resend(frame, &shards);
@@ -673,6 +685,7 @@ impl SendLoop {
             }
             other => other,
         };
+        let taken_ns = now_ns();
         self.pace_next();
         // A new epoch and stream take effect at the AU that carries them, never mid-AU.
         let opens = match &send_msg {
@@ -689,23 +702,27 @@ impl SendLoop {
             }
         }
         let outcome = match send_msg {
-            SendMsg::Frame(FrameMsg { data, meta: m }) => paced_submit(
-                &mut self.session,
-                &data,
-                m.capture_ns,
-                // HOST_CAP2_REPEAT_MARK makes the bit's absence mean "new content".
-                m.flags
-                    | if m.repeat {
-                        punktfunk_core::packet::USER_FLAG_REPEAT
-                    } else {
-                        0
-                    },
-                m.frame_index,
-                &mut self.pacer,
-                // A further screen's frames are not NACKed: its lane asks for a keyframe.
-                (m.stream == 0).then_some(&mut self.ring),
-            )
-            .map(|stat| Some((m, stat))),
+            SendMsg::Frame(FrameMsg { data, meta: m }) => {
+                let sent = paced_submit(
+                    &mut self.session,
+                    &data,
+                    m.capture_ns,
+                    // HOST_CAP2_REPEAT_MARK makes the bit's absence mean "new content".
+                    m.flags
+                        | if m.repeat {
+                            punktfunk_core::packet::USER_FLAG_REPEAT
+                        } else {
+                            0
+                        },
+                    m.frame_index,
+                    &mut self.pacer,
+                    // A further screen's frames are not NACKed: its lane asks for a keyframe.
+                    (m.stream == 0).then_some(&mut self.ring),
+                );
+                // Sent: the buffer goes back for the encoder's next AU.
+                pf_encode::au_pool::give(data);
+                sent.map(|stat| Some((m, stat)))
+            }
             SendMsg::Chunk(c) => handle_chunk(
                 &mut self.session,
                 &mut self.streamed,
@@ -718,7 +735,7 @@ impl SendLoop {
         };
         match outcome {
             Ok(None) => {}
-            Ok(Some((m, stat))) => self.sent(&m, &stat),
+            Ok(Some((m, stat))) => self.sent(&m, &stat, taken_ns),
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "send failed — stopping stream");
                 return false;
@@ -749,8 +766,9 @@ impl SendLoop {
     }
 
     /// An AU is on the wire: the bring-up mark, host timing, the spread EWMA, the windows and a
-    /// keyframe's departure, each the first screen's alone.
-    fn sent(&mut self, m: &AuMeta, stat: &PaceStat) {
+    /// keyframe's departure, each the first screen's alone. `taken_ns`: when the send thread took
+    /// up its last message.
+    fn sent(&mut self, m: &AuMeta, stat: &PaceStat, taken_ns: u64) {
         if m.stream != 0 {
             return;
         }
@@ -767,7 +785,12 @@ impl SendLoop {
         }
         let host_us = (now_ns().saturating_sub(m.capture_ns) / 1000).min(u32::MAX as u64) as u32;
         if let Some(tc) = self.timing_conn.as_ref().filter(|_| !probe) {
-            send_host_timing(tc, m, stat, host_us);
+            let ready_us = if m.repeat {
+                0
+            } else {
+                (taken_ns.saturating_sub(m.capture_ns) / 1000).clamp(1, u64::from(u32::MAX)) as u32
+            };
+            send_host_timing(tc, m, stat, host_us, ready_us);
         }
         // EWMA (3:1): a single AU's spread must not flip the split-arbiter verdict.
         let prev = self.send_spread_us.load(Ordering::Relaxed);

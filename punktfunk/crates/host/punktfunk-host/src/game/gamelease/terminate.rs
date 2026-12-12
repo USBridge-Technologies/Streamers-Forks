@@ -1,11 +1,10 @@
 //! Ending a launched game: the polite-then-kill ladder per platform, and ending a game an
 //! earlier launch left running.
 
-#[cfg(any(target_os = "linux", windows))]
 use super::reported_proc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::OwnedChild;
-use super::{report_exit, LeaseKind, LeaseShared, POLL, TERM_GRACE};
+use super::{report_exit, LeaseKind, LeaseShared, TERM_GRACE};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,7 +64,7 @@ pub(super) fn terminate_blocking(shared: &LeaseShared) {
             if let Some(p) = &shared.procs {
                 crate::launchreg::ending(p);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             unix_term_ladder(shared);
             #[cfg(windows)]
             windows_term_ladder(shared);
@@ -80,7 +79,7 @@ pub(super) fn terminate_blocking(shared: &LeaseShared) {
 /// Whether the host-spawned child is gone, reaping it when it has exited.
 /// `waitpid` answers for our own child only: already reaped elsewhere
 /// ([`super::reap_later`], the watcher's `try_wait`), or never ours, is gone too.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reap_child(owned: Option<OwnedChild>) -> bool {
     let Some(c) = owned else {
         return true;
@@ -93,7 +92,7 @@ fn reap_child(owned: Option<OwnedChild>) -> bool {
 /// SIGTERM, wait, SIGKILL, reap. Targets are fixed at entry. Each matcher hit is
 /// re-verified by start time before a signal ([`crate::procscan::Scanner::alive`]),
 /// the child only while the lease still holds it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unix_term_ladder(shared: &LeaseShared) {
     let scanner = crate::procscan::Scanner::system();
     let owned = shared.owned_child();
@@ -269,12 +268,15 @@ pub fn end_previous_launch(title: &str, procs: &[crate::procscan::ProcRef], why:
     first.len()
 }
 
-/// Polls `closed` every [`POLL`] until it holds or `grace` runs out; whether it held. The first
-/// look comes after one poll, so a game just asked to close is given time to start.
+/// How often [`closed_within`] looks: a few process reads, and the next title waits on it.
+const CLOSE_LOOK: Duration = Duration::from_millis(50);
+
+/// Looks at `closed` every [`CLOSE_LOOK`] until it holds or `grace` runs out; whether it held.
+/// The first look comes after one gap, so a game just asked to close is given time to start.
 fn closed_within(grace: Duration, mut closed: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        std::thread::sleep(POLL);
+        std::thread::sleep(CLOSE_LOOK);
         if closed() {
             return true;
         }
@@ -302,7 +304,7 @@ fn signal(procs: &[crate::procscan::ProcRef], force: Force) -> usize {
             Force::Kill => crate::game_term::kill(&pids),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let sig = match force {
             Force::Polite => libc::SIGTERM,
@@ -316,7 +318,7 @@ fn signal(procs: &[crate::procscan::ProcRef], force: Force) -> usize {
             .filter(|p| unsafe { libc::kill(p.pid as i32, sig) == 0 })
             .count()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (procs, force);
         0
@@ -356,6 +358,15 @@ mod tests {
             looks == 2
         }));
         assert_eq!(looks, 2);
+    }
+
+    /// A game that closed at once is seen at the first look, inside the 1 s the exit watcher
+    /// waits between its own.
+    #[test]
+    fn a_game_that_closed_at_once_is_seen_within_a_second() {
+        let started = Instant::now();
+        assert!(closed_within(Duration::from_secs(60), || true));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

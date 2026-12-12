@@ -4,19 +4,18 @@
 //! [`CardMenu::actions`] owns the verbs.
 //!
 //! A host card's menu is six rows at most, a pinned card's three, a discovered one's two,
-//! a poster's four, plus its files and End game; a poster's Details is its card, cover and
-//! facts beside its verbs. Every
-//! row carries an icon; Back leaves any of them. Tests in this module pin each menu's rows,
-//! the arm-then-fire rule and the host-key NUL split (`console-ui-redesign.md` §2).
+//! a poster's four, plus Hide, its files and End game; a poster's Details is its card, cover
+//! and facts beside its verbs. Every
+//! row carries an icon; Back leaves any of them. Tests in this module pin each menu's rows
+//! and the arm-then-fire rule (`console-ui-redesign.md` §2), and the host-key NUL split.
 
 use crate::glyphs::{Hint, HintKey};
 use crate::library::LibraryGame;
 use crate::model::{ConsoleCmd, HostRow};
-use crate::platform::Platform;
 use crate::pointer::Pointer;
 use crate::screens::profiles::ProfileBook;
 use crate::screens::{Ctx, Device, Outbox, Screen, ScreenView};
-use crate::store::SettingsStore;
+use crate::store::{PresetEntry, SettingsStore};
 use crate::theme::{Fonts, Frame, W};
 use crate::widgets::{blurb, ListMsg, MenuList, RowSpec, TabStrip, TAB_STRIP_H};
 use pf_client_core::console::OverlayAction;
@@ -27,7 +26,7 @@ use pf_client_core::start;
 use skia_safe::{Canvas, Image, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Action {
+pub(super) enum Action {
     /// The presets, for one connect.
     ConnectWith,
     /// The Games tab on this card's shelf.
@@ -40,6 +39,8 @@ enum Action {
     HomeScreen,
     /// The title's link as a launcher file a frontend opens. Android off TV only.
     LauncherFile,
+    /// A launcher file for each title of the host, in one folder. Android off TV only.
+    LauncherFiles,
     Details,
     Unpin,
     Pair,
@@ -70,6 +71,8 @@ enum Action {
     SpeedTest,
     /// Per-host clipboard share. On the host, not in Settings: the other end is this machine.
     Clipboard,
+    /// Per-host: dial and probe the saved address alone. Shown where the shell runs the command.
+    KeepAddress,
     Edit,
     /// Point `Settings::default_host` at this record, or clear it when it already does.
     MakeDefault,
@@ -85,6 +88,82 @@ enum Action {
     Forget,
     /// Connect once with preset `i`; `None` is the host's own binding.
     Preset(Option<usize>),
+}
+
+/// What a row is, apart from its words and its effect.
+#[derive(Clone, Copy)]
+struct ActionFacts {
+    /// The tab of a host's details the row sits in; `None` for a row details never show.
+    section: Option<Section>,
+    /// The row only means something for a stream: this device's own host offers none.
+    stream_only: bool,
+    /// The row loses what the player cannot get back: the first press arms it, the second
+    /// fires. A host action arms by the host's word instead.
+    destructive: bool,
+}
+
+impl Action {
+    /// One arm per row and no wildcard: a new row does not build until its facts are written.
+    fn facts(self) -> ActionFacts {
+        let row = ActionFacts {
+            section: None,
+            stream_only: false,
+            destructive: false,
+        };
+        let stream = ActionFacts {
+            stream_only: true,
+            ..row
+        };
+        let tab = |s, of: ActionFacts| ActionFacts {
+            section: Some(s),
+            ..of
+        };
+        match self {
+            Action::ConnectWith | Action::PlayWith | Action::Preset(_) => stream,
+            Action::Browse
+            | Action::SwitchProfile
+            | Action::CopyLink
+            | Action::HomeScreen
+            | Action::LauncherFile
+            | Action::Details
+            | Action::Unpin
+            | Action::AddHost
+            | Action::Play
+            | Action::Favorite
+            | Action::Hide
+            | Action::TitleDetails => row,
+            // Ending a game can lose unsaved progress; removing a title's files loses the
+            // download.
+            Action::EndGame => ActionFacts {
+                destructive: true,
+                ..row
+            },
+            Action::Files(f) => ActionFacts {
+                destructive: f == InstallAction::Remove,
+                ..row
+            },
+            Action::BindPreset | Action::Pin(_) => tab(Section::Presets, stream),
+            Action::Screen(_) | Action::ScreenNote => tab(Section::Screen, stream),
+            Action::SpeedTest | Action::Clipboard | Action::LauncherFiles => {
+                tab(Section::Connection, stream)
+            }
+            Action::KeepAddress | Action::Edit | Action::MakeDefault => {
+                tab(Section::Connection, row)
+            }
+            Action::Pair => tab(Section::Pairing, row),
+            Action::Unpair => ActionFacts {
+                destructive: true,
+                ..tab(Section::Pairing, row)
+            },
+            Action::Wake => tab(Section::Power, stream),
+            Action::Host(_) => tab(Section::Power, row),
+            Action::SendLogs => tab(Section::Logs, row),
+            Action::Forget => ActionFacts {
+                destructive: true,
+                ..tab(Section::Remove, row)
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,7 +194,7 @@ impl Section {
             Section::Pairing => pf_l10n::client::hostcard_section_pairing(),
             Section::Power => pf_l10n::client::hostcard_section_power(),
             Section::Logs => pf_l10n::client::hostcard_section_logs(),
-            Section::Remove => pf_l10n::console::console_section_remove(),
+            Section::Remove => pf_l10n::common::common_remove(),
         }
     }
 }
@@ -242,20 +321,26 @@ impl CardMenu {
 
     /// The rows this menu offers. A TV has no clipboard, so no Copy link; home-screen
     /// shortcuts and launcher files are Android's, off TV. Only Android TV's sessions share a
-    /// clipboard, and this row is what turns that off there.
-    fn actions(
+    /// clipboard, and this row is what turns that off there. This device's own host offers
+    /// no stream verb ([`Self::streams`]).
+    pub(super) fn actions(
         &self,
         store: &dyn SettingsStore,
         book: &ProfileBook,
         device: &Device,
     ) -> Vec<Action> {
         let mut rows = self.all_actions(store, book);
-        let handheld = device.platform == Platform::Android && !device.tv;
+        let facts = device.platform.facts();
+        let local = self.host().local;
         rows.retain(|a| match a {
+            _ if local && Self::streams(*a) => false,
             Action::Hide => device.hides,
             Action::CopyLink => !device.tv,
-            Action::Clipboard => !device.tv || device.platform == Platform::Android,
-            Action::HomeScreen | Action::LauncherFile => handheld,
+            Action::Clipboard => facts.clipboard.given(device.tv),
+            Action::KeepAddress => facts.keep_address,
+            Action::HomeScreen | Action::LauncherFile | Action::LauncherFiles => {
+                facts.launcher_files.given(device.tv)
+            }
             _ => true,
         });
         rows
@@ -306,7 +391,9 @@ impl CardMenu {
         let wake = host.can_wake && !host.online;
         if self.mode == Mode::Details {
             let sections = self.sections(store);
-            let shown = sections[self.tab.min(sections.len() - 1)];
+            let Some(&shown) = sections.get(self.tab).or(sections.last()) else {
+                return Vec::new();
+            };
             let mut rows = self.details(host, store);
             rows.retain(|a| Self::section(*a) == shown);
             return rows;
@@ -336,10 +423,19 @@ impl CardMenu {
         a
     }
 
+    /// Rows that only mean something for a stream: none is offered for this device's own host.
+    fn streams(a: Action) -> bool {
+        a.facts().stream_only
+    }
+
     /// Host details, section by section; the tab strip takes the sections in this order.
     /// Power leads: sleep and shut down are the rows a player reaches for nightly, the
-    /// rest is set once. An empty section drops out.
+    /// rest is set once. An empty section drops out, as does a stream row on this device's
+    /// own host. A found host has none: every row writes to a record it does not have.
     fn details(&self, host: &HostRow, store: &dyn SettingsStore) -> Vec<Action> {
+        if !host.saved {
+            return Vec::new();
+        }
         let mut a = Vec::new();
         if host.can_wake && !host.online {
             a.push(Action::Wake);
@@ -355,10 +451,15 @@ impl CardMenu {
         if host.paired && host.online {
             a.push(Action::SpeedTest);
         }
-        a.extend([Action::Clipboard, Action::Edit]);
+        a.push(Action::Clipboard);
+        a.push(Action::KeepAddress);
+        a.push(Action::Edit);
         // A record to point at: a discovered row has no id.
         if host.paired && host.id.is_some() {
             a.push(Action::MakeDefault);
+        }
+        if host.paired {
+            a.push(Action::LauncherFiles);
         }
         a.push(Action::Pair);
         if host.paired {
@@ -369,22 +470,14 @@ impl CardMenu {
             a.push(Action::SendLogs);
         }
         a.push(Action::Forget);
+        a.retain(|a| !(host.local && Self::streams(*a)));
         a
     }
 
-    /// The section, and so the tab, a details row sits in.
+    /// The section, and so the tab, a details row sits in. A row details never show falls in
+    /// the last.
     fn section(a: Action) -> Section {
-        match a {
-            Action::BindPreset | Action::Pin(_) => Section::Presets,
-            Action::Screen(_) | Action::ScreenNote => Section::Screen,
-            Action::SpeedTest | Action::Clipboard | Action::Edit | Action::MakeDefault => {
-                Section::Connection
-            }
-            Action::Pair | Action::Unpair => Section::Pairing,
-            Action::Wake | Action::Host(_) => Section::Power,
-            Action::SendLogs => Section::Logs,
-            _ => Section::Remove,
-        }
+        a.facts().section.unwrap_or(Section::Remove)
     }
 
     fn icon(&self, a: Action) -> &'static str {
@@ -398,8 +491,9 @@ impl CardMenu {
             Action::Wake => "power",
             Action::CopyLink => "link",
             Action::HomeScreen => "house",
-            Action::LauncherFile => "save",
+            Action::LauncherFile | Action::LauncherFiles => "save",
             Action::Clipboard => "copy",
+            Action::KeepAddress => "pin",
             Action::Details => "info",
             Action::Unpin | Action::Pin(_) => "pin",
             Action::Pair => "lock",
@@ -477,6 +571,7 @@ impl CardMenu {
             Action::CopyLink => pf_l10n::client::hostcard_copy_link().into(),
             Action::HomeScreen => pf_l10n::client::link_home_screen().into(),
             Action::LauncherFile => pf_l10n::client::link_launcher_file().into(),
+            Action::LauncherFiles => pf_l10n::client::link_launcher_files().into(),
             Action::Details => pf_l10n::client::hostcard_details().into(),
             Action::Unpin => pf_l10n::client::hostcard_unpin_card().into(),
             Action::Pair if self.host().paired => {
@@ -488,7 +583,12 @@ impl CardMenu {
             }
             Action::Unpair => pf_l10n::console::console_card_unpair().into(),
             Action::AddHost => pf_l10n::console::console_card_add_host().into(),
-            Action::PlayWith => pf_l10n::client::lib_play_with_preset().into(),
+            Action::PlayWith => match &self.subject {
+                Subject::Game { game, .. } if game.running => {
+                    pf_l10n::client::lib_resume_with_preset().into()
+                }
+                _ => pf_l10n::client::lib_play_with_preset().into(),
+            },
             Action::Play => match &self.subject {
                 Subject::Game { game, .. } if game.running => pf_l10n::client::lib_resume().into(),
                 _ => pf_l10n::common::common_play().into(),
@@ -517,7 +617,7 @@ impl CardMenu {
                 Subject::Host(_) => pf_l10n::console::console_card_default_preset().into(),
             },
             Action::Pin(i) => {
-                let Some((id, name)) = presets().get(i).cloned() else {
+                let Some(PresetEntry { id, name, .. }) = presets().get(i).cloned() else {
                     return String::new();
                 };
                 match self.pinned(ctx.store).contains(&id) {
@@ -526,16 +626,18 @@ impl CardMenu {
                 }
             }
             // The session binary runs the whole check; the other shells measure speed.
-            Action::SpeedTest => match ctx.device.platform {
-                crate::platform::Platform::Desktop => {
-                    pf_l10n::console::console_card_check_network().into()
-                }
-                _ => pf_l10n::client::hostcard_speed_test().into(),
-            },
+            Action::SpeedTest if ctx.device.platform.facts().network_check => {
+                pf_l10n::console::console_card_check_network().into()
+            }
+            Action::SpeedTest => pf_l10n::client::hostcard_speed_test().into(),
             Action::Clipboard if self.host().clipboard_sync => {
                 pf_l10n::console::console_card_clipboard_on().into()
             }
             Action::Clipboard => pf_l10n::console::console_card_clipboard_off().into(),
+            Action::KeepAddress if self.host().keep_addr => {
+                pf_l10n::console::console_card_keep_address_on().into()
+            }
+            Action::KeepAddress => pf_l10n::console::console_card_keep_address_off().into(),
             Action::Edit => pf_l10n::client::hostcard_edit().into(),
             // Geist carries no U+2713, so a check mark here draws as a missing glyph.
             Action::MakeDefault if self.is_default(ctx.settings.default_host.as_deref()) => {
@@ -544,7 +646,7 @@ impl CardMenu {
             Action::MakeDefault => pf_l10n::console::console_card_default_host_off().into(),
             Action::Host(i) => match self.host().actions.get(i) {
                 Some(act) if self.armed == Some(a) => {
-                    pf_l10n::console::console_card_action_armed(&act.label)
+                    pf_l10n::client::ring_host_action_confirm(&act.label)
                 }
                 Some(act) => act.label.clone(),
                 None => String::new(),
@@ -557,7 +659,7 @@ impl CardMenu {
             }
             Action::Forget => pf_l10n::client::hostcard_remove().into(),
             Action::Preset(None) => pf_l10n::client::hostcard_default_settings().into(),
-            Action::Preset(Some(i)) => presets().get(i).map(|p| p.1.clone()).unwrap_or_default(),
+            Action::Preset(Some(i)) => presets().get(i).map(|p| p.name.clone()).unwrap_or_default(),
         }
     }
 
@@ -622,23 +724,34 @@ impl CardMenu {
         }
     }
 
-    /// A connect with `preset`: a poster's launches its title, a card's the host alone.
+    /// A connect with `preset`: a card's is the host alone. A poster's starts its title, or
+    /// resumes it where it is up, as Play does: the preset is the stream's, not the title's.
     fn connect(&self, preset: Option<String>) -> super::ConnectIntent {
-        let game = match &self.subject {
-            Subject::Game { game, .. } => Some((game.id.as_str(), game.title.as_str())),
-            Subject::Host(_) => None,
+        let intent = match &self.subject {
+            Subject::Game { host, game, .. } => {
+                super::library::LibraryScreen::launch_on(host, game)
+            }
+            Subject::Host(host) => super::ConnectIntent::to_host(host, None),
         };
-        super::ConnectIntent::to_host(self.host(), game).with_preset(preset)
+        intent.with_preset(preset)
     }
 
     fn run(&mut self, action: Action, ctx: &mut Ctx, fx: &mut Outbox) {
+        // A destructive row's first press only arms it.
+        if action.facts().destructive && self.armed != Some(action) {
+            self.armed = Some(action);
+            return;
+        }
         let store = ctx.store;
         let key = self.host_key().to_string();
         match action {
             Action::ConnectWith | Action::PlayWith => fx.replace(self.to(Mode::ConnectWith)),
             Action::Details | Action::TitleDetails => fx.replace(self.to(Mode::Details)),
+            // What OK on the poster does: a title that is up is resumed, not launched again.
             Action::Play => {
-                fx.connect = Some(self.connect(self.host().pin.as_ref().map(|p| p.id.clone())));
+                if let Subject::Game { host, game, .. } = &self.subject {
+                    fx.connect = Some(super::library::LibraryScreen::launch_on(host, game));
+                }
                 fx.pop();
             }
             Action::Favorite => {
@@ -700,15 +813,10 @@ impl CardMenu {
             Action::Pair => fx.replace(Screen::Pair(super::pair::PairScreen::new(
                 self.host(),
                 &ctx.device.name,
+                super::pair::Offer::Any,
             ))),
             Action::AddHost => {
-                let host = self.host();
-                fx.cmds.push(ConsoleCmd::SaveHost {
-                    name: host.name.clone(),
-                    addr: host.addr.clone(),
-                    port: host.port,
-                });
-                fx.toast = Some(pf_l10n::console::console_card_added(&host.name));
+                save_host(self.host(), fx);
                 fx.pop();
             }
             // Toggles what the row showed, not what the rebase reads.
@@ -756,7 +864,7 @@ impl CardMenu {
                         fx.copy = Some(url);
                         fx.toast = Some(pf_l10n::client::hostcard_link_copied().into());
                     }
-                    None => fx.toast = Some(pf_l10n::console::console_card_not_saved_body().into()),
+                    None => fx.toast = Some(pf_l10n::client::lib_host_not_saved().into()),
                 }
                 fx.pop();
             }
@@ -770,12 +878,20 @@ impl CardMenu {
                             _ => OverlayAction::SaveLauncherFile { url, title },
                         });
                     }
-                    None => fx.toast = Some(pf_l10n::console::console_card_not_saved_body().into()),
+                    None => fx.toast = Some(pf_l10n::client::lib_host_not_saved().into()),
+                }
+                fx.pop();
+            }
+            // No toast: the OS's folder picker follows, and the shell reports what it wrote.
+            Action::LauncherFiles => {
+                match self.link(store) {
+                    Some(url) => fx.action = Some(OverlayAction::SaveLauncherFiles { url }),
+                    None => fx.toast = Some(pf_l10n::client::lib_host_not_saved().into()),
                 }
                 fx.pop();
             }
             Action::Preset(i) => {
-                let preset = i.and_then(|i| store.presets().get(i).map(|p| p.0.clone()));
+                let preset = i.and_then(|i| store.presets().get(i).map(|p| p.id.clone()));
                 fx.connect = Some(self.connect(preset));
                 fx.pop();
             }
@@ -802,7 +918,7 @@ impl CardMenu {
                 fx.replace(Screen::BindPreset(screen));
             }
             Action::Pin(i) => {
-                if let Some((id, name)) = store.presets().get(i).cloned() {
+                if let Some(PresetEntry { id, name, .. }) = store.presets().get(i).cloned() {
                     let pin = !self.pinned(store).contains(&id);
                     fx.toast = Some(if pin {
                         pf_l10n::console::console_card_pinned_body(&name)
@@ -827,8 +943,16 @@ impl CardMenu {
                 fx.cmds.push(ConsoleCmd::SetClipboard { key, on });
                 fx.pop();
             }
-            Action::Unpair if self.armed != Some(Action::Unpair) => {
-                self.armed = Some(Action::Unpair)
+            Action::KeepAddress => {
+                let host = self.host();
+                let on = !host.keep_addr;
+                fx.toast = Some(if on {
+                    pf_l10n::console::console_card_address_kept_body(&host.name)
+                } else {
+                    pf_l10n::console::console_card_address_released_body(&host.name)
+                });
+                fx.cmds.push(ConsoleCmd::SetKeepAddress { key, on });
+                fx.pop();
             }
             Action::Unpair => {
                 fx.cmds.push(ConsoleCmd::UnpairHost { key });
@@ -836,10 +960,6 @@ impl CardMenu {
                     &self.host().name,
                 ));
                 fx.pop();
-            }
-            // Ending a game can lose unsaved progress: arm, then fire.
-            Action::EndGame if self.armed != Some(Action::EndGame) => {
-                self.armed = Some(Action::EndGame)
             }
             Action::EndGame => {
                 let Subject::Game { host, game, .. } = &self.subject else {
@@ -854,10 +974,6 @@ impl CardMenu {
                 });
                 fx.toast = Some(pf_l10n::client::lib_end_game_ending(&game.title));
                 fx.pop();
-            }
-            // Removing loses the download: arm, then fire.
-            Action::Files(InstallAction::Remove) if self.armed != Some(action) => {
-                self.armed = Some(action)
             }
             Action::Files(f) => {
                 let Subject::Game { host, game, .. } = &self.subject else {
@@ -879,9 +995,6 @@ impl CardMenu {
                     InstallAction::Remove => pf_l10n::client::lib_removing(&game.title),
                 });
                 fx.pop();
-            }
-            Action::Forget if self.armed != Some(Action::Forget) => {
-                self.armed = Some(Action::Forget)
             }
             Action::Forget => {
                 fx.cmds.push(ConsoleCmd::ForgetHost { key });
@@ -1027,6 +1140,9 @@ impl ScreenView for CardMenu {
         match (self.mode, &self.subject) {
             (Mode::Details, Subject::Game { .. }) | (Mode::Menu, _) => name,
             (Mode::Details, _) => pf_l10n::console::console_card_details_title(name),
+            (Mode::ConnectWith, Subject::Game { game, .. }) if game.running => {
+                pf_l10n::client::lib_resume_with_title(name)
+            }
             (Mode::ConnectWith, Subject::Game { .. }) => pf_l10n::client::lib_play_with_title(name),
             (Mode::ConnectWith, _) => pf_l10n::console::console_card_connect_with_title(name),
         }
@@ -1078,17 +1194,16 @@ impl ScreenView for CardMenu {
             }
         }
         let actions = self.actions(ctx.store, ctx.profiles, ctx.device);
-        let (msg, pulse) = self.list.pointer(p, actions.len());
-        if matches!(msg, ListMsg::None) && pulse.is_none() {
+        let Some((msg, pulse)) = self.list.taken(p, actions.len()) else {
             return false;
-        }
+        };
         self.dispatch(msg, pulse, &actions, ctx, fx);
         true
     }
 
     fn hints(&self, _ctx: &Ctx) -> Vec<Hint> {
         vec![
-            Hint::new(HintKey::Confirm, pf_l10n::console::console_hint_choose()),
+            Hint::new(HintKey::Confirm, pf_l10n::common::common_choose()),
             Hint::new(HintKey::Back, pf_l10n::common::common_close()),
         ]
     }
@@ -1121,7 +1236,13 @@ impl ScreenView for CardMenu {
         let strip_top = list_rect.top;
         list_rect.top += strip_h as f32;
         let actions = self.actions(ctx.store, ctx.profiles, ctx.device);
-        let rows: Vec<RowSpec> = actions.iter().map(|&a| self.row(a, ctx)).collect();
+        // A verb comes or goes as the host wakes or lists its profiles: its action is its id.
+        let rows: Vec<RowSpec> = (actions.iter())
+            .map(|&a| RowSpec {
+                id: Some(format!("{a:?}")),
+                ..self.row(a, ctx)
+            })
+            .collect();
         let active = !self.strip_focus;
         self.list
             .render(canvas, ui, list_rect, &rows, fonts, k, dt, active);
@@ -1136,12 +1257,13 @@ impl ScreenView for CardMenu {
         }
     }
 
-    fn pan(&mut self, p: Pointer) -> bool {
-        self.list.pan(p)
+    fn list(&self) -> Option<&MenuList> {
+        Some(&self.list)
     }
 }
 
-/// A poster's card: the cover at the left, the facts beside it. Returns where its verbs go.
+/// A poster's card: the cover at the left, cropped to 2:3 as the shelf crops it, the facts
+/// beside it. Returns where its verbs go.
 fn title_card(
     canvas: &Canvas,
     ui: &Frame,
@@ -1165,7 +1287,7 @@ fn title_card(
     canvas.clip_rrect(rr, None, true);
     match cover {
         Some(img) => {
-            let src = Rect::from_wh(img.width() as f32, img.height() as f32);
+            let src = super::library::card::crop(img, art);
             canvas.draw_image_rect_with_sampling_options(
                 img,
                 Some((&src, skia_safe::canvas::SrcRectConstraint::Fast)),
@@ -1213,10 +1335,21 @@ fn title_card(
     )
 }
 
+/// Save the found host `host` in the store, and say so.
+pub(super) fn save_host(host: &HostRow, fx: &mut Outbox) {
+    fx.cmds.push(ConsoleCmd::SaveHost {
+        name: host.name.clone(),
+        addr: host.addr.clone(),
+        port: host.port,
+    });
+    fx.toast = Some(pf_l10n::console::console_card_added(&host.name));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::PresetChip;
+    use crate::platform::Platform;
     use crate::screens::settings::tests::fake_home;
     use crate::screens::Nav;
     use pf_client_core::display_targets::{DisplayTarget, Role, RoleInfo, Target, Targets};
@@ -1380,18 +1513,109 @@ mod tests {
             id: "steam:367520".into(),
             title: "Hollow Knight".into(),
             store: "steam".into(),
-            launcher: false,
             icon: "steam".into(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }
+    }
+
+    /// A cover that is not 2:3 fills the title card's poster as every other cover does,
+    /// cropped about its centre: a wide cover's outer thirds stay off the card.
+    #[test]
+    fn the_title_card_crops_a_wide_cover() {
+        let mut art = skia_safe::surfaces::raster_n32_premul((900, 300)).unwrap();
+        let thirds = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)];
+        for (i, (r, g, b)) in thirds.into_iter().enumerate() {
+            let third = Rect::from_xywh(300.0 * i as f32, 0.0, 300.0, 300.0);
+            let ink = skia_safe::Color4f::new(r, g, b, 1.0);
+            art.canvas().draw_rect(third, &crate::theme::fill(ink));
+        }
+        let cover = art.image_snapshot();
+        let ui = crate::theme::Frame::default();
+        let fonts = crate::theme::build_fonts().unwrap();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+        surface.canvas().clear(skia_safe::Color::BLACK);
+        let rect = Rect::from_wh(1280.0, 800.0);
+        title_card(
+            surface.canvas(),
+            &ui,
+            &fonts,
+            &game(),
+            Some(&cover),
+            rect,
+            1.0,
+        );
+        // The row through the poster's middle: it stands 8 down and is 420 tall at k = 1.
+        let info = skia_safe::ImageInfo::new(
+            (1280, 1),
+            skia_safe::ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        let mut row = vec![0u8; 1280 * 4];
+        assert!(surface.read_pixels(&info, &mut row, 1280 * 4, (0, 8 + 210)));
+        let count = |rgb: fn(&[u8]) -> bool| row.chunks(4).filter(|p| rgb(p)).count();
+        let red = count(|p| p[0] > 200 && p[1] < 60 && p[2] < 60);
+        let green = count(|p| p[1] > 200 && p[0] < 60 && p[2] < 60);
+        let blue = count(|p| p[2] > 200 && p[0] < 60 && p[1] < 60);
+        assert!(
+            green > 200,
+            "the cover's middle fills the poster: {green} px"
+        );
+        assert_eq!(
+            (red, blue),
+            (0, 0),
+            "the cover's outer thirds reached the card"
+        );
+    }
+
+    /// This device's own host offers no stream verb: no Connect with, presets, screen, speed
+    /// test, clipboard or wake. The library, End game, links, power, logs and Forget stay.
+    #[test]
+    fn this_devices_host_offers_no_stream_verb() {
+        use Action::*;
+        let device = Device::test();
+        let here = HostRow {
+            local: true,
+            actions: powered().actions,
+            screens: screened(false).screens,
+            ..host()
+        };
+        assert_eq!(
+            rows_on(&CardMenu::for_host(&here), &device),
+            vec![Browse, CopyLink, Details]
+        );
+        let all = all_rows(&here);
+        assert!(all.iter().all(|a| !CardMenu::streams(*a)), "{all:?}");
+        assert!([Host(0), SendLogs, Forget].iter().all(|a| all.contains(a)));
+        let sections = details(&here).sections(crate::store::file_store());
+        assert!(!sections.contains(&Section::Presets) && !sections.contains(&Section::Screen));
+        let ended = LibraryGame {
+            endable: true,
+            ..game()
+        };
+        assert_eq!(
+            rows_on(&CardMenu::for_game(&here, &ended, None), &device),
+            vec![Favorite, TitleDetails, CopyLink, EndGame]
+        );
+        let card = CardMenu::on(
+            Subject::Game {
+                host: here.clone(),
+                game: Box::new(ended),
+                cover: None,
+            },
+            Mode::Details,
+        );
+        let titles = rows_on(&card, &device);
+        assert!(
+            titles.contains(&Play) && !titles.contains(&BindPreset),
+            "{titles:?}"
+        );
+        // The same rows on a host this device streams.
+        assert!(all_rows(&HostRow {
+            local: false,
+            ..here
+        })
+        .contains(&SpeedTest));
     }
 
     /// The design's three card menus: six rows at most, three on a pin, two on a find.
@@ -1553,6 +1777,19 @@ mod tests {
         );
     }
 
+    /// A found host's details hold no row, whatever opens them: each row writes to a record
+    /// the host does not have.
+    #[test]
+    fn a_found_host_has_no_details() {
+        let found = HostRow {
+            saved: false,
+            paired: false,
+            ..host()
+        };
+        assert_eq!(all_rows(&found), Vec::new());
+        assert_eq!(rows(&details(&found)), Vec::new());
+    }
+
     /// Details holds the rest, one section per tab: the speed test, logs and wake need what
     /// they always needed, and removal is the last tab.
     #[test]
@@ -1573,6 +1810,7 @@ mod tests {
             Action::BindPreset,
             Action::SpeedTest,
             Action::Clipboard,
+            Action::KeepAddress,
             Action::Edit,
             Action::MakeDefault,
             Action::Pair,
@@ -1752,6 +1990,35 @@ mod tests {
     }
 
     #[test]
+    fn the_keep_address_toggle_flips_the_stored_state() {
+        let mut s = details(&host());
+        assert!(label(&s, Action::KeepAddress).ends_with("Off"));
+        let mut fx = Outbox::default();
+        run_action(&mut s, Action::KeepAddress, &mut fx);
+        assert_eq!(
+            fx.cmds,
+            vec![ConsoleCmd::SetKeepAddress {
+                key: "aa".into(),
+                on: true,
+            }]
+        );
+        let mut s = details(&HostRow {
+            keep_addr: true,
+            ..host()
+        });
+        assert!(label(&s, Action::KeepAddress).ends_with("On"));
+        let mut fx = Outbox::default();
+        run_action(&mut s, Action::KeepAddress, &mut fx);
+        assert_eq!(
+            fx.cmds,
+            vec![ConsoleCmd::SetKeepAddress {
+                key: "aa".into(),
+                on: false,
+            }]
+        );
+    }
+
+    #[test]
     fn remove_needs_two_presses() {
         let mut s = details(&host());
         let mut fx = Outbox::default();
@@ -1894,6 +2161,72 @@ mod tests {
             "the card's preset"
         );
         assert_eq!(intent.title, "Hollow Knight \u{b7} 4K");
+    }
+
+    /// Play on a title the host has up resumes it, as OK on its poster does: a launch would
+    /// start a second copy. On this device's own host, which streams nothing, it starts it.
+    #[test]
+    fn play_resumes_a_running_title_as_its_poster_does() {
+        let up = LibraryGame {
+            running: true,
+            ..game()
+        };
+        let here = HostRow {
+            local: true,
+            ..host()
+        };
+        for (h, g, launch) in [
+            (host(), game(), Some("steam:367520")),
+            (host(), up.clone(), None),
+            (here, up, Some("steam:367520")),
+        ] {
+            let mut s = CardMenu::on(
+                Subject::Game {
+                    host: h,
+                    game: Box::new(g),
+                    cover: None,
+                },
+                Mode::Details,
+            );
+            let mut fx = Outbox::default();
+            run_action(&mut s, Action::Play, &mut fx);
+            let intent = fx.connect.expect("a connect");
+            assert_eq!(intent.launch.as_deref(), launch);
+            assert!(matches!(fx.nav, Some(Nav::Pop)));
+        }
+    }
+
+    /// A preset picked for a title the host has up resumes it with that preset, as Play does:
+    /// the preset is the stream's, and a launch would start a second copy.
+    #[test]
+    fn a_preset_resumes_a_running_title_as_play_does() {
+        let up = LibraryGame {
+            running: true,
+            ..game()
+        };
+        let here = HostRow {
+            local: true,
+            ..host()
+        };
+        for (h, g, launch) in [
+            (host(), game(), Some("steam:367520")),
+            (host(), up.clone(), None),
+            (here, up, Some("steam:367520")),
+        ] {
+            let mut s = CardMenu::on(
+                Subject::Game {
+                    host: h,
+                    game: Box::new(g),
+                    cover: None,
+                },
+                Mode::ConnectWith,
+            );
+            let mut fx = Outbox::default();
+            run_action(&mut s, Action::Preset(None), &mut fx);
+            let intent = fx.connect.expect("a connect");
+            assert_eq!(intent.launch.as_deref(), launch);
+            assert_eq!(intent.title, "Hollow Knight");
+        }
     }
 
     #[test]
@@ -2087,6 +2420,88 @@ mod tests {
         assert!(!offers(true, Platform::Switch));
     }
 
+    /// Each platform's answer at the menu's gates, a column per platform in
+    /// [`Platform::ALL`]'s order.
+    #[test]
+    fn each_platform_answers_at_the_menus_gates() {
+        let game_card = || {
+            CardMenu::on(
+                CardMenu::for_game(&host(), &game(), None).subject,
+                Mode::Details,
+            )
+        };
+        let offers = |a: Action, tv: bool| {
+            let cells: Vec<&str> = Platform::ALL
+                .into_iter()
+                .map(|platform| {
+                    let device = Device {
+                        tv,
+                        platform,
+                        ..Device::test()
+                    };
+                    let tabs = details(&host()).sections(crate::store::file_store()).len();
+                    let mut all: Vec<Action> = (0..tabs)
+                        .flat_map(|tab| {
+                            let menu = CardMenu {
+                                tab,
+                                ..details(&host())
+                            };
+                            rows_on(&menu, &device)
+                        })
+                        .collect();
+                    all.extend(rows_on(&game_card(), &device));
+                    if all.contains(&a) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                })
+                .collect();
+            cells.join(" ")
+        };
+        let check = Platform::ALL.map(|platform| {
+            fake_home();
+            let device = Device {
+                platform,
+                ..Device::test()
+            };
+            let mut settings = crate::store::file_store().load();
+            let library = crate::library::LibraryShared::default();
+            let ctx = Ctx {
+                device: &device,
+                ..Ctx::test(&mut settings, &library)
+            };
+            let label = details(&host()).label(Action::SpeedTest, &ctx);
+            if label == pf_l10n::console::console_card_check_network() {
+                "check"
+            } else {
+                "speed"
+            }
+        });
+        let got = [
+            format!("clipboard: {}", offers(Action::Clipboard, false)),
+            format!("clipboard on a TV: {}", offers(Action::Clipboard, true)),
+            format!("keep address: {}", offers(Action::KeepAddress, false)),
+            format!(
+                "keep address on a TV: {}",
+                offers(Action::KeepAddress, true)
+            ),
+            format!("home screen: {}", offers(Action::HomeScreen, false)),
+            format!("home screen on a TV: {}", offers(Action::HomeScreen, true)),
+            format!("network check: {}", check.join(" ")),
+        ];
+        let want = [
+            "clipboard: yes yes yes yes yes yes yes yes",
+            "clipboard on a TV: no yes no no no no no no",
+            "keep address: yes yes no no yes no no no",
+            "keep address on a TV: yes yes no no yes no no no",
+            "home screen: no yes no no no no no no",
+            "home screen on a TV: no no no no no no no no",
+            "network check: check speed speed speed speed speed speed speed",
+        ];
+        assert_eq!(got.join("\n"), want.join("\n"));
+    }
+
     /// An Android handheld's title card offers a home-screen shortcut and a launcher file; a
     /// TV, the desktop and the four-row poster menu do not. Each hands the OS the title's link.
     #[test]
@@ -2157,6 +2572,68 @@ mod tests {
             "the desktop's file is its host's link, named after it: {:?}",
             fx.action
         );
+    }
+
+    /// An Android handheld's host details offer a launcher file for every title, on the
+    /// Connection tab; a TV and the desktop do not. The row hands the OS the host's link.
+    #[test]
+    fn android_saves_a_launcher_file_for_every_title_of_a_host() {
+        use pf_client_core::trust::{KnownHost, KnownHosts, Settings};
+        let phone = Device {
+            platform: Platform::Android,
+            ..Device::test()
+        };
+        let tv = Device {
+            tv: true,
+            ..phone.clone()
+        };
+        let sections = details(&host()).sections(crate::store::file_store());
+        let tab = sections
+            .iter()
+            .position(|s| *s == Section::Connection)
+            .unwrap();
+        let connection = CardMenu {
+            tab,
+            ..details(&host())
+        };
+        assert!(rows_on(&connection, &phone).contains(&Action::LauncherFiles));
+        assert!(!rows_on(&connection, &tv).contains(&Action::LauncherFiles));
+        assert!(!rows_on(&connection, &Device::test()).contains(&Action::LauncherFiles));
+
+        let store = std::sync::Arc::new(crate::store::SnapshotStore::new(
+            Settings::default(),
+            Vec::new(),
+        ));
+        store.set_known_hosts(KnownHosts {
+            hosts: vec![KnownHost {
+                name: "Desk".into(),
+                addr: "10.0.0.5".into(),
+                port: 9777,
+                fp_hex: "aa".into(),
+                paired: true,
+                ..Default::default()
+            }],
+        });
+        let mut settings = Settings::default();
+        let library = crate::library::LibraryShared::default();
+        let mut ctx = Ctx {
+            store: store.as_ref(),
+            device: &phone,
+            ..Ctx::test(&mut settings, &library)
+        };
+        let mut fx = Outbox::default();
+        CardMenu {
+            tab,
+            ..details(&host())
+        }
+        .run(Action::LauncherFiles, &mut ctx, &mut fx);
+        assert!(
+            matches!(&fx.action, Some(OverlayAction::SaveLauncherFiles { url })
+                if url.starts_with("punktfunk://connect/") && !url.contains("launch=")),
+            "the folder takes the host's link: {:?}",
+            fx.action
+        );
+        assert!(fx.toast.is_none() && matches!(fx.nav, Some(Nav::Pop)));
     }
 
     /// The Screen tab sits between Presets and Connection. An older host's rows come in its
@@ -2301,12 +2778,12 @@ mod tests {
             (
                 screened(true),
                 "LG TV",
-                "The host's settings file fixes which screen is streamed.",
+                "The host's settings file sets which screen is streamed.",
             ),
             (
                 roled(false),
                 "Second screen",
-                "This host decides the screen for this device.",
+                "Only the host's owner can change the screen for this device.",
             ),
         ] {
             let (mut s, rows) = screen_tab(&h);
@@ -2407,5 +2884,13 @@ mod tests {
         assert_eq!(label(&s, Action::Unpair), "Unpair \u{2014} press again");
         run_action(&mut s, Action::Unpair, &mut fx);
         assert_eq!(fx.cmds, vec![ConsoleCmd::UnpairHost { key: "aa".into() }]);
+    }
+
+    impl CardMenu {
+        /// The focused row opens the host's details. For tests in another module.
+        pub(crate) fn on_details_for_test(&self, ctx: &Ctx) -> bool {
+            let actions = self.actions(ctx.store, ctx.profiles, ctx.device);
+            actions.get(self.list.cursor) == Some(&Action::Details)
+        }
     }
 }

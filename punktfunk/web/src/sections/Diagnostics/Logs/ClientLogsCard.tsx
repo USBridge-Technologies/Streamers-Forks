@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { ChevronDown, ChevronRight, Download, Trash2 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import { type FC, useState } from "react";
 import {
 	clientLogsGet,
@@ -10,10 +11,12 @@ import {
 import type { ClientLogMeta } from "@/api/gen/model/clientLogMeta";
 import { useDialogs } from "@/components/dialogs";
 import { QueryState } from "@/components/query-state";
+import { ROW, ROW_EXIT, ROW_GAP, staggerProps } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import {
+	MotionTableBody,
+	MotionTableRow,
 	Table,
-	TableBody,
 	TableCell,
 	TableHead,
 	TableHeader,
@@ -33,10 +36,9 @@ const fmtSize = (bytes: number): string =>
 /**
  * Container for bundle housekeeping: fetch the raw file, delete one.
  *
- * Reading a bundle is no longer this component's job — the device chips merge it into the viewer
- * above. What is left is the file-cabinet half (keep the raw bytes, throw one away), which is
- * occasional and belongs behind a disclosure rather than in a card of its own competing with the
- * log for the top of the page.
+ * Reading a bundle is the device chips' job — they merge it into the viewer above. This is the
+ * file-cabinet half (keep the raw bytes, throw one away), which is occasional and belongs behind
+ * a disclosure rather than in a card of its own competing with the log for the top of the page.
  */
 export const ClientLogsSection: FC<{
 	list: Loadable<ClientLogMeta[]>;
@@ -51,7 +53,7 @@ export const ClientLogsSection: FC<{
 		const ok = await confirm({
 			title: m.client_logs_delete_confirm(),
 			description: m.client_logs_delete_body(),
-			confirmLabel: m.client_logs_delete(),
+			confirmLabel: m.common_delete(),
 			destructive: true,
 		});
 		if (!ok) return;
@@ -63,7 +65,7 @@ export const ClientLogsSection: FC<{
 					qc.invalidateQueries({ queryKey: getClientLogsListQueryKey() });
 				},
 				onError: (e) =>
-					toast.error(apiErrorMessage(e) ?? m.client_logs_delete_failed()),
+					toast.error(apiErrorMessage(e) ?? m.apierr_log_bundle_not_deleted()),
 			},
 		);
 	};
@@ -100,7 +102,7 @@ export const ClientLogsSection: FC<{
  * Uploaded bundles as a collapsed disclosure: Download (raw) / Delete per row.
  *
  * Collapsed by default because it answers a question nobody arrives with. It renders nothing at all
- * when there is nothing stored — the "no device has sent logs yet" hint now lives beside the source
+ * when there is nothing stored — the "no device has sent logs yet" hint lives beside the source
  * chips, where someone who has never used the feature will actually meet it.
  */
 export const ClientLogsCard: FC<{
@@ -118,7 +120,7 @@ export const ClientLogsCard: FC<{
 		<div className="flex flex-col gap-2">
 			<button
 				type="button"
-				className="flex items-center gap-1 self-start text-xs text-muted-foreground hover:text-foreground"
+				className="flex items-center gap-1 self-start text-xs text-muted-foreground transition-colors hover:text-foreground"
 				aria-expanded={open}
 				onClick={() => setOpen((v) => !v)}
 			>
@@ -136,7 +138,7 @@ export const ClientLogsCard: FC<{
 					error={bundles.error}
 					refetch={bundles.refetch}
 				>
-					<div className="rounded-md border">
+					<motion.div variants={ROW} className="rounded-md border">
 						<Table>
 							<TableHeader>
 								<TableRow>
@@ -148,49 +150,51 @@ export const ClientLogsCard: FC<{
 									<TableHead className="w-24" />
 								</TableRow>
 							</TableHeader>
-							<TableBody>
-								{rows.map((r) => (
-									<TableRow key={r.id}>
-										<TableCell className="whitespace-nowrap font-medium">
-											{fmtTimestamp(r.received_ms)}
-										</TableCell>
-										<TableCell>
-											<span>{r.device_name}</span>
-											<span className="ml-2 font-mono text-xs text-muted-foreground">
-												{r.fingerprint_prefix}
-											</span>
-										</TableCell>
-										<TableCell className="text-right tabular-nums">
-											{fmtSize(r.size_bytes)}
-										</TableCell>
-										<TableCell>
-											<div className="flex justify-end gap-1">
-												<Button
-													variant="ghost"
-													size="icon"
-													aria-label={m.client_logs_download()}
-													title={m.client_logs_download()}
-													onClick={() => onDownload(r.id)}
-												>
-													<Download className="size-4" />
-												</Button>
-												<Button
-													variant="ghost"
-													size="icon"
-													aria-label={m.client_logs_delete()}
-													title={m.client_logs_delete()}
-													disabled={isDeleting}
-													onClick={() => onDelete(r.id)}
-												>
-													<Trash2 className="size-4 text-destructive" />
-												</Button>
-											</div>
-										</TableCell>
-									</TableRow>
-								))}
-							</TableBody>
+							<MotionTableBody {...staggerProps(ROW_GAP)}>
+								<AnimatePresence>
+									{rows.map((r) => (
+										<MotionTableRow key={r.id} variants={ROW} exit={ROW_EXIT}>
+											<TableCell className="whitespace-nowrap font-medium">
+												{fmtTimestamp(r.received_ms)}
+											</TableCell>
+											<TableCell>
+												<span>{r.device_name}</span>
+												<span className="ml-2 font-mono text-xs text-muted-foreground">
+													{r.fingerprint_prefix}
+												</span>
+											</TableCell>
+											<TableCell className="text-right tabular-nums">
+												{fmtSize(r.size_bytes)}
+											</TableCell>
+											<TableCell>
+												<div className="flex justify-end gap-1">
+													<Button
+														variant="ghost"
+														size="icon"
+														aria-label={m.client_logs_download()}
+														title={m.client_logs_download()}
+														onClick={() => onDownload(r.id)}
+													>
+														<Download className="size-4" />
+													</Button>
+													<Button
+														variant="ghost"
+														size="icon"
+														aria-label={m.common_delete()}
+														title={m.common_delete()}
+														disabled={isDeleting}
+														onClick={() => onDelete(r.id)}
+													>
+														<Trash2 className="size-4 text-destructive" />
+													</Button>
+												</div>
+											</TableCell>
+										</MotionTableRow>
+									))}
+								</AnimatePresence>
+							</MotionTableBody>
 						</Table>
-					</div>
+					</motion.div>
 				</QueryState>
 			)}
 		</div>

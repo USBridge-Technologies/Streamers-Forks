@@ -12,13 +12,15 @@ const GLYPH_COPY: &str = "\u{E8C8}";
 const GLYPH_ACCEPT: &str = "\u{E8FB}";
 
 /// A square, icon-only button; `name` is what UI Automation (and the flow tests) call it.
-fn icon_button(cx: &ViewContext<'_, Wizard>, glyph: &str, name: &str, msg: Msg) -> View {
+fn icon_button(cx: &ViewContext<Wizard>, glyph: &str, name: &str, msg: Msg) -> View {
     Button::new()
         .content(FontIcon::new().glyph(glyph))
         .width(32.0)
         .height(32.0)
         .automation_name(name)
-        .resource_overrides(ResourceOverrides::new().set("ButtonPadding", Thickness::uniform(0.0)))
+        // Set on the button: its style reads `ButtonPadding` before a resource of its own
+        // exists, and the default leaves a 20 px glyph 8 px of room.
+        .padding(Thickness::uniform(0.0))
         .on_click(cx.message(msg))
         .into()
 }
@@ -56,7 +58,7 @@ fn next_step(w: &Wizard, title: &str, detail: &str, label: &str, uri: &str) -> B
     )
 }
 
-pub(super) fn done_page(w: &Wizard, cx: &ViewContext<'_, Wizard>) -> View {
+pub(super) fn done_page(w: &Wizard, cx: &ViewContext<Wizard>) -> View {
     let children = if w.uninstall {
         done_uninstalled(w)
     } else {
@@ -82,19 +84,33 @@ pub(super) fn done_page(w: &Wizard, cx: &ViewContext<'_, Wizard>) -> View {
 }
 
 fn done_uninstalled(w: &Wizard) -> Vec<View> {
+    use punktfunk_setup::platform::windows::plan::{CLIENT_DATA_DIRS, HOST_DATA_DIR};
+    // The folder a reinstall reads: the host's, or the client's settings folder.
+    let kept_in = match w.preset.artifact {
+        Artifact::Host => HOST_DATA_DIR,
+        Artifact::Client => CLIENT_DATA_DIRS[0],
+    };
     vec![
         TextBlock::new()
             .text(tools::wizard_done_removed())
             .font_size(18.0)
             .font_weight(FontWeight::SEMI_BOLD)
             .into(),
-        note(w, tools::wizard_done_kept()).into(),
+        note(
+            w,
+            if w.screen.choices.delete_data {
+                tools::wizard_done_deleted().to_string()
+            } else {
+                tools::wizard_done_kept(kept_in)
+            },
+        )
+        .into(),
     ]
 }
 
 /// The outcome, the password card on a fresh host, the next steps, and the D11/D12
 /// footnotes in the transcript's words as attention cards.
-fn done_installed(w: &Wizard, cx: &ViewContext<'_, Wizard>) -> Vec<View> {
+fn done_installed(w: &Wizard, cx: &ViewContext<Wizard>) -> Vec<View> {
     use punktfunk_setup::facts::DOCS;
     let fresh = w.screen.fresh();
     let mut children: Vec<View> = vec![TextBlock::new()
@@ -154,8 +170,8 @@ fn done_installed(w: &Wizard, cx: &ViewContext<'_, Wizard>) -> Vec<View> {
 
 /// The fresh host's console password, masked until Show: a finish page can sit on a screen
 /// for a while. Copy works either way. Changing it later is a file edit and a service
-/// restart (docs: web-console.md), not a console feature.
-fn password_card(w: &Wizard, cx: &ViewContext<'_, Wizard>, pw: &str) -> View {
+/// restart (docs: forgot-password.md), not a console feature.
+fn password_card(w: &Wizard, cx: &ViewContext<Wizard>, pw: &str) -> View {
     let reveal = w.reveal_done;
     card(
         StackPanel::new().spacing(6.0).children((

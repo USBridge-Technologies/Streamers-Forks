@@ -20,10 +20,6 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         /// The trailing choice is the profile the console's picker chose, and what opens it.
         var connect: (StoredHost, PresetSelection, ConnectFlow.ProfileChoice) -> Void
         var connectDiscovered: (DiscoveredHost) -> Void
-        /// The Pair screen's "Request access": the long approval dial. A discovered host is
-        /// saved first.
-        var requestAccess: (StoredHost) -> Void
-        var requestAccessDiscovered: (DiscoveredHost) -> Void
         var launchTitle: (LibraryTarget, String, ConnectFlow.ProfileChoice) -> Void
         var connectShelf: (LibraryTarget) -> Void
         var wakeOnly: (StoredHost) -> Void
@@ -31,8 +27,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         var showStream: () -> Void
         /// The console's launch hold went up (`true`) or let go.
         var holding: (Bool) -> Void
-        var paired: (StoredHost, Data) -> Void
-        /// The shell asked to quit, or took no Back (a TV's, which belongs to the system).
+        var paired: (StoredHost, PairedHost) -> Void
+        /// The shell asked to quit, or the pad's Back found it at its root. Only a Mac acts on it.
         var quit: () -> Void
     }
 
@@ -100,13 +96,14 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     /// that list had it.
     var hiddenSeen: [GameEntry] = []
 
-    init?(entry: StoredHost?, pin: StreamPreset?, store: HostStore, discovery: HostDiscovery,
-          presets: PresetStore, power: HostPowerStore, nowPlaying: NowPlayingStore,
-          waker: HostWaker, actions: Actions) {
+    init?(entry: StoredHost?, stream: Bool, pin: StreamPreset?, store: HostStore,
+          discovery: HostDiscovery, presets: PresetStore, power: HostPowerStore,
+          nowPlaying: NowPlayingStore, waker: HostWaker, actions: Actions) {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
             let bridge = ConsoleBridge(
                 options: Self.options(
-                    entry: entry, pin: pin, presets: presets.presets, hosts: store.hosts),
+                    entry: entry, stream: stream, pin: pin, presets: presets.presets,
+                    hosts: store.hosts),
                 device: device, queue: queue)
         else { return nil }
         self.device = device
@@ -177,9 +174,13 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         discovery.stop()
     }
 
-    /// Re-root the console on a shelf — a deep link, or the shelf a game was launched from.
+    /// Re-root the console on a shelf — a deep link, the shelf a game was launched from, or the
+    /// start screen's stream.
     func navigate(to shelf: LibraryTarget, pin: StreamPreset?) {
-        bridge.push(.navigate, ConsoleJSON.entry(shelf.host, pin: pin, presets: presets.presets))
+        bridge.push(
+            .navigate,
+            ConsoleJSON.entry(
+                shelf.host, pin: pin, presets: presets.presets, stream: shelf.stream))
     }
 
     /// Open the console's Pair screen for `host`: a pairing the app was asked for elsewhere.
@@ -248,7 +249,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     }
 
     private static func options(
-        entry: StoredHost?, pin: StreamPreset?, presets: [StreamPreset], hosts: [StoredHost]
+        entry: StoredHost?, stream: Bool, pin: StreamPreset?, presets: [StreamPreset],
+        hosts: [StoredHost]
     ) -> String {
         var options: [String: Any] = [
             "device_name": DeviceName.current,
@@ -282,7 +284,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
             options["screen"] = [screen.0, screen.1]
             options["safe_area"] = [screen.0, screen.1]
         }
-        if let entry, let data = ConsoleJSON.entry(entry, pin: pin, presets: presets)
+        if let entry,
+            let data = ConsoleJSON.entry(entry, pin: pin, presets: presets, stream: stream)
             .data(using: .utf8),
             let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
@@ -337,11 +340,14 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
             if !list.isEmpty { actions[fp] = list }
             offered[fp] = screens.targets(for: host)
         }
+        let autoWake = UserDefaults.standard.object(forKey: DefaultsKey.autoWake) as? Bool
+            ?? SettingDefault.autoWake
         bridge.push(
             .hosts,
             ConsoleJSON.hostRows(
                 saved: store.hosts, discovered: discovery.hosts, online: store.probedOnline,
-                presets: presets.presets, actions: actions, running: running, screens: offered))
+                presets: presets.presets, autoWake: autoWake, actions: actions, running: running,
+                screens: offered))
     }
 
     private func pushPresets() { bridge.push(.presets, ConsoleJSON.presets(presets.presets)) }
@@ -355,8 +361,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         }
         var pads = m.controllers.map(pad)
         var active = m.active.map(pad)
-        // A Bluetooth Steam Controller on iOS never reaches GameController: `Sc2MenuPad` reads
-        // it, so its card and, with no other pad, the legend's glyphs come from here.
+        // A Bluetooth Steam Controller on iOS or tvOS never reaches GameController: `Sc2MenuPad`
+        // reads it, so its card and, with no other pad, the legend's glyphs come from here.
         if let kind = m.sc2MenuKind {
             let sc2 = ConsoleJSON.Pad(
                 name: kind.padName, key: "sc2-ble", pref: kind.rawValue, detail: "Bluetooth",
@@ -377,10 +383,12 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     }
 
     /// The console's input test is up (`true`) or gone. While up, the pad's every button and
-    /// axis goes to the console at 30 Hz, and the pad moves no menu.
+    /// axis goes to the console at 30 Hz, and the pad moves no menu. A Mac reads an SC2 for as
+    /// long, which GameController shows without grips and trackpads.
     func padTest(_ on: Bool) {
         padTestTimer?.invalidate()
         padTestTimer = nil
+        GamepadManager.shared.readSc2ForTest(on)
         guard on else {
             if systemEntry == nil { pads.start() }
             return
@@ -395,12 +403,15 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
 
     private func pushPadTest() {
         let m = GamepadManager.shared
-        guard let g = m.active?.controller.extendedGamepad else {
-            if let json = ConsoleJSON.padTest(sc2: m) { bridge.push(.padTest, json) }
+        let sc2 = m.active == nil || m.activeIsSteamController2 ? ConsoleJSON.padTest(sc2: m) : nil
+        if let sc2 {
+            bridge.push(.padTest, sc2)
             return
         }
+        guard let g = m.active?.controller.extendedGamepad else { return }
         let buttons: [(String, GCControllerButtonInput?)] = [
-            ("A", g.buttonA), ("B", g.buttonB), ("X", g.buttonX), ("Y", g.buttonY),
+            ("A", g.button(at: .a)), ("B", g.button(at: .b)), ("X", g.button(at: .x)),
+            ("Y", g.button(at: .y)),
             ("LB", g.leftShoulder), ("RB", g.rightShoulder),
             ("LT", g.leftTrigger), ("RT", g.rightTrigger),
             ("Back", g.buttonOptions), ("Start", g.buttonMenu), ("Guide", g.buttonHome),
@@ -478,6 +489,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         if let settings = event["settings"] as? [String: Any] {
             ConsoleSettings.apply(settings)
             applyFavorites(settings)
+            // The rows carry Auto-wake, which the save may have changed.
+            pushHosts()
         } else if let text = event["announce"] as? String {
             announce(text)
         } else if let action = event["action"] {
@@ -553,28 +566,21 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         let addr = a["addr"] as? String ?? ""
         let port = UInt16(a["port"] as? Int ?? 0)
         let preset: PresetSelection = (a["preset"] as? String).map { .preset($0) } ?? .inherit
-        let requestAccess = a["request_access"] as? Bool ?? false
         let profile = ConnectFlow.ProfileChoice.send(
             a["profile"] as? String, unlock: unlock,
             console: ConnectFlow.ConsoleDial(
                 locked: { [weak bridge = self.bridge] said in
-                    bridge?.phase(.profileLocked, message: said ?? "")
+                    bridge?.push(.dialEnd, ConsoleJSON.profileLocked(said))
                 },
                 starting: { [weak bridge = self.bridge] in bridge?.phase(.awaitingApproval) }))
         guard let host = host(fp: fp, addr: addr, port: port) else {
             // Not saved yet: the row came from an advert, so dial it as a discovery does.
             if let found = discovery.hosts.first(where: { $0.host == addr && $0.port == port }) {
-                if requestAccess {
-                    actions.requestAccessDiscovered(found)
-                } else {
-                    actions.connectDiscovered(found)
-                }
+                actions.connectDiscovered(found)
             }
             return
         }
-        if requestAccess {
-            actions.requestAccess(host)
-        } else if let title = a["launch"] as? String {
+        if let title = a["launch"] as? String {
             actions.launchTitle(LibraryTarget(host: host, preset: preset), title, profile)
         } else {
             actions.connect(host, preset, profile)

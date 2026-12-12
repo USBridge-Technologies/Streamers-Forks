@@ -9,7 +9,8 @@
 /// What the route knows of an SDL event.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
-    /// A first key press: one of the loop's chords, or Super.
+    /// A first key press. `chord`: it fired one of the loop's chords; `super_key`: it is
+    /// Super.
     Key {
         chord: bool,
         super_key: bool,
@@ -30,7 +31,9 @@ pub(crate) enum Kind {
     Window,
     /// SDL's quit: the last window closed, or the session was told to end.
     Quit,
-    /// Display changes, frame wakes, pads, text input.
+    /// SDL text input's committed text.
+    Text,
+    /// Display changes, frame wakes, pads.
     Other,
 }
 
@@ -97,10 +100,13 @@ pub(crate) fn route(k: Kind, f: &RouteFacts) -> Target {
             super_key: true, ..
         } if !f.inhibit_shortcuts => Target::Drop,
         // The ring had the keys it maps as the console; the rest stay off the host.
-        Kind::Key { .. } | Kind::KeyRepeat if f.ring_open => Target::Drop,
-        Kind::Key { .. } | Kind::KeyRepeat | Kind::KeyUp | Kind::Button | Kind::Motion => {
-            Target::Capture
-        }
+        Kind::Key { .. } | Kind::KeyRepeat | Kind::Text if f.ring_open => Target::Drop,
+        Kind::Key { .. }
+        | Kind::KeyRepeat
+        | Kind::KeyUp
+        | Kind::Text
+        | Kind::Button
+        | Kind::Motion => Target::Capture,
         // Native scroll owns the main surface's wheel; a further screen's window has only SDL's.
         Kind::Wheel if (f.native_scroll && f.on_primary) || f.wheel_blocked || !f.captured => {
             Target::Drop
@@ -116,6 +122,18 @@ pub(crate) fn route(k: Kind, f: &RouteFacts) -> Target {
 /// granted. The grab hands the host every system chord, Alt+F4 included.
 pub(crate) fn keyboard_grab(on: bool, inhibit: bool, keyboard: bool) -> bool {
     on && inhibit && keyboard
+}
+
+/// Whether the client's own UI keeps the pads off the wire: focus lost, Gaming Mode's
+/// overlay open, or a capture the player let go. `capture` is a live capture's
+/// `(can engage, engaged)`. One that can't engage, on grants without pointer and keyboard,
+/// was never let go.
+pub(crate) fn pad_mask(
+    focus_lost: bool,
+    overlay_open: bool,
+    capture: Option<(bool, bool)>,
+) -> bool {
+    focus_lost || overlay_open || capture == Some((true, false))
 }
 
 #[cfg(test)]
@@ -180,6 +198,8 @@ mod tests {
             ("a repeat goes to capture", Kind::KeyRepeat, main, Target::Capture),
             ("a repeat stays local while the ring is up", Kind::KeyRepeat, ring, Target::Drop),
             ("a key up reaches capture while the ring is up", Kind::KeyUp, ring, Target::Capture),
+            ("the ring's keyboard types text to capture", Kind::Text, main, Target::Capture),
+            ("text stays off the host while the ring is up", Kind::Text, ring, Target::Drop),
             // Pointer.
             ("a button goes to capture, which engages a released stream", Kind::Button, main, Target::Capture),
             ("the console's verdict wins for a button", Kind::Button, took, Target::Overlay),
@@ -209,7 +229,7 @@ mod tests {
             ("quit ends the session", Kind::Quit, RouteFacts::default(), Target::Quit),
             ("the main window's events go to its handler", Kind::Window, main, Target::Window),
             ("focus goes to the main window's handler", Kind::Focus, main, Target::Window),
-            ("the console takes text input", Kind::Other, took, Target::Overlay),
+            ("the console takes text input", Kind::Text, took, Target::Overlay),
             ("displays, wakes and pads go to the loop", Kind::Other, RouteFacts::default(), Target::Loop),
         ];
         for (name, kind, facts, want) in rows {
@@ -229,6 +249,26 @@ mod tests {
         ];
         for (name, (on, inhibit, keyboard), want) in rows {
             assert_eq!(keyboard_grab(on, inhibit, keyboard), want, "{name}");
+        }
+    }
+
+    /// The pads are the host's unless the client's UI wants them or the player let go.
+    #[test]
+    fn pads_leave_the_wire_for_the_ui_or_a_released_capture() {
+        const ON: Option<(bool, bool)> = Some((true, true));
+        const NEVER: Option<(bool, bool)> = Some((false, false));
+        #[rustfmt::skip]
+        let rows = [
+            ("a released capture masks the pads", (false, false, Some((true, false))), true),
+            ("an engaged capture sends them", (false, false, ON), false),
+            ("no capture yet sends them", (false, false, None), false),
+            ("focus loss masks them", (true, false, ON), true),
+            ("Gaming Mode's overlay masks them", (false, true, ON), true),
+            ("controller-only access sends them", (false, false, NEVER), false),
+            ("controller-only access loses them with focus", (true, false, NEVER), true),
+        ];
+        for (name, (focus_lost, overlay_open, capture), want) in rows {
+            assert_eq!(pad_mask(focus_lost, overlay_open, capture), want, "{name}");
         }
     }
 }

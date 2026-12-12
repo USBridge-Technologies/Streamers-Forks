@@ -6,12 +6,14 @@
     "ubuntu",
     "debian",
     "fedora",
+    "opensuse",
     "arch",
     "omarchy",
     "bazzite",
     "steamos-host",
     "nixos",
     "windows-host",
+    "macos-host",
     "switching-from-sunshine"
   ]
 }

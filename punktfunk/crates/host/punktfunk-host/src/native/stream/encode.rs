@@ -83,6 +83,8 @@ fn capture_path(frame: &crate::capture::CapturedFrame) -> (&'static str, Option<
         pf_frame::FramePayload::Dmabuf(d) => ("dmabuf", Some(d.modifier)),
         #[cfg(target_os = "windows")]
         pf_frame::FramePayload::D3d11(_) => ("d3d11", None),
+        #[cfg(target_os = "macos")]
+        pf_frame::FramePayload::PixelBuffer(_) => ("pixelbuffer", None),
     }
 }
 
@@ -277,11 +279,10 @@ impl StreamState {
     /// A fresh frame from the capturer: provenance bookkeeping, the stamp correction on a
     /// display faster than the stream, the source-cadence estimate, and the park re-arm.
     fn on_frame(&mut self, f: crate::capture::CapturedFrame, t_cap: std::time::Instant) {
-        // Only a real SOURCE frame is evidence of source progress: a cursor-only
-        // regeneration re-encodes the previous desktop image at a new pointer
-        // position — encoded and sent like any frame, but never fed to the cadence
-        // estimate, new-frame diagnostics, or capture-rebuild reset (a regenerated
-        // cursor over one stashed texture is how a dead path used to look healthy).
+        // Only a real SOURCE frame is evidence of source progress: a cursor-only regeneration
+        // re-encodes the previous desktop image at a new pointer position. It is sent like any
+        // frame but never feeds the cadence estimate, new-frame diagnostics, or capture-rebuild
+        // reset: regens over one stashed texture would make a dead path look healthy.
         let source = f.provenance.origin == pf_frame::FrameOrigin::Source;
         self.live.frame = f;
         #[cfg(target_os = "linux")]
@@ -299,7 +300,7 @@ impl StreamState {
         if source {
             if let Some(prev) = self.last_real_cap {
                 let d = t_cap.duration_since(prev).as_nanos() as u64;
-                if d <= self.live.interval.as_nanos() as u64 * 8 {
+                if d <= self.live.geometry.interval().as_nanos() as u64 * 8 {
                     self.src_period_ns = Some(match self.src_period_ns {
                         Some(e) => (e as i64 + (d as i64 - e as i64) / 8) as u64,
                         None => d,
@@ -312,10 +313,10 @@ impl StreamState {
             self.capture_rebuilds = 0; // a delivered SOURCE frame clears the loss counter
         }
         // Re-arm the park schedule for a (re)built display: pin the seat pointer to the
-        // streamed surface (see `park_seat_pointer`). Not gamescope — its nested seat owns
-        // the pointer and its cursor comes from the XFixes source regardless of seat position.
+        // streamed surface (see `park_seat_pointer`). Not on a pointer seat of its own
+        // (gamescope): the nested seat owns the pointer, read from XFixes wherever it sits.
         #[cfg(target_os = "linux")]
-        if self.display.compositor != pf_vdisplay::Compositor::Gamescope
+        if !self.display.compositor.pointer().has_own_seat()
             && self.display.parked_display
                 != Some((self.live.cur_node_id, self.live.cur_display_gen))
         {
@@ -390,7 +391,7 @@ impl StreamState {
             .capturer
             .colour()
             .hdr_meta
-            .map(|m| self.facts.client_hdr.unwrap_or(m));
+            .map(|m| self.facts.terms.client_hdr().unwrap_or(m));
         self.live.enc.set_hdr_meta(hdr_meta);
         if hdr_meta != self.last_hdr_meta {
             self.last_hdr_meta = hdr_meta;
@@ -422,7 +423,7 @@ impl StreamState {
         let au_wait = if repeat {
             t_submit
         } else {
-            t_submit + self.live.interval
+            t_submit + self.live.geometry.interval()
         };
         let owed = crate::send_pacing::owed_aus(&self.live.frame, &mut *self.live.enc, au_wait);
         // Every backend gets the floor and the confirmations, the pixel-less driver encoder
@@ -439,15 +440,21 @@ impl StreamState {
             .enc
             .note_confirmed(super::recovery::confirmed(acked));
         self.live.enc.set_reference_floor(floor);
+        self.live
+            .enc
+            .set_wave_heals(!self.shared.no_wave.load(Ordering::Relaxed));
         let submitted = match owed {
             Some(_) => Ok(()),
             None => self.live.enc.submit_indexed(&self.live.frame, wire_index),
         };
         if let Err(e) = submitted {
             let mut was_reset = false;
-            let backoff = on_submit_error(&mut self.clock.watchdog, e, self.live.interval, || {
-                reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
-            })?;
+            let backoff = on_submit_error(
+                &mut self.clock.watchdog,
+                e,
+                self.live.geometry.interval(),
+                || reset_stalled_encoder(&mut *self.live.enc, || was_reset = true),
+            )?;
             if was_reset {
                 self.clock.after_reset();
             }
@@ -466,9 +473,9 @@ impl StreamState {
             push_stage(&mut self.diag.st_submit, us, self.facts.perf);
         }
         self.next = if frame_driven_enabled() && self.live.capturer.feed().is_some() {
-            std::time::Instant::now() + self.live.interval
+            std::time::Instant::now() + self.live.geometry.interval()
         } else {
-            self.next + self.live.interval
+            self.next + self.live.geometry.interval()
         };
         for _ in 0..owed.unwrap_or(1) {
             self.clock.inflight.push_back((capture_ns, submit_ns));
@@ -628,6 +635,9 @@ impl StreamState {
                     self.loss_mode.is_on(),
                     &self.facts.counters.link,
                 );
+                if c.keyframe {
+                    self.clock.keyframe_out();
+                }
                 self.send_hdr_meta(c.keyframe);
                 self.facts.bringup.mark("first_au");
             }
@@ -700,6 +710,9 @@ impl StreamState {
             self.loss_mode.is_on(),
             &self.facts.counters.link,
         );
+        if au.keyframe {
+            self.clock.keyframe_out();
+        }
         self.send_hdr_meta(au.keyframe);
         let msg = FrameMsg {
             meta: self.au_meta(st, inflight, au.pts_ns, flags, wait_us),
@@ -738,19 +751,23 @@ impl StreamState {
     /// A poll failure, or owed frames with no AU for the stall window: rebuild the encoder in
     /// place, up to [`MAX_ENCODER_RESETS`] times, and wait out each reset's backoff.
     fn check_encode_stall(&mut self, poll_err: Option<anyhow::Error>) -> Result<()> {
-        let stalled = self
-            .clock
-            .watchdog
-            .stalled(self.clock.inflight.len(), 1, self.live.interval);
+        let stalled = self.clock.watchdog.stalled(
+            self.clock.inflight.len(),
+            1,
+            self.live.geometry.interval(),
+        );
         let why = match (&poll_err, stalled) {
             (Some(e), _) => format!("poll failed: {e:#}"),
             (None, Some(why)) => why,
             (None, None) => return Ok(()),
         };
         let mut was_reset = false;
-        let recovered = self.clock.watchdog.recover(self.live.interval, || {
-            reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
-        });
+        let recovered = self
+            .clock
+            .watchdog
+            .recover(self.live.geometry.interval(), || {
+                reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
+            });
         if was_reset {
             self.clock.after_reset();
         }
@@ -784,9 +801,9 @@ impl StreamState {
         self.diag
             .chain
             .push((self.encode_chain_ns / 1_000).min(u64::from(u32::MAX)) as u32);
-        let budget = cadence_budget(self.live.interval, self.src_period_ns);
+        let budget = cadence_budget(self.live.geometry.interval(), self.src_period_ns);
         let schedule_behind =
-            std::time::Instant::now() >= self.next + (budget - self.live.interval);
+            std::time::Instant::now() >= self.next + (budget - self.live.geometry.interval());
         let encode_pressure =
             encode_chain_pressure(budget, self.encode_chain_ns, p.pipelined_active);
         let behind = schedule_behind || encode_pressure;
@@ -889,7 +906,7 @@ impl StreamState {
                     chain_us_p50 = chain.percentile(0.50),
                     chain_us_p90 = chain.percentile(0.90),
                     budget_us = budget.as_micros() as u64,
-                    interval_us = self.live.interval.as_micros() as u64,
+                    interval_us = self.live.geometry.interval().as_micros() as u64,
                     src_period_us = self.src_period_ns.map(|p| p / 1_000),
                     src_fps = source_fps(self.src_period_ns),
                     capture,
@@ -918,9 +935,9 @@ impl StreamState {
 
     /// Wait for the next tick ([`crate::send_pacing::wait_tick_or_au`]) on this session's
     /// measured source cadence. An access unit the encoder finishes first goes to the send
-    /// thread at once, under this tick's stamps and with no submit, and the wait goes on.
-    /// While the encoder owes one that will ring, the keep-alive repeat holds off.
-    /// `Break` = the send thread is gone.
+    /// thread at once, under this tick's stamps and with no submit, and a pointer move goes to
+    /// the client; either way the wait goes on. While the encoder owes an AU that will ring,
+    /// the keep-alive repeat holds off. `Break` = the send thread is gone.
     pub(super) fn sleep_to_next(
         &mut self,
         t_cap: std::time::Instant,
@@ -935,19 +952,34 @@ impl StreamState {
             &mut self.pace,
             &mut self.next,
             (!repeat).then_some(t_cap),
-            self.live.interval,
+            self.live.geometry.interval(),
             self.src_period_ns,
             owed,
         );
-        while let Waited::AuReady(gate) = waited {
-            self.au_rings = true;
-            if let Some(stamps) = self.tick_stamps {
-                if let Flow::Break = self.drain_ready(&stamps)? {
-                    return Ok(Flow::Break);
+        loop {
+            let gate = match waited {
+                Waited::Tick => break,
+                Waited::Pointer(gate) => {
+                    self.forward_pointer();
+                    gate
                 }
-            }
+                Waited::AuReady(gate) => {
+                    self.au_rings = true;
+                    if let Some(stamps) = self.tick_stamps {
+                        if let Flow::Break = self.drain_ready(&stamps)? {
+                            return Ok(Flow::Break);
+                        }
+                    }
+                    gate
+                }
+            };
             let owed = self.au_owed();
-            waited = gate.resume(&mut *self.live.capturer, &self.pace, &mut self.next, owed);
+            waited = gate.resume(
+                &mut *self.live.capturer,
+                &mut self.pace,
+                &mut self.next,
+                owed,
+            );
         }
         Ok(Flow::Next)
     }
@@ -1086,6 +1118,51 @@ mod tests {
             f.st.clock.last_forced_idr.is_some(),
             "the reset's IDR is not on the clock"
         );
+    }
+
+    /// A keyframe the encoder made unasked starts the keyframe cooldown.
+    #[test]
+    fn an_unasked_keyframe_starts_the_cooldown() {
+        let mut f = super::super::swap::tests::fake();
+        f.st.live.enc = Box::new(Keys(true));
+        f.st.clock.last_forced_idr = None;
+        let stamps = super::Stamps {
+            queue_us: 0,
+            cap_us: 0,
+            submit_us: 0,
+            submit_elapsed: std::time::Duration::ZERO,
+            repeat: false,
+            measure: false,
+            owed: false,
+        };
+        // The fake has no send thread: each poll ends at the send, past the clock.
+        let _ = f.st.poll_whole(&stamps);
+        assert!(f.st.clock.last_forced_idr.is_none(), "a P-frame");
+        let _ = f.st.poll_whole(&stamps);
+        assert!(f.st.clock.last_forced_idr.is_some(), "the keyframe");
+    }
+
+    /// An encoder that puts out a P-frame, then keyframes nobody asked for.
+    struct Keys(bool);
+
+    impl crate::encode::Encoder for Keys {
+        fn submit(&mut self, _frame: &crate::capture::CapturedFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> anyhow::Result<Option<crate::encode::EncodedFrame>> {
+            Ok(Some(crate::encode::EncodedFrame {
+                data: vec![0; 8],
+                pts_ns: 0,
+                keyframe: !std::mem::take(&mut self.0),
+                recovery_anchor: false,
+                recovery_point: false,
+                recovery_close: false,
+                chunk_aligned: false,
+            }))
+        }
+        fn flush(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     /// An encoder whose in-place reset always works.

@@ -3,9 +3,13 @@
 export {
 	type AccessRequestOutcome,
 	type AccessRequestPath,
+	type LocalServer,
+	localServer,
+	reachServer,
 	requestAccess,
 	requestCores,
 	requestEmulators,
+	requestPorts,
 	unreachable,
 } from "./access.js";
 export { type CacheStore, makeCacheStore } from "./cache-store.js";
@@ -25,6 +29,21 @@ export {
 	type ServeUiInstall,
 } from "./downloads.js";
 export * from "./errors.js";
+export {
+	FolderConflict,
+	FolderDenied,
+	type FolderError,
+	FolderFailed,
+	type FolderFs,
+	FolderMissing,
+	type FolderStat,
+	type FolderTree,
+	FolderUnreachable,
+	folderFor,
+	localFolder,
+	networkFolder,
+	type TreeEntry,
+} from "./folders.js";
 export {
 	HostClient,
 	type HostClientService,
@@ -77,6 +96,7 @@ export {
 	type SyncReason,
 	type SyncSettings,
 	type SyncStatus,
+	type WatchDir,
 } from "./sync-engine.js";
 export {
 	deriveConfigJsonSchema,

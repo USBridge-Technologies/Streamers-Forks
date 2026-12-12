@@ -1,8 +1,35 @@
-//! The pyrowave-sys calls both PyroWave encoders make the same way: the status check and the
-//! packetize step that turns an encoded frame into codec packets for [`crate::pyrowave_wire`].
+//! The pyrowave-sys calls both PyroWave encoders make the same way: the status check, the log
+//! forwarding, and the packetize step that turns an encoded frame into codec packets for
+//! [`crate::pyrowave_wire`].
 
 use anyhow::{bail, Result};
 use pyrowave_sys as pw;
+use std::ffi::{c_char, CStr};
+
+/// Send the lines PyroWave and Granite log into `tracing`, target `pyrowave`, for the rest of
+/// the process. Without it pyrowave drops them, and a failed open reports only its result code.
+/// Errors arrive as warnings and warnings as info: the open's own error is the failure.
+pub fn forward_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `on_log` is a function for the life of the process and takes what pyrowave passes.
+    ONCE.call_once(|| unsafe { pw::pyrowave_set_log_callback(Some(on_log)) });
+}
+
+/// # Safety
+/// `msg` is null or a NUL-terminated string alive for the call.
+unsafe extern "C" fn on_log(level: pw::pyrowave_log_level, msg: *const c_char) {
+    if msg.is_null() {
+        return;
+    }
+    // SAFETY: the caller's contract.
+    let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+    let line = text.trim_end();
+    match level {
+        pw::pyrowave_log_level_PYROWAVE_LOG_ERROR => tracing::warn!(target: "pyrowave", "{line}"),
+        pw::pyrowave_log_level_PYROWAVE_LOG_WARN => tracing::info!(target: "pyrowave", "{line}"),
+        _ => tracing::debug!(target: "pyrowave", "{line}"),
+    }
+}
 
 pub fn pw_check(r: pw::pyrowave_result, what: &str) -> Result<()> {
     if r == pw::pyrowave_result_PYROWAVE_SUCCESS {
@@ -44,6 +71,35 @@ pub unsafe fn packetize_into(
     wire_chunk: Option<usize>,
     pq: bool,
 ) -> Result<(Vec<(usize, usize)>, usize)> {
+    let mut out = Packets::default();
+    // SAFETY: the caller's contract.
+    unsafe { packetize_to(enc, bitstream, cap, wire_chunk, pq, &mut out) }?;
+    Ok((out.spans, out.head))
+}
+
+/// One frame's codec packets. Kept by the encoder across frames, so packetizing reuses its
+/// allocations.
+#[derive(Default)]
+pub struct Packets {
+    raw: Vec<pw::pyrowave_packet>,
+    /// `(offset, size)` per packet, into the bitstream.
+    pub spans: Vec<(usize, usize)>,
+    /// How many leading packets are the head ([`crate::pyrowave_wire::HEAD_BANDS`]).
+    pub head: usize,
+}
+
+/// [`packetize_into`], filling `out` in place.
+///
+/// # Safety
+/// `enc` is a live encoder whose last encode has completed.
+pub unsafe fn packetize_to(
+    enc: pw::pyrowave_encoder,
+    bitstream: &mut [u8],
+    cap: usize,
+    wire_chunk: Option<usize>,
+    pq: bool,
+    out: &mut Packets,
+) -> Result<()> {
     if bitstream.len() < cap {
         bail!(
             "pyrowave: {}-byte output under its {cap}-byte cap",
@@ -70,7 +126,9 @@ pub unsafe fn packetize_into(
             bail!("pyrowave: AU exceeds its {cap}-byte buffer ({whole} packets at that boundary)");
         }
     }
-    let mut packets = vec![pw::pyrowave_packet { offset: 0, size: 0 }; n];
+    let packets = &mut out.raw;
+    packets.clear();
+    packets.resize(n, pw::pyrowave_packet { offset: 0, size: 0 });
     let mut out_n: usize = 0;
     // SAFETY: the caller's contract; `packets` holds the `n` entries the encoder asked for and
     // `bitstream` the `cap` bytes it is told about.
@@ -105,10 +163,10 @@ pub unsafe fn packetize_into(
         };
         pw_check(r, "compute_num_critical_packets")?;
     }
-    Ok((
-        packets.iter().map(|p| (p.offset, p.size)).collect(),
-        head.min(packets.len()),
-    ))
+    out.head = head.min(packets.len());
+    out.spans.clear();
+    out.spans.extend(packets.iter().map(|p| (p.offset, p.size)));
+    Ok(())
 }
 
 /// Upstream's CPU decoder as a test oracle for the encoder backends' GPU tests.

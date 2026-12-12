@@ -251,7 +251,7 @@ class RingActions(
     val audioMute: () -> Int,
     val audioMuteLabel: () -> Int?,
     val toggleStreamMute: () -> Unit,
-    /** `[w, h, hz]` as last requested (Android has no live read-back of the negotiated mode). */
+    /** `[w, h, hz]`: the asked-for mode at once, then the host's answer (`nativeVideoSize`). */
     val currentMode: () -> IntArray,
     val requestMode: (Int, Int, Int) -> Unit,
     val scrollInverted: () -> Boolean = { false },
@@ -436,7 +436,7 @@ internal fun spec(slot: SlotId, cfg: OverlayConfig, a: RingActions, ctx: Context
     )
     is SlotId.Host -> {
         val act = a.hostActions().firstOrNull { it.id == slot.actionId }
-        // Three power actions, three glyphs — the same icon on all three made them one button.
+        // Three power actions, three glyphs: one icon on all three would read as one button.
         val icon = when (slot.actionId) {
             "power.sleep" -> Icons.Filled.Bedtime
             "power.reboot" -> Icons.Filled.RestartAlt
@@ -718,10 +718,12 @@ private fun perform(slot: SlotId, state: RingState, cfg: OverlayConfig, actions:
 internal class ShortcutArm(var id: String? = null, var at: Long = 0L)
 
 /**
- * A shortcut fired [action] outside the dial (design §4, D9): the slot's own effect behind the
- * ring's gate. A dimmed slot [tell]s why; a host danger action or End game asks for a second
- * press within [ARM_MS] in the ring's words, and End stream fires at once. A key combination
- * goes down and up by [phase]; Quick actions opens the ring through [openRing].
+ * A shortcut fired [action] outside the dial (design/client-shortcuts.md §4, D9): the slot's own
+ * effect behind the ring's gate. A dimmed slot [tell]s why; a host danger action or End game asks
+ * for a second press within [ARM_MS] in the ring's words. End stream fires at once from a
+ * shortcut, whose press is deliberate, and asks too where [confirmEndStream] says a stray tap
+ * could reach it: the key row. A key combination goes down and up by [phase]; Quick actions
+ * opens the ring through [openRing].
  */
 internal fun fireShortcut(
     action: Shortcuts.Action,
@@ -733,6 +735,7 @@ internal fun fireShortcut(
     ctx: Context,
     arm: ShortcutArm,
     openRing: () -> Unit,
+    confirmEndStream: Boolean = false,
     tell: (String) -> Unit,
 ) {
     val slot = when (action) {
@@ -756,7 +759,8 @@ internal fun fireShortcut(
     }
     if (phase == Shortcuts.Phase.UP) return
     val now = SystemClock.uptimeMillis()
-    if (s.armed && slot != SlotId.EndStream && (arm.id != s.id || now - arm.at > ARM_MS)) {
+    val asks = s.armed && (confirmEndStream || slot != SlotId.EndStream)
+    if (asks && (arm.id != s.id || now - arm.at > ARM_MS)) {
         arm.id = s.id
         arm.at = now
         tell(confirmText(ctx, slot, s.label))
@@ -773,7 +777,7 @@ internal fun fireShortcut(
 private fun confirmText(ctx: Context, slot: SlotId, label: String): String {
     val message = when {
         slot == SlotId.EndStream -> R.string.ring_end_stream_confirm
-        slot == SlotId.EndGame -> R.string.ring_end_game_confirm
+        slot == SlotId.EndGame -> R.string.lib_end_game_armed
         slot is SlotId.Host && slot.actionId == "power.sleep" -> R.string.ring_host_sleep_confirm
         slot is SlotId.Host && slot.actionId == "power.reboot" -> R.string.ring_host_reboot_confirm
         slot is SlotId.Host && slot.actionId == "power.shutdown" -> R.string.ring_host_shutdown_confirm
@@ -878,8 +882,8 @@ private fun Modifier.slotDrag(
                 o[k] = o[target]
                 o[target] = t
             }
-            // Past the spring's settle: a reset while the discs still move jumped them the
-            // last few pixels as the contents swapped.
+            // Past the spring's settle: a reset while the discs still move would jump them the
+            // last few pixels as the contents swap.
             scope.launch {
                 delay(650)
                 edit.swapping = false
@@ -899,7 +903,7 @@ private fun SendTextDialog(onDismiss: () -> Unit, onSend: (String) -> Unit) {
     var text by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.android_send_text_title)) },
+        title = { Text(stringResource(R.string.ring_send_text)) },
         text = { OutlinedTextField(text, { text = it }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
         confirmButton = { TextButton(onClick = { onSend(text) }) { Text(stringResource(R.string.common_send)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
@@ -961,8 +965,8 @@ private fun RingButton(
 
 /**
  * A chord as a stacked keycap: modifiers small on top, the key large under them — one legend
- * line ran past the disc's edge. [chip] is `chordChip`'s text. The editor previews a chord with
- * this same composable.
+ * line would run past the disc's edge. [chip] is `chordChip`'s text. The editor previews a
+ * chord with this same composable.
  */
 @Composable
 internal fun ChordKeycap(chip: String, tint: Color, size: androidx.compose.ui.unit.Dp) {

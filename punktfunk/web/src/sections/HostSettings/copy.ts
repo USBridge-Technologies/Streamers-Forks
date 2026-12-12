@@ -267,6 +267,10 @@ export const SETTING_COPY: Record<string, Copy> = {
 		label: m.setting_mdns,
 		hint: m.setting_mdns_hint,
 	},
+	ipv6: {
+		label: m.setting_ipv6,
+		hint: m.setting_ipv6_hint,
+	},
 	idle_timeout_ms: {
 		label: m.setting_idle_timeout_ms,
 		hint: m.setting_idle_timeout_ms_hint,
@@ -278,6 +282,10 @@ export const SETTING_COPY: Record<string, Copy> = {
 	update_apply: {
 		label: m.setting_update_apply,
 		hint: m.setting_update_apply_hint,
+	},
+	seat_limit: {
+		label: m.setting_seat_limit,
+		hint: m.setting_seat_limit_hint,
 	},
 	steam_prewarm: {
 		label: m.setting_steam_prewarm,

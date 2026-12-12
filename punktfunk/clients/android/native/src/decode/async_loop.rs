@@ -4,13 +4,13 @@ use ndk::media::media_codec::{AsyncNotifyCallback, MediaCodec, MediaCodecDirecti
 use ndk::native_window::NativeWindow;
 use pf_bitstream::av1::conceal::Av1Concealer;
 use pf_bitstream::h265::conceal::{Concealment, H265Concealer};
-use pf_bitstream::h265::poc_widen::PocWidener;
+use pf_bitstream::h265::poc_widen::{vcl_nals, PocWidener};
 use punktfunk_core::client::{Decoded, NativeClient};
 use punktfunk_core::error::PunktfunkError;
 use punktfunk_core::reanchor::{self, AnchorEvidence, DecoderClass, LocalRecovery};
 use punktfunk_core::session::Frame;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -19,9 +19,10 @@ use super::display::{
     install_render_callback, layer_dataspace, release_render_callback, DisplayTracker,
 };
 use super::latency::{note_decoded_pts, note_received_frame, now_realtime_ns};
+use super::realtek;
 use super::setup::{
-    boost_hot_threads, boost_thread_priority, create_codec, hdr_static, low_latency_format,
-    try_set_frame_rate,
+    boost_hot_threads, boost_thread_priority, create_codec, hdr_static, keyless_box,
+    low_latency_format, try_set_frame_rate,
 };
 use super::sink::{self, asc_backend_selected, AscSink, PresentMeter, Sink};
 use super::surface_control::{Layer, PresentComplete};
@@ -29,9 +30,10 @@ use super::vsync::{VsyncClock, VsyncShared};
 use super::{Backstops, DecodeOptions, IN_FLIGHT_CAP};
 use crate::au_intake::{Delivery, Intake};
 use crate::bring_up::{bring_up_rungs, ladder_label, Rung};
-use crate::codec_format::{codec_mime, take_by_pts, take_flags};
-use crate::feed_rules::{colour_after, render_after, Cause, Piece, Spoiled};
+use crate::codec_format::{codec_mime, has_spare_capacity, is_realtek, take_by_pts, take_flags};
+use crate::feed_rules::{colour_after, one_slice, render_after, Cause, Piece, Sliced, Spoiled};
 use crate::feed_step::{Feed, Handoff, Step, OVERSIZE_RUN};
+use crate::hold::{Tail, Trial};
 use crate::input_stall::{
     rung_after_failure, InputStall, OutputSilence, RungFloor, INPUT_STALL_PATIENCE, SETTLED_FRAMES,
 };
@@ -324,7 +326,7 @@ pub(super) fn run_async(
                         stepped_down: false,
                     } => {}
                 }
-                // Moonlight saw MediaTek HEVC decoders hang right after an RFI (GE8xxx GPUs).
+                // MediaTek HEVC decoders on GE8100/8300/8320 GPUs are reported to hang under RFI.
                 // The 5 s window is a reading aid for the report, not a verdict.
                 rebuilds += 1;
                 let gap_age_ms = match last_gap_ns.load(Ordering::Relaxed) {
@@ -360,7 +362,8 @@ pub(super) fn run_async(
 /// presented leaves its own layer there. `last_gap_ns`: where the feeder stamps each loss gap,
 /// for the rebuild log. `floor`: the ladder rung bring-up starts at. `memory`: told of every
 /// presented frame, so a settled floor is written mid-run. `carry`: the first frame of a new
-/// format, which ended the last run and is fed first.
+/// format, which ended the last run and is fed first. `stats` learns of each decoder output and
+/// of a bring-up with no codec ([`crate::stats::VideoStats::no_picture`]).
 #[allow(clippy::too_many_arguments)]
 fn run_codec(
     client: &Arc<NativeClient>,
@@ -387,23 +390,27 @@ fn run_codec(
         backend,
     }) = bring_up(client, window, opts, &ev_tx, stats, floor)
     else {
+        // Only a first codec's refusal says the size: a rebuild's can be the hung codec still
+        // holding the decoder hardware ([`no_codec`]).
+        if !rebuilt {
+            stats.note_refused(client.mode());
+        }
         return no_codec(rebuilt, shutdown);
     };
     // ASC votes the rate on its own layer instead (the SurfaceView window shows nothing there).
+    // The exact rate: a display that offers 59.94 Hz beside 60 Hz takes the one the stream runs at.
+    let source_hz = mode.millihz() as f32 / 1000.0;
     if asc.is_none()
         && mode.refresh_hz > 0
-        && !try_set_frame_rate(window, mode.refresh_hz as f32, opts.force_rate_switch())
+        && !try_set_frame_rate(window, source_hz, opts.force_rate_switch())
     {
-        log::debug!(
-            "decode: set_frame_rate({} Hz) unavailable/declined (non-fatal)",
-            mode.refresh_hz
-        );
+        log::debug!("decode: set_frame_rate({source_hz} Hz) unavailable/declined (non-fatal)");
     }
 
     // Skew-corrected latency stats (spec: design/stats-unification.md). Receipt stamps (keyed by the
     // pts we queue) live in a shared map: the feeder writes them at receipt, this loop pairs decoded
-    // output back to them. Behind a `Mutex` since two threads touch it — only ever locked while the
-    // HUD is visible.
+    // output back to them. Behind a `Mutex` since two threads touch it; the feeder writes it only
+    // while the HUD is visible or ABR measures decode.
     let clock_offset = client.clock_offset_shared();
     let video_e2e = client.video_e2e_shared();
     let measure_decode = client.wants_decode_latency();
@@ -428,7 +435,7 @@ fn run_codec(
     let sink = sink::select(
         asc,
         opts,
-        mode.refresh_hz,
+        mode.millihz(),
         window,
         &client.video_format().color,
     );
@@ -473,6 +480,17 @@ fn run_codec(
         &ctx.codec.name().unwrap_or_default(),
         class == Some(DecoderClass::Strict),
     );
+    state.trial = hold_trial(
+        client.video_format().codec,
+        &ctx.codec.name().unwrap_or_default(),
+    );
+    state.one_slice = crate::codec_format::one_slice_only(
+        client.video_format().codec,
+        &ctx.codec.name().unwrap_or_default(),
+    );
+    // Said for each decoder: the host may move the session to a codec whose decoder heals.
+    client.set_wave_heals(!state.one_slice);
+    state.pixel_rate = opts.pixel_rate;
     if await_keyframe {
         client.recovery_lost();
     }
@@ -505,6 +523,7 @@ fn run_codec(
     // when the pump, audio and feeder threads have registered their tids too.
     client.register_hot_thread();
 
+    let mut completes = Vec::new();
     while !shutdown.load(Ordering::Relaxed)
         && !state.fatal
         && !state.wedged
@@ -520,7 +539,10 @@ fn run_codec(
         let work_t0 = Instant::now();
         // Coalesce every event already queued into this one work pass — correct newest-only
         // presentation across a decode burst, and batched feeding.
-        let mut pass = Pass::default();
+        let mut pass = Pass {
+            present_completes: std::mem::take(&mut completes),
+            ..Pass::default()
+        };
         for ev in ev0
             .into_iter()
             .chain(std::iter::from_fn(|| ev_rx.try_recv().ok()))
@@ -529,6 +551,9 @@ fn run_codec(
             state.dispatch(client, ev, &mut pass);
         }
         let had_output = !state.ready.is_empty();
+        if let Some(pts_us) = state.ready.iter().map(|o| o.pts_us).max() {
+            stats.note_output(client.mode(), pts_us);
+        }
         let rendered_before = state.rendered;
         state.apply(&ctx, &mut pass);
         state.pump(&ctx, aux.clock(), pass.lost);
@@ -542,10 +567,22 @@ fn run_codec(
             }
         }
         state.housekeeping(&ctx, had_output, &pass);
+        // Only the completion list's capacity carries over: `apply` ran each one.
+        completes = pass.present_completes;
+        completes.clear();
+    }
+    // A decoder that hung or failed under a tail does not get that tail again.
+    let tail = state.trial.tail();
+    if (state.wedged || state.fatal) && tail != Tail::None {
+        log::warn!(
+            "decode: the run ended under a {} tail — not fed again",
+            tail.label()
+        );
+        TAILS_BLOCKED.fetch_or(tail.bit(), Ordering::Relaxed);
     }
     let end = teardown(state, ctx, aux, render_cb, feeder, shutdown, stale);
     // The codec and its feeder are gone, so nothing reports: with the freeze left up, core
-    // would ask for a keyframe every half second of a rebuild or a keep-alive drain.
+    // would re-ask for a keyframe every `REANCHOR_FREEZE_MAX` through a rebuild or a drain.
     client.recovery_reset();
     end
 }
@@ -612,6 +649,7 @@ struct LoopAux {
     /// The clock's tick sender, taken when it starts; `None` from the outset without a presenter.
     vsync_tx: Option<mpsc::Sender<DecodeEvent>>,
     panel_hz: i32,
+    grid: crate::vsync_grid::GridFacts,
     hint: Option<crate::adpf::HintSession>,
     hint_tried: bool,
     refresh_hz: u32,
@@ -631,6 +669,7 @@ impl LoopAux {
             vsync: None,
             vsync_tx,
             panel_hz: opts.panel_hz,
+            grid: opts.grid,
             hint: None,
             hint_tried: false,
             refresh_hz,
@@ -658,6 +697,7 @@ impl LoopAux {
             if let Some(tx) = self.vsync_tx.take() {
                 self.vsync = VsyncClock::start(
                     self.panel_hz,
+                    self.grid,
                     Box::new(move || {
                         let _ = tx.send(DecodeEvent::Vsync);
                     }),
@@ -743,13 +783,16 @@ fn teardown(
 }
 
 /// The bring-up ladder for this stream ([`bring_up_rungs`]), with the backend pick
-/// ([`asc_backend_selected`]) and the layer's colour tag it follows. The tag is `None` on
-/// Android 10 and 11 for a studio-range session, which then presents through the SurfaceView
-/// (its decoder tags its own buffers).
+/// ([`asc_backend_selected`]) and the layer's colour tag it follows. Below Android 12 the tag
+/// is `None` for any colour but sRGB and full-range PQ ([`layer_dataspace`]), and that session
+/// presents through the SurfaceView (its decoder tags its own buffers). A box that decodes this
+/// codec without low-latency keys ([`keyless_box`]) gets a ladder with none.
 fn ladder_for(client: &NativeClient, opts: &DecodeOptions) -> (Vec<Rung>, bool, Option<i32>) {
-    let dataspace = layer_dataspace(&client.video_format().color, crate::sys::sdk_int());
+    let format = client.video_format();
+    let dataspace = layer_dataspace(&format.color, crate::sys::sdk_int());
     let selected = asc_backend_selected(opts.chromeos);
-    let rungs = bring_up_rungs(selected && dataspace.is_some(), opts.low_latency_mode);
+    let keys = (!keyless_box(format.codec)).then_some(opts.low_latency_mode);
+    let rungs = bring_up_rungs(selected && dataspace.is_some(), keys);
     (rungs, selected, dataspace)
 }
 
@@ -814,8 +857,10 @@ fn bring_up(
     }
     // The ladder is never empty; the sysprop can shorten it under a floor already raised.
     let floor = floor.min(rungs.len() - 1);
-    for (rung, &(backend, keys)) in rungs.iter().enumerate().skip(floor) {
-        if rung > floor {
+    let mut rung = floor;
+    let mut refused = false;
+    while let Some(&(backend, keys)) = rungs.get(rung) {
+        if std::mem::take(&mut refused) {
             log::warn!(
                 "decode: decoder refused that configuration — retrying through {} with {}",
                 backend_label(backend),
@@ -840,7 +885,34 @@ fn bring_up(
         if !install_async_callbacks(&mut codec, ev_tx) {
             return None; // the platform refused async mode outright — no rung changes that
         }
-        let format = low_latency_format(mime, &mode, &codec_name, keys, hdr_static.as_ref());
+        // Realtek's low-delay key rides the aggressive keys where the framework reads it. A
+        // refusal with it costs the key, not the rung.
+        let low_delay = keys == Some(true) && realtek::low_delay(&codec_name);
+        if rung == floor && is_realtek(&codec_name) {
+            log::info!(
+                "decode: Realtek low-delay — {}; key {}",
+                realtek::describe(),
+                if low_delay { "set" } else { "not set" }
+            );
+        }
+        let mut refuse = |what: &str, e: &dyn std::fmt::Display| {
+            log::error!("decode: {what} failed: {e}");
+            refused = true;
+            if low_delay {
+                log::warn!("decode: that was with Realtek's low-delay key — once more without");
+                realtek::refuse();
+            } else {
+                rung += 1;
+            }
+        };
+        let format = low_latency_format(
+            mime,
+            &mode,
+            &codec_name,
+            keys,
+            hdr_static.as_ref(),
+            low_delay,
+        );
         // The present backend. ASurfaceControl (default) drives its own `AImageReader` output
         // surface + compositor layer, scheduling against the panel's real present clock; the
         // SurfaceView presenter covers API < 29, ChromeOS, an ASC init failure, the sysprop, or a
@@ -858,7 +930,7 @@ fn bring_up(
                 opts.layers.clone(),
                 opts.panel_hz,
                 dataspace.unwrap_or(0), // `Some` whenever `asc_wanted`
-                mode.refresh_hz,
+                mode.millihz(),
                 priority,
                 overlay,
                 opts.force_rate_switch(),
@@ -876,11 +948,11 @@ fn bring_up(
             Some(configure_window),
             MediaCodecDirection::Decoder,
         ) {
-            log::error!("decode: configure failed: {e}");
+            refuse("configure", &e);
             continue;
         }
         if let Err(e) = codec.start() {
-            log::error!("decode: start failed: {e}");
+            refuse("start", &e);
             continue;
         }
         // `asc.as_ref().and(backend)`, not `backend`: an ASC rung whose backend failed to
@@ -892,6 +964,13 @@ fn bring_up(
             mode.height,
             keys_label(keys)
         );
+        // A configured format lists the vendor keys the decoder declares, with their values.
+        log::info!("decode: input format: {}", codec.input_format());
+        if is_realtek(&codec_name) {
+            for line in realtek::census() {
+                log::info!("decode: Realtek census — {line}");
+            }
+        }
         let backends: Vec<Option<bool>> = rungs.iter().map(|r| r.0).collect();
         let lower_rung = rung_after_failure(&backends, rung, asc.is_some());
         return Some(Started {
@@ -904,7 +983,7 @@ fn bring_up(
     }
     // Every rung refused. Say so loudly and in the shape the next reporter can act on: the
     // session stays up (audio/input/library all still work), so without this line the only
-    // symptom is a black screen and a keyframe request every 2 s that blames the network.
+    // symptom is a black screen.
     log::error!(
         "decode: the {mime} decoder refused EVERY configuration — this session has no video. \
          Audio and input keep working, so the stream will look alive while the screen stays \
@@ -915,9 +994,9 @@ fn bring_up(
     None
 }
 
-/// The ADPF hint session, created on the first presented frame. The pump/audio priority boost is
-/// part of the experimental low-latency stack; the session itself predates it and always runs
-/// (max-performance bias gated inside).
+/// The ADPF hint session, created on the first presented frame. It runs whenever ADPF exists
+/// (API 33+); `low_latency_mode` adds the hot-thread priority boost and the session's
+/// performance bias ([`crate::adpf::HintSession::create`]).
 pub(crate) fn start_hint(
     client: &NativeClient,
     refresh_hz: u32,
@@ -1008,6 +1087,17 @@ struct State {
     /// Points a fed AU's lost reference at a held picture ([`concealer`]). `None` on other
     /// decoders.
     conceal: Option<Concealer>,
+    /// A picture in several slices never reaches this decoder
+    /// ([`crate::codec_format::one_slice_only`]). `sliced`: the last AU was such a one
+    /// ([`one_slice`]).
+    one_slice: bool,
+    sliced: bool,
+    /// The tail each whole AU is fed with, and the trial that picks it ([`hold_trial`]).
+    trial: Trial,
+    /// The most pixels a second the decoder declares ([`DecodeOptions::pixel_rate`]).
+    pixel_rate: u64,
+    /// When the last output's AU entered the codec: the gap between AUs, for the trial.
+    last_queued: Option<i128>,
     /// The codec's input side: the slots it offered, the parked deliveries, the open AU.
     inputs: Feed,
     ready: Vec<OutputReady>,
@@ -1016,7 +1106,7 @@ struct State {
     discarded: u64,
     /// AUs larger than the codec input buffer, dropped whole (see `feed`).
     oversized_dropped: u64,
-    /// pts → realtime ns at the AU's LAST piece entering the codec — the P3 decode-split ledger
+    /// pts → realtime ns at the AU's LAST piece entering the codec — the decode-split ledger
     /// (`feed` = received→queued, `codec` = queued→decoded). Always on; consumed by `present`.
     queued_stamps: VecDeque<(u64, i128)>,
     /// Core's freeze arm count at the last cadence re-anchor ([`NativeClient::recovery_arms`]).
@@ -1058,6 +1148,8 @@ struct State {
 struct DecodeTally {
     since: Instant,
     out: u64,
+    /// Outputs that came out after the next AU was fed: a decoder waiting on it holds them all.
+    held: u64,
     slots: u64,
     /// The fed and withheld totals at `since`.
     fed: u64,
@@ -1069,6 +1161,7 @@ impl DecodeTally {
         DecodeTally {
             since: Instant::now(),
             out: 0,
+            held: 0,
             slots: 0,
             fed: 0,
             withheld: 0,
@@ -1086,8 +1179,10 @@ impl DecodeTally {
         if fed_now > 0 || self.out > 0 || self.slots > 0 {
             log::info!(
                 target: "pf.decode",
-                "fed={fed_now} out={} slots={} parked={parked} withheld={} rung={} backend={}",
+                "fed={fed_now} out={} held={} slots={} parked={parked} withheld={} rung={} \
+                 backend={}",
                 self.out,
+                self.held,
                 self.slots,
                 withheld - self.withheld,
                 ctx.rung,
@@ -1097,6 +1192,7 @@ impl DecodeTally {
         *self = DecodeTally {
             since: now,
             out: 0,
+            held: 0,
             slots: 0,
             fed,
             withheld,
@@ -1104,10 +1200,10 @@ impl DecodeTally {
     }
 }
 
-/// The receiver rule's decoder class for this session ([`Intake`]): AV1 only, strict on the
-/// Tensor G5 and Realtek decoders, lenient on the rest. Realtek's hangs on the first wave frame
-/// after a loss. `debug.punktfunk.au_admission` = `strict` /
-/// `lenient` / `off` overrides the pick.
+/// The receiver rule's decoder class for this session ([`Intake`]): AV1 only, strict on
+/// `c2.google.av1.decoder` (every Tensor) and Realtek's, lenient on the rest. Realtek's hangs on
+/// the first wave frame after a loss. `debug.punktfunk.au_admission` = `strict` / `lenient` /
+/// `off` overrides the pick.
 fn admission(codec: u8, decoder: &str) -> Option<DecoderClass> {
     if codec != punktfunk_core::quic::CODEC_AV1 {
         return None;
@@ -1127,6 +1223,27 @@ fn admission(codec: u8, decoder: &str) -> Option<DecoderClass> {
     };
     log::info!("decode: AV1 AU admission {class:?} for {decoder}");
     Some(class)
+}
+
+/// Tails a decoder hung or failed under in this process ([`Tail::bit`]).
+static TAILS_BLOCKED: AtomicU8 = AtomicU8::new(0);
+
+/// The tail for this run. `debug.punktfunk.au_tail` = `off` / `fill` / `aud` names it; `trial`
+/// reads the delimiter on any decoder. Unset, a Realtek decoder gets the delimiter on H.264 and
+/// HEVC, read once against none: it returns each picture when the next AU is fed. The
+/// `pf.decode` line's `held` counts the outputs that waited either way.
+fn hold_trial(codec: u8, decoder: &str) -> Trial {
+    let prop = sysprop(c"debug.punktfunk.au_tail");
+    if let Some(tail) = prop.as_deref().and_then(Tail::named) {
+        log::info!("decode: each AU is fed with tail {}", tail.label());
+        return Trial::fixed(tail);
+    }
+    let tails = !Tail::Aud.bytes(codec).is_empty();
+    if tails && (prop.as_deref() == Some("trial") || is_realtek(decoder)) {
+        log::info!("decode: hold trial on {decoder}");
+        return Trial::new(TAILS_BLOCKED.load(Ordering::Relaxed));
+    }
+    Trial::fixed(Tail::None)
 }
 
 /// The POC widener for this session: HEVC on an Amlogic decoder, which loses a long-term
@@ -1227,6 +1344,11 @@ impl State {
             sink,
             widen: None,
             conceal: None,
+            one_slice: false,
+            sliced: false,
+            trial: Trial::fixed(Tail::None),
+            pixel_rate: 0,
+            last_queued: None,
             inputs: Feed::default(),
             ready: Vec::new(),
             fed: 0,
@@ -1360,6 +1482,7 @@ impl State {
             self.sink.on_vsync(ctx);
         }
         if pass.fmt_dirty {
+            log::info!("decode: output format: {}", ctx.codec.output_format());
             // Only the ASurfaceControl sink crops; the SurfaceView shows what the codec hands it.
             let picture =
                 super::display::picture_size(&ctx.codec).map(|(w, h)| match self.av1_render {
@@ -1369,6 +1492,18 @@ impl State {
             if let Some((w, h)) = picture {
                 ctx.decoded_size
                     .store(crate::session::pack_surface_size(w, h), Ordering::Relaxed);
+                // The picture is the size the host encodes, which a mirror's asked mode is not.
+                let spare = has_spare_capacity(
+                    &ctx.codec.name().unwrap_or_default(),
+                    self.pixel_rate,
+                    (w.max(0) as u32, h.max(0) as u32),
+                    ctx.client.mode().refresh_hz,
+                );
+                log::info!(
+                    "decode: {w}x{h} against {} declared pixels a second — spare capacity: {spare}",
+                    self.pixel_rate
+                );
+                ctx.client.report_decoder_spare(spare);
             }
             self.sink
                 .on_format_changed(ctx, picture, self.stream_colour);
@@ -1435,6 +1570,29 @@ impl State {
                 self.inputs.no_buffer(idx, frame);
                 break;
             };
+            if self.one_slice && frame.part.is_none() {
+                let first = !self.sliced;
+                match one_slice(&mut self.sliced, vcl_nals(&frame.data), piece.keyframe) {
+                    Sliced::Drop => {
+                        if first {
+                            log::info!(
+                                "decode: frame {} has several slices, which {} cannot take — \
+                                 dropping them, a keyframe is asked for behind them",
+                                frame.frame_index,
+                                codec.name().unwrap_or_default()
+                            );
+                        }
+                        let _ = self.inputs.spoil(idx, &piece, Cause::Unrecoverable);
+                        self.loss_open = true;
+                        pass.lost = true;
+                        continue;
+                    }
+                    Sliced::AskAndFeed => {
+                        let _ = ctx.client.request_keyframe();
+                    }
+                    Sliced::Feed => {}
+                }
+            }
             // The concealer, then the widener, see exactly what the codec is fed, in feed order.
             let mut concealed = None;
             if frame.part.is_some() && self.conceal.take().is_some() {
@@ -1481,12 +1639,22 @@ impl State {
                 self.spoil(ctx, pass, idx, &piece, Cause::Oversize);
                 continue;
             }
-            let n = au.len();
+            let mut n = au.len();
             // SAFETY: `au` (wire AU) and `dst` (codec input buffer) are distinct allocations, both
             // valid for `n` bytes; `MaybeUninit<u8>` is layout-identical to `u8`, so this
             // initializes dst[..n].
             unsafe {
                 std::ptr::copy_nonoverlapping(au.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
+            }
+            // The tail follows a whole AU only, where the buffer has room for it.
+            if frame.part.is_none() {
+                let tail = self.trial.tail().bytes(ctx.client.video_format().codec);
+                if let Some(room) = dst.get_mut(n..n + tail.len()) {
+                    for (d, &b) in room.iter_mut().zip(tail) {
+                        d.write(b);
+                    }
+                    n += tail.len();
+                }
             }
             let flags = if piece.last {
                 0
@@ -1564,7 +1732,7 @@ impl State {
         }
         self.unclean |= self.loss_open;
         // `fed` counts ACCESS UNITS toward the HUD's fed/decoded balance, so the closing piece
-        // (or a whole AU) bumps it. The queued stamp marks the same instant: the P3 decode split
+        // (or a whole AU) bumps it. The queued stamp marks the same instant: the decode split
         // measures `codec` from here, so a slice-progressive head start shows as codec-pure shrink.
         if piece.last {
             self.fed += 1;
@@ -1578,7 +1746,7 @@ impl State {
     }
 
     /// Pair each ready output's decode stage: the ABR decode signal + the HUD histogram consume
-    /// the receipt map; the P3 split's codec-pure half needs only the queued stamp, so it records
+    /// the receipt map; the split's codec-pure half needs only the queued stamp, so it records
     /// even with both off (that keeps the 1 Hz pf.present line HUD-off readable). Every sink's
     /// line drains the split from `ctx.meter`.
     fn note_decode_stage(&mut self, ctx: &Ctx) {
@@ -1602,7 +1770,32 @@ impl State {
                 None
             };
             let queued = take_by_pts(&mut self.queued_stamps, o.pts_us);
+            // Held: the AU after this picture's was already in the codec when it came out.
+            let next = self.queued_stamps.front().map(|&(_, q)| q);
+            let held = next.is_some_and(|q| q <= o.decoded_ns);
+            self.tally.held += u64::from(held);
             let codec_us = queued.map(|q| ((o.decoded_ns - q).max(0) / 1000) as u64);
+            let gap_us = match (queued, std::mem::replace(&mut self.last_queued, queued)) {
+                (Some(q), Some(last)) => Some(((q - last).max(0) / 1000) as u64),
+                _ => None,
+            };
+            if let Some(r) = codec_us
+                .zip(gap_us)
+                .and_then(|(c, g)| self.trial.note(c, g))
+            {
+                log::info!(
+                    "decode: hold trial — tail {}: codec {:.1} ms with, {:.1} ms without, AUs \
+                     {:.1} ms apart; tail {} from here",
+                    r.tail.label(),
+                    r.with_us as f64 / 1000.0,
+                    r.without_us as f64 / 1000.0,
+                    r.gap_us as f64 / 1000.0,
+                    r.next.label(),
+                );
+                // The reading fed its blocks two ways: the delay the cadence loop measured
+                // across them is neither's.
+                self.sink.reset_cadence();
+            }
             let feed_us = match (queued, received_ns) {
                 (Some(q), Some(r)) => Some(((q - r).max(0) / 1000) as u64),
                 _ => None,
@@ -1623,9 +1816,8 @@ impl State {
             return;
         }
         self.note_decode_stage(ctx);
-        let ready = std::mem::take(&mut self.ready);
         let flags = &mut self.recovery_flags;
-        let routed = self.sink.on_outputs(ctx, ready, &mut |pts_us| {
+        let routed = self.sink.on_outputs(ctx, &mut self.ready, &mut |pts_us| {
             shows(&ctx.client, take_flags(flags, pts_us))
         });
         self.rendered += routed.rendered;
@@ -1789,10 +1981,10 @@ impl Feeder {
 
 /// The `pf-decode-feed` thread: block on the connector for the next access unit so the async loop
 /// never has to. Drops what core refuses, and what passes the loop's backlog ([`Handoff`]), a
-/// loss the next AU sent carries; stamps `last_gap_ns` on a loss gap, stamps receipt for the
-/// decode stage (the connector already noted it for the overlay), then hands the AU to the loop
-/// via the event channel. Registers with ADPF: a stall here is a late frame. Exits when
-/// `shutdown` is set, the session closes, or the loop's receiver is gone.
+/// loss the next AU sent carries; stamps each arrival's stream mode in `stats`, `last_gap_ns` on
+/// a loss gap, receipt for the decode stage (the connector already noted it for the overlay), then
+/// hands the AU to the loop via the event channel. Registers with ADPF: a stall here is a late
+/// frame. Exits when `shutdown` is set, the session closes, or the loop's receiver is gone.
 #[allow(clippy::too_many_arguments)]
 fn feeder_loop(
     client: Arc<NativeClient>,
@@ -1809,6 +2001,7 @@ fn feeder_loop(
     while !shutdown.load(Ordering::Relaxed) {
         match client.next_frame(Duration::from_millis(5)) {
             Ok(frame) => {
+                stats.note_au(client.mode(), frame.pts_ns / 1000);
                 // Reported here so core asks for a lost range the moment it shows. Parts repeat
                 // their AU's index: once, on the first. A refused straggler would rewind the
                 // decoder's references; it never reaches the loop and is no loss.

@@ -202,7 +202,7 @@ pub(crate) fn prepare_serve(args: ServeArgs) -> Result<(mgmt::Options, native::N
     if opts.token.is_none() {
         opts.token = Some(crate::mgmt_token::load_or_generate()?);
     }
-    // Installs before this build granted every local account read on the config tree.
+    // An older install may still grant every local account read on the config tree; this strips it.
     #[cfg(windows)]
     crate::plugins::converge_config_dir_acls();
     // The tray's bearer. Not fatal: the tray then shows the host as running without detail.
@@ -258,9 +258,10 @@ pub(crate) fn prepare_serve(args: ServeArgs) -> Result<(mgmt::Options, native::N
             crate::plugins::recheck_runner_roots();
         }
         crate::plugins::converge_runner_roots();
-        // A launcher installed after the host started brings a declared folder with no ACE, and
-        // a recorded ACE can go from its folder; this puts either right within a minute.
-        #[cfg(windows)]
+        // A launcher installed after the runner started brings a declared folder the runner
+        // can't reach yet, and on Windows a recorded ACE can go from its folder; this puts
+        // either right within a minute.
+        #[cfg(any(windows, target_os = "linux"))]
         let _ = std::thread::Builder::new()
             .name("plugin-roots".into())
             .spawn(|| loop {
@@ -295,6 +296,10 @@ pub(crate) fn prepare_serve(args: ServeArgs) -> Result<(mgmt::Options, native::N
     let role = pf_paths::seat::role();
     let gamestream =
         pf_host_config::config().gamestream && !role.is_door() && !role.follows_contract();
+    // One host per box keeps the managed emulators current: the one that installs them.
+    if !role.is_door() && !role.follows_contract() {
+        crate::emulators::keep_updated();
+    }
     let native = native::NativeServe {
         webtransport_bind: browser_bind(
             role,

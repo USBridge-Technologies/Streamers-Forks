@@ -12,7 +12,7 @@
 //!
 //! Evidence: `design/display-management.md`. Tests cover preset expansion,
 //! [`DisplayPolicy::effective`], and [`KeepAlive`] linger. The store follows
-//! `gpu.rs`: private dir, temp-write + atomic rename, in-memory rollback
+//! `pf_gpu::GpuPrefStore`: private dir, temp-write + atomic rename, in-memory rollback
 //! on a failed write.
 
 use std::collections::BTreeMap;
@@ -89,9 +89,8 @@ fn resolve_linger(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Topology {
-    /// Resolved at acquire ([`super::effective_topology`]): exclusive on
-    /// Windows and auto-detected Linux desktop; extend under an explicit
-    /// `PUNKTFUNK_COMPOSITOR` pin.
+    /// Resolved at acquire ([`super::resolve_topology`]): exclusive, or extend under an
+    /// explicit `PUNKTFUNK_COMPOSITOR` pin.
     #[default]
     Auto,
     /// Add the virtual display(s); leave physical outputs alone.
@@ -132,8 +131,8 @@ pub enum Identity {
     PerClientMode,
 }
 
-/// Arrangement in desktop space. Computed only in `layout::arrange`:
-/// `/display/state` and (Linux, KWin only) position apply both consume it.
+/// Arrangement in desktop space. On Linux the registry's pass places each display and
+/// `/display/state` reads where it put them; the Windows manager applies `layout::arrange`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum LayoutMode {
@@ -172,10 +171,11 @@ pub struct Layout {
 pub enum GameSession {
     /// Launch rides the box's current session (managed Steam, bare spawn,
     /// or the live desktop on KWin/Mutter/wlroots).
-    #[default]
     Auto,
     /// Own headless gamescope at the client's mode, game only. Degrades to
-    /// `auto` when gamescope is missing.
+    /// `auto` when gamescope is missing. The default: KWin 6.8 and Mutter 51 virtual
+    /// outputs carry no HDR; the patched gamescope does.
+    #[default]
     Dedicated,
 }
 
@@ -312,7 +312,7 @@ pub struct DisplayPolicy {
     #[serde(default = "default_max_displays")]
     pub max_displays: u32,
     /// Game-launch routing. Orthogonal to `preset`; `#[serde(default)]` is
-    /// `Auto` so older `display-settings.json` files stay untouched.
+    /// `Dedicated`. A saved file always names its value and keeps it.
     #[serde(default)]
     pub game_session: GameSession,
     /// Default for a launch whose library entry names no `on_window.workspace`.
@@ -362,7 +362,7 @@ pub struct DisplayPolicy {
     /// a dual-boot box keeps its fingerprint and changes its IP).
     ///
     /// Written only through `/display/clients/{fp}`; the host-wide PUT refuses
-    /// a `clients` key outright, so a stale console cannot round-trip the
+    /// a non-empty `clients` key, so a stale console cannot round-trip the
     /// whole map back over a change it never saw.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clients: BTreeMap<String, ClientOverlay>,
@@ -402,12 +402,13 @@ pub struct ClientOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(deprecated)]
     pub capture_monitor: Option<String>,
-    /// Scale this device's screen is created at, when the desktop has not already
-    /// remembered one for it (`display-management.md` §5.4). Mutter mints a fresh EDID
-    /// serial per session, so its own `monitors.xml` never rematches — without this the
-    /// operator re-sets the scale on every connect.
+    /// Scale this device's first screen starts at, on Mutter and niri. A further screen gets
+    /// none. On Mutter a scale set in the desktop for that screen wins over this one: Mutter
+    /// mints a fresh EDID serial per session, so the host remembers that scale where Mutter's
+    /// `monitors.xml` can't. On niri this one wins over a scale from niri's config. Other
+    /// desktops do not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
+    scale: Option<f64>,
     /// Largest mode this device is granted, `WIDTHxHEIGHT@HZ`. A phone asking for 4K120
     /// on a weak host degrades every other session; the operator caps it once and the
     /// client is told the smaller mode rather than silently given one.
@@ -613,6 +614,16 @@ impl DisplayPolicy {
         self.clients.get(fp?)
     }
 
+    /// The scale the operator set for this device's first screen. Only the screen can make
+    /// the `ByScreen` this takes, so no backend reads the operator's scale.
+    pub(crate) fn operators_scale(
+        &self,
+        fp: Option<&str>,
+        _: crate::screen::ByScreen,
+    ) -> Option<f64> {
+        self.overlay_for(fp)?.scale
+    }
+
     /// `host.effective() ⊕ clients[fp]`, field-wise.
     ///
     /// `layout` and `max_displays` stay host-wide — they describe the desktop
@@ -661,11 +672,6 @@ impl DisplayPolicy {
             .filter(|o| may_choose || o.set_by != Some(SetBy::Device))
             .and_then(|o| o.topology)
             .unwrap_or(self.effective().topology)
-    }
-
-    /// Scale to create this device's screen at, if the operator set one.
-    pub fn scale_for(&self, fp: Option<&str>) -> Option<f64> {
-        self.overlay_for(fp).and_then(|o| o.scale)
     }
 
     /// Clamp a requested mode to this device's cap.
@@ -808,11 +814,7 @@ impl DisplayPolicy {
     /// uses it so arranging stays orthogonal to every other axis.
     ///
     /// Consumes and returns the WHOLE policy rather than rebuilding one from
-    /// [`EffectivePolicy`]. The old shape took the five orthogonal fields as
-    /// arguments and named every field it kept, so each field added since had
-    /// to be remembered at this one site or arranging silently cleared it —
-    /// which is how saving a layout used to drop a capture pin. Now anything
-    /// not named here survives, which is the safe direction.
+    /// [`EffectivePolicy`], so a field this function does not name survives.
     pub fn with_manual_layout(mut self, positions: BTreeMap<String, Position>) -> DisplayPolicy {
         // Expand BEFORE switching to `Custom`: on a named preset the struct's
         // own axes are whatever was last written, and `Custom` is what makes
@@ -833,8 +835,8 @@ impl DisplayPolicy {
     }
 }
 
-/// Named-preset expansion; `None` for [`Preset::Custom`]. `presets_match_doc`
-/// guards the table.
+/// Named-preset expansion; `None` for [`Preset::Custom`]. The table is
+/// `design/display-management.md` §4.3.
 pub fn preset_fields(preset: Preset) -> Option<EffectivePolicy> {
     let base = |keep_alive, topology, mode_conflict, identity, layout_mode| EffectivePolicy {
         keep_alive,
@@ -961,13 +963,13 @@ impl DisplayPolicyStore {
                 }
                 Self::parse(&path, &bytes)
             }
-            // Exists-but-unreadable (EACCES, EIO) is not unconfigured: folding
-            // it into silent `None` reverted the console to defaults with no log.
+            // Exists-but-unreadable (EACCES, EIO) also runs on defaults, but never silently: the
+            // warn says the configured policy is not in force.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 tracing::warn!(path = %path.display(),
                     "display-settings.json exists but could not be read ({e}) — this host is \
-                     running on BUILT-IN DEFAULTS, not on its configured policy");
+                     running on built-in defaults, not on its configured policy");
                 None
             }
         };
@@ -1062,7 +1064,7 @@ impl DisplayPolicyStore {
             Err(e) => {
                 tracing::warn!(path = %path.display(),
                     "display-settings.json is not valid JSON ({e}) — this host is running on \
-                     BUILT-IN DEFAULTS, not on its configured policy");
+                     built-in defaults, not on its configured policy");
                 return None;
             }
         };
@@ -1091,7 +1093,7 @@ impl DisplayPolicyStore {
                     _ => {
                         tracing::warn!(path = %path.display(),
                             "display-settings.json is not a JSON object ({e}) — this host is running \
-                             on BUILT-IN DEFAULTS, not on its configured policy");
+                             on built-in defaults, not on its configured policy");
                         return None;
                     }
                 };
@@ -1107,10 +1109,9 @@ impl DisplayPolicyStore {
                 if let Some(preset) = obj.get("preset") {
                     if !probe("preset", preset) {
                         tracing::warn!(path = %path.display(), preset = %preset,
-                            "display-settings.json names a preset this host does not know — the \
-                             preset SELECTS the other settings, so falling back to its default \
-                             would silently activate whatever explicit fields the file happens to \
-                             carry; this host is running on BUILT-IN DEFAULTS instead");
+                            "display-settings.json names a preset this host does not know — a \
+                             preset selects the other settings, so this host is running on \
+                             built-in defaults rather than guess at them");
                         return None;
                     }
                 }
@@ -1138,7 +1139,7 @@ impl DisplayPolicyStore {
                         if dropped > 0 && nothing.is_ok_and(|nothing| nothing == p) {
                             tracing::warn!(path = %path.display(),
                                 "display-settings.json had no setting this host could read — this \
-                                 host is running on BUILT-IN DEFAULTS, not on its configured policy");
+                                 host is running on built-in defaults, not on its configured policy");
                             return None;
                         }
                         Some(p)
@@ -1146,7 +1147,7 @@ impl DisplayPolicyStore {
                     Err(e) => {
                         tracing::warn!(path = %path.display(),
                             "display-settings.json unreadable even per-setting ({e}) — this host is \
-                             running on BUILT-IN DEFAULTS, not on its configured policy");
+                             running on built-in defaults, not on its configured policy");
                         None
                     }
                 }
@@ -1326,7 +1327,7 @@ fn on_a_seat(conflict: ModeConflict) -> ModeConflict {
 /// seat's own. It never mirrors, keeps lit or powers off a real monitor, and never routes a game
 /// to a session of its own. A second device shares the occupant's screen when the box would let
 /// it join, and is refused otherwise (`contract_policy`). Linger, topology
-/// and identity stay the unconfigured host's, as they always were on a seat.
+/// and identity stay the unconfigured host's ([`DisplayPolicyStore::configured`] is `None`).
 pub fn seat_contract() -> DisplayPolicy {
     DisplayPolicy {
         mode_conflict: ModeConflict::Join,
@@ -1388,7 +1389,7 @@ struct CatalogRead {
 /// Lenient catalog-read shape: every axis defaulted.
 ///
 /// Persist needs this (older entries, hand-dropped keys). The mgmt API
-/// must stay strict: `#[serde(default)]` on [`EffectivePolicy`] turned
+/// must stay strict: `#[serde(default)]` on [`EffectivePolicy`] would turn
 /// `{"name":"Kiosk","fields":{}}` into a 201. Private, `Deserialize`-only,
 /// reached only from [`parse_catalog`]. Gain a field when
 /// [`EffectivePolicy`] does; the `From` is exhaustive so a forgotten axis
@@ -1516,8 +1517,8 @@ fn salvage_entries(
 
 /// Parse **entry-wise**. Pure so recovery is unit-tested.
 ///
-/// Whole-document `from_slice::<Vec<CustomPreset>>` made one bad entry
-/// empty the catalog; the next create then renamed that empty vector over
+/// Whole-document `from_slice::<Vec<CustomPreset>>` would let one bad entry
+/// empty the catalog, and the next create would rename that empty vector over
 /// the file. A bad entry costs itself; `lossy` tells the caller the disk
 /// still holds more than we understood.
 fn parse_catalog(bytes: &[u8]) -> CatalogRead {
@@ -1727,14 +1728,14 @@ mod tests {
         let json = serde_json::to_string(&preset).unwrap();
         assert_eq!(serde_json::from_str::<CustomPreset>(&json).unwrap(), preset);
 
-        // Catalog written before `game_session` still loads (defaults to `Auto`).
+        // Catalog written before `game_session` still loads (defaults to `Dedicated`).
         let legacy: CustomPreset = serde_json::from_value(serde_json::json!({
             "id": "x",
             "name": "Legacy",
             "fields": serde_json::to_value(preset_fields(Preset::Default).unwrap()).unwrap(),
         }))
         .unwrap();
-        assert_eq!(legacy.game_session, GameSession::Auto);
+        assert_eq!(legacy.game_session, GameSession::Dedicated);
     }
 
     #[test]
@@ -1978,9 +1979,8 @@ mod tests {
     }
 
     /// File contract, not PUT. Older hosts' documents load with missing
-    /// axes at defaults. PUT `/display/settings` is a whole-object replace,
-    /// so omitting `capture_monitor` currently clears the pin. A merge DTO
-    /// belongs in the mgmt handler; this type stays as asserted here.
+    /// axes at defaults. The PUT keeps the keys it omits by merging in the
+    /// mgmt handler (`a_host_wide_put_keeps_every_key_it_omits`).
     #[test]
     fn serde_defaults_fill_a_partial_document() {
         let p: DisplayPolicy =
@@ -2461,7 +2461,7 @@ mod tests {
         assert_eq!(c.fields.max_displays, default_max_displays());
         assert_eq!(c.fields.keep_alive, KeepAlive::Duration { seconds: 10 });
         assert_eq!(c.fields.topology, Topology::Auto);
-        assert_eq!(c.game_session, GameSession::Auto);
+        assert_eq!(c.game_session, GameSession::Dedicated);
         assert_eq!(read.presets[0].fields.max_displays, 2);
     }
 
@@ -2978,8 +2978,7 @@ mod tests {
             assert_eq!(p.cap_mode(None, (3840, 2160, 120)), (3840, 2160, 120));
         }
 
-        /// An unreadable cap must not silently grant everything, nor silently grant
-        /// nothing — it is refused at the door and the device stays uncapped.
+        /// An unparsable cap is dropped on write, not stored: `cap_mode_or` reads it as no cap.
         #[test]
         fn an_unparsable_cap_is_not_stored() {
             let mut p = DisplayPolicy::default();
@@ -3032,8 +3031,7 @@ mod tests {
             assert_eq!(p.keep_monitors, vec!["DP-1", "HDMI-A-2"]);
         }
 
-        /// Arranging must not clear what it does not mention — the trap the
-        /// old six-argument rebuild kept falling into.
+        /// Arranging must not clear what it does not mention.
         #[test]
         fn arranging_a_layout_keeps_every_overlay() {
             let p = host().with_manual_layout(BTreeMap::new());

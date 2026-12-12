@@ -1,6 +1,7 @@
 package io.unom.punktfunk
 
 import android.app.Activity
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -20,10 +21,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import io.unom.punktfunk.kit.Gamepad
 import io.unom.punktfunk.kit.GamepadRouter
+import io.unom.punktfunk.kit.HostText
 import io.unom.punktfunk.kit.NativeBridge
 import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.SessionAccess
-import io.unom.punktfunk.kit.SessionEndReason
+import io.unom.punktfunk.kit.SessionEndClass
+import io.unom.punktfunk.kit.VideoDecoders
 import io.unom.punktfunk.kit.library.LibraryClient
 import io.unom.punktfunk.kit.library.RunningGame
 import io.unom.punktfunk.kit.security.IdentityLoad
@@ -39,8 +42,8 @@ import kotlinx.coroutines.withContext
  * The start-of-stream banner's two moments: [up] composes the pill at all, [alpha] runs it down
  * over the last 600 ms. A stream takes the whole screen and answers to none of the device's usual
  * gestures, so the banner says once how to get back out. The desktop console draws the same pill
- * for the same reason (`pf-console-ui/src/skia_overlay.rs`, BANNER_S = 6 s with a
- * BANNER_FADE_S = 0.6 s tail).
+ * for the same reason (`pf-console-ui/src/skia_overlay.rs`, `BANNER_S` with a `BANNER_FADE_S`
+ * tail).
  */
 internal class StartBanner(up: State<Boolean>, alpha: State<Float>) {
     val up by up
@@ -86,10 +89,11 @@ internal fun rememberDecodedSize(handle: Long): State<IntArray?> {
 }
 
 /**
- * The virtual controller's wire pad (design §4). While [shown] it holds one pad on the router, so
- * the host sees one controller arrive and, on hide, one leave (§9). Never toggled by the ring's own
- * open and close (§8 trap 4). Its kind follows the Controller type setting: Automatic is an Xbox
- * 360 pad, or a DualSense when this phone's gyro is to speak for it — a 360 has no motion plane.
+ * The virtual controller's wire pad (design/touch-client-overlay.md §4). While [shown] it holds
+ * one pad on the router, so the host sees one controller arrive and, on hide, one leave (§9).
+ * Never toggled by the ring's own open and close (§8 trap 4). Its kind follows the Controller type
+ * setting: Automatic is an Xbox 360 pad, or a DualSense when this phone's gyro is to speak for it
+ * — a 360 has no motion plane.
  */
 @Composable
 internal fun rememberVirtualPad(
@@ -169,13 +173,16 @@ internal fun rememberStatsLines(
 /**
  * The 1 Hz session watch: the access level and its countdown, the operator's mute, and the end
  * of the session. At start it says once that the screen is another device's, else why the
- * preset's [hostScreen] was not applied ([DisplayTargets.startLine]); a device decoder that stops
- * answering is said once too. A host that
- * sleeps, crashes or drops off the network stops answering the QUIC keep-alive, and the
- * connection idle-times out (~8 s). The moment the session is dead this drops
- * back to the menu, so the user can wake the host instead of being stranded on a frozen picture.
- * The keep-alive holds a merely quiet connection open, so this fires only on a dead peer. Keyed on
- * [handle], so it stops the moment the screen goes (the handle is freed later, in onDispose).
+ * preset's [hostScreen] was not applied ([DisplayTargets.startLine]). It also says once that a
+ * device decoder stopped answering, and once that this device can't decode the stream's size:
+ * when every decoder configuration at the live mode was refused, or when that mode shows no
+ * picture and no hardware decoder takes its size ([VideoDecoders.sizeNoticeDue]).
+ * A host that sleeps, crashes or drops off the network stops answering the QUIC keep-alive, and
+ * the connection idle-times out (core's `DEFAULT_IDLE_TIMEOUT`). The moment the session is dead
+ * this drops back to the menu, so the user can wake the host instead of being stranded on a
+ * frozen picture. The keep-alive holds a merely quiet connection open, so this fires only on a
+ * dead peer. The core's [SessionEndClass] says what the end tells the player ([endedLine]). Keyed
+ * on [handle], so it stops the moment the screen goes (the handle is freed later, in onDispose).
  */
 @Composable
 internal fun SessionWatchEffect(
@@ -185,12 +192,15 @@ internal fun SessionWatchEffect(
     ui: StreamUi,
     peripherals: StreamPeripherals,
     wakeRedial: () -> Boolean,
-    onSessionEnded: (SessionEndReason) -> Unit,
+    onSessionEnded: (SessionEndClass) -> Unit,
 ) {
     val context = LocalContext.current
     LaunchedEffect(handle) {
         var lastAccessSeq = initialAccess?.getOrNull(2) ?: 0
         var decoderStuckShown = false
+        var sizeNoticeShown = false
+        // The no-picture state, codec and mode last checked: each change is checked once more.
+        var sizeChecked: List<Any>? = null
         DisplayTargets.startLine(
             NativeBridge.nativeSharesScreen(handle),
             hostScreen,
@@ -199,8 +209,6 @@ internal fun SessionWatchEffect(
         )?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
         while (true) {
             delay(1000)
-            // Access first, ended second: a session about to close on its expiry gets its final
-            // countdown read, which is what lets the ended branch word that close honestly.
             NativeBridge.nativeAccessState(handle)?.let { st ->
                 val grants = st.getOrNull(0) ?: SessionAccess.ALL
                 val seq = st.getOrNull(2) ?: 0
@@ -235,40 +243,54 @@ internal fun SessionWatchEffect(
                 decoderStuckShown = true
                 Toast.makeText(context, context.getString(R.string.notice_decoder_stuck), Toast.LENGTH_LONG).show()
             }
-            if (NativeBridge.nativeSessionEnded(handle)) {
-                // WHY it ended decides what the user is told: only a connection that actually
-                // died says the host may be asleep. A quit game or a deliberate host end is not
-                // a failure, and must not read like one.
-                val reason = SessionEndReason.fromNative(NativeBridge.nativeEndReason(handle))
-                // A woken host that refused before streaming is dialed again; that dial says why.
-                if (reason == SessionEndReason.HOST_ERROR && wakeRedial()) return@LaunchedEffect
-                when {
-                    // Dying inside the countdown's final stretch IS the typed expiry close,
-                    // recognized off the countdown because the end-reason byte has no expiry code.
-                    ui.accessRemaining in 1..75 ->
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.android_grant_expired),
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    // The redial says what happens next; this only says why the picture went.
-                    reason == SessionEndReason.LOST ->
-                        Toast.makeText(context, context.getString(R.string.ended_lost_reconnecting), Toast.LENGTH_SHORT).show()
-                    reason == SessionEndReason.HOST_ERROR ->
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.ended_host_error),
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    // Deliberate endings — the player quit the game, the host was stopped, or we
-                    // closed it. Leaving the stream IS the feedback; a toast would only add noise.
-                    else -> {}
+            val noPicture = if (sizeNoticeShown) 0 else NativeBridge.nativeVideoNoPicture(handle)
+            if (noPicture != 0) {
+                val mime = NativeBridge.nativeVideoMime(handle)
+                val mode = NativeBridge.nativeVideoSize(handle)?.takeIf { it.size >= 3 }
+                val asked = mode?.let { listOf(noPicture, mime, it[0], it[1], it[2]) }
+                if (mode != null && asked != sizeChecked) {
+                    sizeChecked = asked
+                    val (w, h, hz) = mode
+                    // A refused configuration is the decoder's own answer; a silent one needs the
+                    // declared limits to name the size before the size is blamed.
+                    sizeNoticeShown = noPicture == 2 || withContext(Dispatchers.IO) {
+                        VideoDecoders.sizeNoticeDue(mime, w, h, hz)
+                    }
+                    if (sizeNoticeShown) {
+                        Toast.makeText(context, context.getString(R.string.notice_size_too_large, w, h), Toast.LENGTH_LONG).show()
+                    }
                 }
-                onSessionEnded(reason)
+            }
+            if (NativeBridge.nativeSessionEnded(handle)) {
+                val end = SessionEndClass.fromNative(NativeBridge.nativeEndClass(handle))
+                // A woken host that refused before streaming is dialed again; that dial says why.
+                if (end == SessionEndClass.REJECTED && wakeRedial()) return@LaunchedEffect
+                // A lost link's redial says what happens next; this only says why the picture went.
+                if (end == SessionEndClass.LOST) {
+                    Toast.makeText(context, context.getString(R.string.notice_reconnecting), Toast.LENGTH_SHORT).show()
+                } else {
+                    endedLine(context, handle, end)?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                }
+                onSessionEnded(end)
                 return@LaunchedEffect
             }
         }
     }
+}
+
+/**
+ * What the player is told when a session ends as [end]; null for a clean end, where leaving the
+ * stream is the feedback. A typed close says the host's own sentence when it sent one, else its
+ * token's message. Ask before [handle] is closed.
+ */
+internal fun endedLine(context: Context, handle: Long, end: SessionEndClass): String? = when (end) {
+    SessionEndClass.UNKNOWN, SessionEndClass.LOCAL,
+    SessionEndClass.GAME_EXITED, SessionEndClass.HOST_ENDED -> null
+    SessionEndClass.HOST_ERROR -> context.getString(R.string.ended_host_error)
+    SessionEndClass.LOST -> context.getString(R.string.ended_lost)
+    SessionEndClass.ACCESS_EXPIRED, SessionEndClass.REJECTED ->
+        HostText.message(NativeBridge.nativeEndRejectMessage(handle))?.words(context.resources)
+            ?: context.getString(ConnectErrors.connectMessage(NativeBridge.nativeEndReject(handle), requestAccess = false))
 }
 
 /**
@@ -288,7 +310,7 @@ internal fun rememberHostActions(handle: Long, host: KnownHost?): State<List<Hos
         } ?: return@LaunchedEffect
         while (true) {
             actions.value = withContext(Dispatchers.IO) {
-                HostActions.list(identity, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                HostActions.list(identity, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
             }
             delay(300_000)
         }
@@ -312,7 +334,7 @@ internal fun rememberStreamedGame(handle: Long, host: KnownHost?, ringOpen: Bool
         } ?: return@LaunchedEffect
         game.value = withContext(Dispatchers.IO) {
             LibraryClient.fetchRunning(
-                kh.address, kh.effectiveMgmtPort, identity.certPem, identity.privateKeyPem, kh.fpHex, kh.port,
+                kh.address, kh.effectiveMgmtPort, identity, kh.pins, kh.port,
             )
         }.firstOrNull { it.streamedHere }
     }
@@ -332,7 +354,7 @@ internal fun KeepAliveEffects(
     keepAliveSpan: Long?,
     decoded: IntArray?,
     endAway: (deliberate: Boolean) -> Unit,
-    onSessionEnded: (SessionEndReason) -> Unit,
+    onSessionEnded: (SessionEndClass) -> Unit,
 ) {
     val handle = session.handle
     val context = LocalContext.current
@@ -362,9 +384,9 @@ internal fun KeepAliveEffects(
         if (!away) StreamKeepAliveService.update(context, note(null))
     }
 
-    // The notification goes up when the session starts: an app already in the background may
-    // not start a foreground service, and without it the OS freezes the process, audio and QUIC
-    // traffic with it. Its End action is the ring's, a deliberate quit.
+    // The notification goes up when the session starts: from Android 12 an app already in the
+    // background may not start a foreground service, and without it the OS freezes the process,
+    // audio and QUIC traffic with it. Its End action is the ring's, a deliberate quit.
     DisposableEffect(handle, keepAlive) {
         if (keepAlive) {
             StreamKeepAliveService.onEnd = { endAway(true) }
@@ -386,7 +408,7 @@ internal fun KeepAliveEffects(
                 Lifecycle.Event.ON_STOP -> when {
                     (context as? Activity)?.isChangingConfigurations == true -> {}
                     keepAlive -> away = true
-                    else -> onSessionEnded(SessionEndReason.LOCAL)
+                    else -> onSessionEnded(SessionEndClass.LOCAL)
                 }
                 Lifecycle.Event.ON_START -> away = false
                 else -> {}

@@ -10,6 +10,7 @@
 //!   event coincided with it.
 //! - [`snapshot`]: the platform-neutral snapshot types and cache rules (tested everywhere).
 //! - [`layout_db`]: isolates stored in the Windows display database, and their repair.
+//! - [`scale`]: a display's desktop scale, read and written per display.
 //! - [`console_display`]: the console display's power state and the wake a new monitor needs.
 //! - [`compose_probe`]: the recovery canary — a 1-pixel window repaint, never input.
 //! - [`open_wudfhost`]: the WUDFHost a driver channel duplicates handles into, image-path proved.
@@ -36,6 +37,8 @@ pub use input_desktop::{refresh_secure_desktop, secure_desktop};
 pub mod layout_db;
 #[cfg(target_os = "windows")]
 pub mod monitor_devnode;
+/// A display's desktop scale: the step arithmetic everywhere, the OS read and write on Windows.
+pub mod scale;
 /// Display identity, inventory and the snapshot cache — pure std, unit-tested on every platform.
 pub mod snapshot;
 
@@ -175,6 +178,33 @@ pub fn console_session_mismatch() -> Option<(u32, u32)> {
     // SAFETY: takes no arguments and returns the console session id by value.
     let console = unsafe { WTSGetActiveConsoleSessionId() };
     (console != 0xFFFF_FFFF && own != console).then_some((own, console))
+}
+
+/// Is a session other than the console's active: a seat's RDP session, or someone signed in
+/// over Remote Desktop? `false` when the sessions cannot be listed.
+#[cfg(target_os = "windows")]
+pub fn other_session_active() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+        WTS_SESSION_INFOW,
+    };
+    let mut buffer: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0_u32;
+    // SAFETY: a null server is this machine, and both out-params are live locals.
+    if unsafe { WTSEnumerateSessionsW(None, 0, 1, &mut buffer, &mut count) }.is_err()
+        || buffer.is_null()
+    {
+        return false;
+    }
+    // SAFETY: takes no arguments and returns the console session id by value.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    // SAFETY: WTS returned `count` consecutive records in `buffer`, live until the free below.
+    let other = unsafe { std::slice::from_raw_parts(buffer, count as usize) }
+        .iter()
+        .any(|s| s.State == WTSActive && s.SessionId != console);
+    // SAFETY: the allocation WTSEnumerateSessionsW returned, freed once.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    other
 }
 
 /// Drops this session's connection and leaves the session running. It first writes the seat

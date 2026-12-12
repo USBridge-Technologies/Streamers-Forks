@@ -50,6 +50,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -83,7 +84,7 @@ import io.unom.punktfunk.kit.security.IdentityLoad
 import io.unom.punktfunk.kit.security.IdentityStore
 import io.unom.punktfunk.kit.security.KnownHostStore
 import io.unom.punktfunk.kit.SessionAccess
-import io.unom.punktfunk.kit.SessionEndReason
+import io.unom.punktfunk.kit.SessionEndClass
 import io.unom.punktfunk.kit.VideoFit
 import io.unom.punktfunk.models.ActiveSession
 import io.unom.punktfunk.kit.say
@@ -107,7 +108,7 @@ fun StreamScreen(
     hinge: IntRect?,
     /** The session ended as a woken host not yet ready: dial it again; true when that is on its way. */
     wakeRedial: () -> Boolean = { false },
-    onSessionEnded: (SessionEndReason) -> Unit,
+    onSessionEnded: (SessionEndClass) -> Unit,
 ) {
     val handle = session.handle
     val initialSettings = session.settings
@@ -121,6 +122,12 @@ fun StreamScreen(
     // The negotiated stream refresh, known from the handshake (0 = unknown / older native lib) —
     // drives the panel mode pin, the render-rate vote, and the presenter's latch grid.
     val streamHz = remember(handle) { NativeBridge.nativeVideoSize(handle)?.getOrNull(2) ?: 0 }
+    // The same rate to the millihertz: 59 940 where the host delivers the panel's 59.94 Hz. The
+    // mode pin and the rate votes take this one, so a table with 59.94 and 60 lands on the first.
+    val streamMilliHz = remember(handle) {
+        NativeBridge.nativeVideoSize(handle)?.getOrNull(3)?.takeIf { it > 0 } ?: (streamHz * 1000)
+    }
+    val streamRate = streamMilliHz / 1000f
     // The negotiated size, landscape — a stream of the panel's own size pins the panel to it.
     val streamSize = remember(handle) {
         NativeBridge.nativeVideoSize(handle)?.takeIf { it.size >= 2 && it[0] > 0 && it[1] > 0 }
@@ -131,10 +138,18 @@ fun StreamScreen(
     // courtesy mirror of what the host enforces: seeded from the Welcome's advert here, kept live
     // by the 1 Hz poll below (the host's AccessUpdate messages fold latest-wins into the native
     // state). Full control + permanent — the only state an old host or an old native lib ever
-    // reports — gates nothing and draws nothing: today's look, unchanged.
+    // reports — gates nothing and draws nothing.
     val initialAccess = remember(handle) { NativeBridge.nativeAccessState(handle) }
-    // The Compose state the session's peripherals write (see [StreamUi]).
-    val ui = remember(handle) { StreamUi(handle, initialAccess, initialSettings.statsVerbosity, initialSettings.invertScroll) }
+    // The Compose state the session's peripherals write (see [StreamUi]). Seeded here, before any
+    // source reads the host's touchpad: core answers that from the invert flag.
+    val ui = remember(handle) {
+        StreamUi(
+            handle, initialAccess, initialSettings.statsVerbosity, initialSettings.invertScroll,
+            readTouchpad = { HostTouchpad.read(handle) },
+            initialMicMuted = MicMuteMemory.muted(context),
+            keepMicMuted = { MicMuteMemory.keep(context, it) },
+        ).also { it.seed() }
+    }
 
     LaunchedEffect(ui.micHint) {
         if (ui.micHint != null) {
@@ -158,7 +173,6 @@ fun StreamScreen(
     }
     // The start-of-stream banner: what this session's shortcuts ARE, said once.
     val banner = rememberStartBanner(handle)
-    // Touch model is fixed per session (re-keys the gesture handler below if it ever changes).
     // Passthrough needs a host that injects touch; without the bit every contact would vanish, so
     // the session runs the trackpad model instead and `touchHint` below says so, once.
     val touchUnsupported = remember(handle) {
@@ -188,8 +202,8 @@ fun StreamScreen(
         ?: VideoFrame(videoFit, requestedMode.getOrElse(0) { 0 }, requestedMode.getOrElse(1) { 0 })
     val haptics = rememberConsoleHaptics()
     val overlayCfg = remember(initialSettings.overlayActions) { OverlayConfig.parse(initialSettings.overlayActions) }
-    // TV form factor (leanback): the decoder actively switches the HDMI output mode to the stream
-    // refresh; a phone/tablet gets the softer seamless frame-rate hint instead.
+    // TV form factor (leanback): the frame-rate vote may switch a TV's mode non-seamlessly only in
+    // low-latency mode, a phone/tablet's always (`DecodeOptions::force_rate_switch`).
     val isTv = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) }
     val isChromeOs = remember { context.packageManager.hasSystemFeature("org.chromium.arc") }
     // Focus anchor the soft keyboard is summoned onto AND the pointer-capture grab target (a grab
@@ -204,7 +218,7 @@ fun StreamScreen(
 
     // Video, audio and the mic, started and stopped with the video surface.
     val planes = remember(handle) {
-        StreamPlanes(context, session, ui, isTv, isChromeOs, streamHz, streamSize)
+        StreamPlanes(context, session, ui, isTv, isChromeOs, streamRate, streamSize)
     }
 
     // Everything that runs beside the picture for the session — the pad router and its chords,
@@ -241,10 +255,6 @@ fun StreamScreen(
     val hasTouch = remember {
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     }
-    // Seed once per handle; the in-stream control must survive recomposition.
-    LaunchedEffect(handle) {
-        NativeBridge.nativeSetInvertScroll(handle, ui.invertScroll)
-    }
     // A roam: the default network or its addresses changed. The socket already follows it; the
     // nudge tells the host now instead of at the next datagram.
     DisposableEffect(handle) {
@@ -263,15 +273,15 @@ fun StreamScreen(
     val density = LocalDensity.current
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     // The Second screen setting (off: a phone on a TV) keeps the pair from forming at all; a
-    // half-open fold then still takes the pad alone, as before the panel existed.
+    // half-open fold then still takes the pad alone.
     val secondScreen = initialSettings.secondScreen
     val fold = hinge?.let { foldSplit(it, rootSize) }
     val hingeCompanion = secondScreen && fold?.carriesCompanion(rootSize.height) == true
     val companionDisplay = rememberCompanionDisplay().takeIf { secondScreen && !hingeCompanion }
     val companionUp = hingeCompanion || companionDisplay != null
     // Spanning the picture needs the ASurfaceControl presenter's second layer: API 29 up, never
-    // ChromeOS. ponytail: a static gate; an ASC init failure elsewhere leaves the second window
-    // dark, which the pf-present log names.
+    // ChromeOS. A static gate: an ASC init failure elsewhere leaves the second window dark,
+    // which the pf-present log names.
     val spannable = remember { !isChromeOs && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q }
     // Which screen of the pair holds the picture — or both: the layout the player cycled to,
     // kept per second screen. A hinge's two halves are one display, so they share one key. A
@@ -326,7 +336,7 @@ fun StreamScreen(
     // Everything this stream does to the window — wake/Wi-Fi locks, the refresh pin, ALLM, the
     // cutout and soft-keyboard modes — and the prior values it puts back.
     val streamWindow = remember(handle) {
-        StreamWindow(activity, context, composeView, lowLatencyMode, isTv, streamHz, streamSize)
+        StreamWindow(activity, context, composeView, lowLatencyMode, isTv, streamRate, streamSize)
     }
 
 
@@ -345,6 +355,26 @@ fun StreamScreen(
         }
     }
 
+    // Frame mode (design/touchpad-passthrough.md §4): toward a host with a touchpad of its own,
+    // Trackpad mode sends up to two fingers. Each read of the host's touchpad is a new decision;
+    // the gesture layer takes it at the next gesture. Empty updates announce the surface when
+    // frame mode starts and lift every contact when it ends, unless core no longer presents it.
+    val touchpad = ui.touchpad
+    val frames = remember(touchpad, pointerOk, touchMode) {
+        if (touchpad.presents && hasTouch && pointerOk && touchMode == TouchMode.TRACKPAD) {
+            NativeTouchpadFrames(handle, touchpad.taps, context.resources, peripherals::handBack)
+        } else {
+            null
+        }
+    }
+    val liveFrames by rememberUpdatedState(frames)
+    DisposableEffect(frames) {
+        frames?.idle(containerSize.width, containerSize.height)
+        onDispose { if (ui.touchpad.presents) frames?.idle(containerSize.width, containerSize.height) }
+    }
+    // The captured touchpad decides per gesture; a new decision also re-grabs and announces.
+    LaunchedEffect(touchpad) { activity?.mouseForwarder?.touchpadChanged() }
+
     // The twist and the three-finger tap live in the pointer touch models only — passthrough gives
     // every finger to the host verbatim — and need a screen plus the POINTER grant.
     val gestures = hasTouch && touchMode != TouchMode.TOUCH && pointerOk
@@ -359,10 +389,11 @@ fun StreamScreen(
     val openRingCentred = { ring.openAt(Offset(containerSize.width / 2f, containerSize.height / 2f)) }
     // The quick-action ring (design/touch-client-overlay.md §2). Back opens it at the screen
     // centre instead of ending the session; "End stream" is a slot inside, behind a two-press arm.
-    // Back never falls through: an edge swipe mid-game must not tear the session down.
+    // Back never falls through: an edge swipe mid-game must not tear the session down. A system
+    // Back raised by a Back key the stream took ([TakenBack]) does nothing here.
     BackHandler {
         when {
-            activity?.mouseForwarder?.backIsMouseEcho() == true -> {}
+            activity?.takenBack?.skips() == true -> {}
             ring.sheet -> ring.sheet = false
             ring.committed -> ring.close()
             backOpensRing -> openRingCentred()
@@ -375,10 +406,9 @@ fun StreamScreen(
     val streamedGame by rememberStreamedGame(handle, hostRecord, ring.committed)
     val scope = rememberCoroutineScope()
 
-    // The background keep-alive (Settings › General). Off — the default, and what every build
-    // before it did — means leaving the app ends the session. Never on a TV: the notification the
-    // End action lives on has nowhere to appear there, so a held session would be one nothing
-    // outside the app could stop.
+    // The background keep-alive (Settings › General). Off, the default, means leaving the app
+    // ends the session. Never on a TV: the notification the End action lives on has nowhere to
+    // appear there, so a held session would be one nothing outside the app could stop.
     val keepAliveSpan = keepAliveSpanMs(initialSettings, isTv)
 
     // Ending from a path that fires while the app is already away — minutes after the recomposer
@@ -386,7 +416,7 @@ fun StreamScreen(
     // back, leaving the host streaming to an empty room. Repeating is free: a stale handle makes
     // every native call here a no-op, and the disposal runs the same ones. `reason` decides where
     // the app lands: `GAME_EXITED` returns a library launch to its own shelf.
-    fun endAway(deliberate: Boolean, reason: SessionEndReason = SessionEndReason.LOCAL) {
+    fun endAway(deliberate: Boolean, reason: SessionEndClass = SessionEndClass.LOCAL) {
         if (deliberate) NativeBridge.nativeDisconnectQuit(handle) else NativeBridge.nativeClose(handle)
         StreamKeepAliveService.stop(context)
         onSessionEnded(reason)
@@ -420,10 +450,11 @@ fun StreamScreen(
     // A live mode switch, shown at [view] when the mode is larger, none clearing it; [keepView]
     // keeps the host's own instead. The asked-for mode shows at once, the host's answer half a
     // second later.
-    fun switchMode(w: Int, h: Int, hz: Int, view: Pair<Int, Int>?, keepView: Boolean = false) {
+    // [milliHz] is the exact rate behind [hz], `hz * 1000` for a whole one.
+    fun switchMode(w: Int, h: Int, hz: Int, milliHz: Int, view: Pair<Int, Int>?, keepView: Boolean = false) {
         val (vw, vh) = if (keepView) -1 to -1 else (view?.first ?: 0) to (view?.second ?: 0)
-        if (NativeBridge.nativeRequestMode(handle, w, h, hz, vw, vh)) {
-            requestedMode = intArrayOf(w, h, hz)
+        if (NativeBridge.nativeRequestMode(handle, w, h, hz, milliHz, vw, vh)) {
+            requestedMode = intArrayOf(w, h, hz, milliHz)
             scope.launch {
                 delay(500)
                 NativeBridge.nativeVideoSize(handle)?.takeIf { it.size >= 3 }?.let { requestedMode = it }
@@ -442,12 +473,18 @@ fun StreamScreen(
     fun askModeFor(l: ScreenLayout) {
         val automatic = initialSettings.width <= 0 || initialSettings.height <= 0 || initialSettings.hz <= 0
         if (companionDisplay == null || modePicked || !automatic) return
-        // ponytail: the picture screen follows the KEPT layout, so a launch that spans over a
-        // kept swap asks at the second screen's width; the next cycle sets it right.
+        // The picture screen follows the KEPT layout, so a launch that spans over a kept swap
+        // asks at the second screen's width; the next cycle sets it right.
         val base = initialSettings.effectiveMode(context, spanned = l == ScreenLayout.SPANNED)
         val (mode, view) = initialSettings.streamAsk(base, null) { base }
         val (w, h, hz) = mode
-        if (!intArrayOf(w, h, hz).contentEquals(requestedMode)) switchMode(w, h, hz, view)
+        // Native's exact rate, unless the ask landed on another whole one.
+        val exact = initialSettings.effectiveRefreshMilliHz(context)
+        val milliHz = if (wholeHz(exact) == hz) exact else hz * 1000
+        val live = requestedMode
+        val same = live.size >= 3 && live[0] == w && live[1] == h &&
+            live.getOrElse(3) { live[2] * 1000 } == milliHz
+        if (!same) switchMode(w, h, hz, milliHz, view)
     }
 
     /** The pair's next layout, remembered, and the mode that goes with it. */
@@ -476,8 +513,8 @@ fun StreamScreen(
     }
     // What the ring's slots and the companion's action tiles do this session.
     val ringActions = RingActions(
-        endStream = { NativeBridge.nativeDisconnectQuit(handle); onSessionEnded(SessionEndReason.LOCAL) },
-        disconnectLinger = { onSessionEnded(SessionEndReason.LOCAL) },
+        endStream = { NativeBridge.nativeDisconnectQuit(handle); onSessionEnded(SessionEndClass.LOCAL) },
+        disconnectLinger = { onSessionEnded(SessionEndClass.LOCAL) },
         touchMode = { touchMode },
         cycleTouchMode = {
             // Passthrough is skipped toward a host that drops contacts (§5.4).
@@ -498,7 +535,7 @@ fun StreamScreen(
             hostRecord?.let { kh ->
                 scope.launch(Dispatchers.IO) {
                     (IdentityStore(context).load() as? IdentityLoad.Ok)?.identity?.let { id ->
-                        HostActions.invoke(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.name, act.id, act.text(context.resources), kh.port)
+                        HostActions.invoke(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.name, act.id, act.text(context.resources), kh.port)
                     }
                 }
             }
@@ -530,13 +567,13 @@ fun StreamScreen(
                 scope.launch {
                     val outcome = withContext(Dispatchers.IO) {
                         (IdentityStore(context).load() as? IdentityLoad.Ok)?.identity?.let { id ->
-                            LibraryClient.endGame(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, appId, kh.port)
+                            LibraryClient.endGame(id, kh.address, kh.effectiveMgmtPort, kh.pins, appId, kh.port)
                         } ?: GameEnd.Failed(say(R.string.android_lib_error_no_identity))
                     }
                     // Gone either way: leave as End stream does. A refusal keeps the stream.
                     if (outcome.gameGone) {
                         NativeBridge.nativeDisconnectQuit(handle)
-                        onSessionEnded(SessionEndReason.LOCAL)
+                        onSessionEnded(SessionEndClass.LOCAL)
                     } else {
                         Toast.makeText(context, outcome.notice(game.title).words(context.resources), Toast.LENGTH_LONG).show()
                     }
@@ -544,11 +581,13 @@ fun StreamScreen(
             }
         },
         currentMode = { requestedMode },
-        // The ring picks the host's mode itself: a new size is shown at it, a rate pick keeps
-        // the view.
+        // The ring picks the host's mode itself; every pick keeps the host's view (`keepView`).
         requestMode = { w, h, hz ->
             modePicked = true
-            switchMode(w, h, hz, null, keepView = true)
+            // The ring's own rate is the one this session connected at, fraction and all; every
+            // other rate it offers is whole hertz.
+            val milliHz = if (hz == streamHz) streamMilliHz else hz * 1000
+            switchMode(w, h, hz, milliHz, null, keepView = true)
         },
         screenLayouts = { layoutsOffered },
         screenLayout = { layout },
@@ -586,7 +625,10 @@ fun StreamScreen(
                     .joinToString(" · ").ifEmpty { "Punktfunk" },
                 // The size that arrives: a host that scales sends less than its mode.
                 detail = requestedMode.takeIf { it.size >= 3 && it[0] > 0 }
-                    ?.let { m -> (decodedSize ?: m).let { "${it[0]}×${it[1]} · ${m[2]} Hz" } }.orEmpty(),
+                    ?.let { m ->
+                        val rate = hzLabel(m.getOrElse(3) { m[2] * 1000 })
+                        (decodedSize ?: m).let { "${it[0]}×${it[1]} · $rate Hz" }
+                    }.orEmpty(),
             ),
             history = statsHistory,
             stats = statsLines,
@@ -672,19 +714,34 @@ fun StreamScreen(
         val panel = (rootSize.height - s.hingePx).coerceAtLeast(1)
         return (h.toLong() * s.videoPx / panel).toInt().coerceIn(0, h)
     }
-    fun upperFrame(): VideoFrame =
-        videoFrame().let { if (spanned) VideoFrame(it.fit, it.width, it.height, 0, splitRow()) else it }
-    fun lowerFrame(): VideoFrame =
-        videoFrame().let { val top = splitRow(); VideoFrame(it.fit, it.width, it.height, top, it.height - top) }
+    // A fold's two halves share this window and its touch surface, so a pointer pressed in one
+    // and dragged over the other maps through that half. A second display's halves do not.
+    fun halves() = spannedHalves(videoFrame(), splitRow(), split?.takeIf { companionDisplay == null }, rootSize.height)
+    fun upperFrame(): VideoFrame = if (spanned) halves().first else videoFrame()
+    fun lowerFrame(): VideoFrame = halves().second
+    // One pen lane per session, whichever box the pen is over (design/pen-tablet-input.md §7),
+    // against a HOST_CAP_PEN host with the POINTER grant. Its heartbeat keeps a still stroke
+    // alive; cancelling it lifts the pen.
+    val stylus = remember(handle, pointerOk) {
+        if (pointerOk && NativeBridge.nativeHostSupportsPen(handle)) {
+            StylusStream { s, n -> NativeBridge.nativeSendPen(handle, s, n) }
+        } else {
+            null
+        }
+    }
+    if (stylus != null) LaunchedEffect(stylus) { stylus.heartbeatLoop() }
     /**
      * The picture in one box: [surface] at [frame]'s placement, the gesture layer over it, and
      * with [chrome] everything else drawn on it or read off it — the HUD and hints, the pad, the
-     * ring. [frame] is the whole picture, or the half this box shows when it spans two screens.
-     * The box with the chrome is the one the mouse and the ring measure against.
+     * ring. [frame] is the whole picture, or the half this box shows when it spans two screens;
+     * the pointer handlers read the latest one, so a layout switch remaps a running stroke. The
+     * box with the chrome is the one the mouse and the ring measure against.
      */
     val picture: @Composable (Modifier, () -> VideoFrame, @Composable (FrameMap) -> Unit, Boolean) -> Unit =
         { modifier, frame, surface, chrome ->
             var size by remember { mutableStateOf(IntSize.Zero) }
+            // A pointer handler keeps the lambda it started with; this one reads the newest frame.
+            val liveFrame = rememberLive(frame)
             Box(
                 modifier = modifier
                     .then(
@@ -748,10 +805,9 @@ fun StreamScreen(
                             }
                         }
                     }
-                    // "Hold to quit" hint while the gamepad exit chord is armed — the exit debounces
-                    // on a ~1 s hold, so without this cue a couch user reads the (deliberately
-                    // no-longer-instant) chord as broken. Purely visual; it sits above the video and
-                    // below the gesture layer.
+                    // "Hold to quit" hint while the gamepad exit chord is armed — the exit fires
+                    // after a ~1 s hold, so without this cue a couch user reads the chord as
+                    // broken. Purely visual; it sits above the video and below the gesture layer.
                     if (ui.exitArming) {
                         OsdScaled { ExitChordHint(Modifier.align(Alignment.TopCenter).padding(top = 16.dp)) }
                     }
@@ -790,25 +846,20 @@ fun StreamScreen(
                 // put), or real multi-touch passthrough — see TouchInput.kt. Passthrough gets no
                 // keyboard gesture: its fingers belong to the host verbatim (a swipe there may BE a
                 // host-OS gesture), so intercepting three fingers would corrupt real multi-touch.
-                // Stylus lane (design/pen-tablet-input.md §7): against a HOST_CAP_PEN host a stylus
-                // splits out of BOTH touch models onto the pen plane; its heartbeat coroutine keeps a
-                // stationary held stroke alive (and its cancellation lifts everything on teardown).
+                // A stylus goes to the session's pen lane through its own pointer handler, beside the
+                // finger one, in every touch mode.
                 // The POINTER grant gates the whole touch/stylus capture layer — "don't capture what
                 // can't land": ungranted, no gesture handler is installed at all (and no pen lane opens),
                 // rather than fingers being read into events the host will drop. Keyed on the grant so an
                 // AccessUpdate flipping it mid-session swaps the layer live.
-                val stylus = remember(handle, pointerOk) {
-                    if (pointerOk && NativeBridge.nativeHostSupportsPen(handle)) StylusStream(handle) else null
-                }
-                if (stylus != null) {
-                    LaunchedEffect(stylus) { stylus.heartbeatLoop() }
-                }
                 Box(
-                    Modifier.fillMaxSize().pointerInput(handle, touchMode, pointerOk) {
+                    Modifier.fillMaxSize().then(
+                        if (stylus != null) Modifier.pointerInput(stylus) { streamStylus(stylus, liveFrame) } else Modifier,
+                    ).pointerInput(handle, touchMode, pointerOk) {
                         when {
                             !pointerOk -> {} // no capture — the Access chip is what says why
                             touchMode == TouchMode.TOUCH ->
-                                streamTouchPassthrough(NativeTouchSink(handle), stylus, frame)
+                                streamTouchPassthrough(NativeTouchSink(handle), stylus, liveFrame)
                             else -> streamTouchInput(
                                 if (touchMode == TouchMode.OFF) {
                                     DroppedTouchSink
@@ -816,8 +867,9 @@ fun StreamScreen(
                                     NativeTouchSink(handle, peripherals::handBack)
                                 },
                                 stylus,
-                                frame,
+                                liveFrame,
                                 trackpad = touchMode != TouchMode.POINTER,
+                                frames = { liveFrames },
                                 onCycleStats = { ui.statsVerbosity = ui.statsVerbosity.next() },
                                 onKeyboard = showKeyboard,
                                 // The two-finger twist turns the quick-action ring, frame by frame.
@@ -834,11 +886,10 @@ fun StreamScreen(
                     },
                 )
                 if (chrome) {
-                    // No standing mic element here: the in-stream control is deliberately absent until
-                    // the on-screen overlay UI lands and can carry it as one of its controls. Mute
-                    // itself is intact — the Select + Y chord toggles it, and the hint below is what
-                    // confirms the toggle: a toggle that showed nothing at all would be
-                    // indistinguishable from one that never registered.
+                    // No standing mic element here: mute is a slot in the quick-action ring and the
+                    // Select + Y chord, and the hint below is what confirms the toggle: a toggle
+                    // that showed nothing at all would be indistinguishable from one that never
+                    // registered.
                     // The virtual controller: above the gesture layer, so its controls take their
                     // fingers first and every other finger falls through; below the ring, whose scrim
                     // owns every finger while it is up. Composed only while shown (tenet 1) — and with
@@ -892,6 +943,7 @@ fun StreamScreen(
                     // Real IME text path when the host types committed text (see KeyCaptureView).
                     v.textHandle =
                         if (NativeBridge.nativeTextInputSupported(handle)) handle else 0L
+                    v.keyLatch = peripherals.keyLatch
                     v.setOnCapturedPointerListener { _, ev ->
                         (ctx as? MainActivity)?.mouseForwarder?.onCapturedPointer(ev) ?: false
                     }
@@ -945,9 +997,26 @@ fun StreamScreen(
                     handle,
                     // Retry is the shelf the launch came off: ending as `GAME_EXITED` puts a library
                     // launch back on it, one press from the same tile.
-                    onRetry = { endAway(true, SessionEndReason.GAME_EXITED) },
+                    onRetry = { endAway(true, SessionEndClass.GAME_EXITED) },
                     onShow = { launchHold = null },
                 )
+            }
+        }
+        // Over everything while the summoned keyboard is up. A TV's remote cannot reach its keys.
+        if (!isTv && keyCapture?.imeShown == true) {
+            KeyRow(
+                overlayCfg.rowButtons, overlayCfg, ringActions, peripherals.keyLatch, haptics,
+                onPress = { keyCapture?.settleIme() },
+            ) { action, phase ->
+                // The row is up only with the keyboard, so there the Keyboard action hides it.
+                if (action == Shortcuts.Action.Slot(SlotId.Keyboard)) {
+                    showKeyboard(false)
+                } else {
+                    fireShortcut(
+                        action, phase, handle, ring, overlayCfg, ringActions, context, shortcutArm, openRingCentred,
+                        confirmEndStream = true,
+                    ) { ui.shortcutHint = it }
+                }
             }
         }
     }
@@ -990,10 +1059,8 @@ private fun TouchFallbackHint(modifier: Modifier = Modifier) {
  * when [start] has already run, which is the common case: Android remembers a grant for as long as
  * the device stays attached, so the dialog appears once per plug-in and never mid-stream after that.
  *
- * Shared by the Steam Controller 2 and Sony captures, whose bring-up differed only in the broadcast
- * action, the [requestCode] and the wording of the denial. Two copies of a permission handshake is
- * one copy too many: a fix to either — and the fix that made the grant intent MUTABLE was one —
- * has to be found and made twice.
+ * Shared by the Steam Controller 2 and Sony captures, which differ only in the broadcast action,
+ * the [requestCode] and the wording of the denial.
  */
 internal fun requestUsbCapture(
     context: Context,
@@ -1055,7 +1122,7 @@ private fun MicChordHint(text: String, modifier: Modifier = Modifier) {
  * countdown when the grant expires ("Controller only · 1 h 58 m left"). Same pill family as the
  * other in-stream overlays, sized down a step because it stands for the whole session rather than
  * flashing a moment's confirmation. Only composed when there is something to say: a full-control
- * permanent session — today's normal — shows nothing at all.
+ * permanent session shows nothing at all.
  */
 @Composable
 private fun AccessChip(text: String, modifier: Modifier = Modifier) {
@@ -1092,10 +1159,10 @@ private fun MotionUnreachableHint(modifier: Modifier = Modifier) {
 }
 
 /**
- * The "hold to quit" cue shown while the gamepad exit chord (Select + Start + L1 + R1) is held. The
- * chord no longer quits on a quick press — the router debounces it on a ~1 s hold — so this confirms
- * the press registered and tells the user to keep holding. Purely visual; [GamepadRouter.onExitArmed]
- * toggles its visibility.
+ * The "hold to quit" cue shown while the gamepad exit chord (by default Select + Start + L1 + R1)
+ * is held. The chord does not quit on a quick press — the router fires it after a ~1 s hold — so
+ * this confirms the press registered and tells the user to keep holding. Purely visual;
+ * [GamepadRouter.onExitArmed] toggles its visibility.
  */
 @Composable
 private fun ExitChordHint(modifier: Modifier = Modifier) {
@@ -1212,11 +1279,27 @@ internal class KeyCaptureView(context: Context) : View(context) {
     /** The session handle when the host types committed text; `0` = VK-only fallback. */
     var textHandle: Long = 0L
 
-    /** Whether [setImeVisible] last showed the IME — for toggle-style callers (remote pointer). */
-    var imeShown = false
+    /** The session's latched modifiers, which typing on the text path goes under ([HostTextConnection]). */
+    var keyLatch: KeyLatch? = null
+
+    /**
+     * Whether [setImeVisible] last showed the IME — for toggle-style callers (remote pointer) and
+     * the key row. Compose state, so the row follows it.
+     */
+    var imeShown by mutableStateOf(false)
         private set
 
     override fun onCheckIsTextEditor(): Boolean = imeShown
+
+    /**
+     * The IME starts over on a fresh, empty connection, its composition left standing on the host
+     * as typed. A key from outside the IME moves the host's caret, so the next diff must not reach
+     * back past it.
+     */
+    fun settleIme() {
+        if (!imeShown || textHandle == 0L) return
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.restartInput(this)
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         // Only an editor while the user has SUMMONED the keyboard (gesture / remote toggle).
@@ -1230,7 +1313,7 @@ internal class KeyCaptureView(context: Context) : View(context) {
         return if (textHandle != 0L) {
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            HostTextConnection(this, textHandle)
+            HostTextConnection(this, textHandle, keyLatch)
         } else {
             outAttrs.inputType = InputType.TYPE_NULL
             BaseInputConnection(this, false)
@@ -1289,15 +1372,20 @@ internal class KeyCaptureView(context: Context) : View(context) {
  * Known approximation: diff lengths are counted in Unicode scalars, assuming one host Backspace
  * deletes one scalar — true for the composition text IMEs actually produce (emoji and other
  * multi-unit graphemes commit directly rather than composing).
+ *
+ * Committed text carries no modifiers. While [latch] holds one, what the IME types goes through
+ * [KeyLatch.type] instead ([underLatch]).
  */
 private class HostTextConnection(
-    view: KeyCaptureView,
+    private val view: KeyCaptureView,
     private val handle: Long,
+    private val latch: KeyLatch?,
 ) : BaseInputConnection(view, true) {
     /** What the host currently shows of the active composition ("" = none). */
     private var sentComposition = ""
 
     override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+        if (underLatch(text)) return true
         retype(text.toString())
         sentComposition = ""
         val ok = super.commitText(text, newCursorPosition)
@@ -1306,8 +1394,21 @@ private class HostTextConnection(
     }
 
     override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+        if (underLatch(text)) return true
         retype(text.toString())
         return super.setComposingText(text, newCursorPosition)
+    }
+
+    /**
+     * [text] typed under a latched modifier goes as a key press, or as text once the latch is up.
+     * The mirror never takes it and the IME starts over, so neither keeps a character the host
+     * never showed. The row settled the IME at the latch, so [text] is this keystroke alone.
+     */
+    private fun underLatch(text: CharSequence): Boolean {
+        val held = latch?.takeIf { it.latched.isNotEmpty() && text.isNotEmpty() } ?: return false
+        held.type(text.toString(), ::sendText)
+        view.settleIme()
+        return true
     }
 
     override fun finishComposingText(): Boolean {
@@ -1367,9 +1468,11 @@ private class HostTextConnection(
         if (chunk.isNotEmpty()) NativeBridge.nativeSendText(handle, chunk.toString())
     }
 
+    /** One key down and up: the next key for a latched modifier, which lets go after it. */
     private fun tapVk(vk: Int) {
         NativeBridge.nativeSendKey(handle, vk, true, 0)
         NativeBridge.nativeSendKey(handle, vk, false, 0)
+        latch?.release()
     }
 
     /** Bound the mirror buffer: once nothing is composing, old text serves no purpose. */
@@ -1389,3 +1492,15 @@ private class HostTextConnection(
 /** The wire pads the controller-mouse toggle acts on: the ring's opener, else every open pad. */
 private fun padMouseTarget(ring: RingState, router: GamepadRouter?): Int =
     ring.opener?.let { 1 shl it } ?: (router?.padMask() ?: 0)
+
+/**
+ * A lambda that calls the newest [f] this composition passed in, for a pointer handler that keeps
+ * the lambda it started with. Two references to one local function are equal whatever they
+ * captured, so the state compares by instance; an equality check would keep the first one.
+ */
+@Composable
+internal fun <T> rememberLive(f: () -> T): () -> T {
+    val latest = remember { mutableStateOf(f, referentialEqualityPolicy()) }
+    latest.value = f
+    return remember { { latest.value() } }
+}

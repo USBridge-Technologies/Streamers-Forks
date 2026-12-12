@@ -51,8 +51,9 @@ private const val HOST_ACTIONS_TTL_MS = 300_000L
  * The engine is a [ConnectController], remembered here for the screen's life: the dial and its
  * wake fallback, trust, request access and the `punktfunk://` router, with the state they share.
  * This function runs the effects that feed it (the browse, the probe sweep, host actions, what
- * each host has up) and the acts only this screen has. What is drawn lives beside it:
- * [ConnectGrid], the host page ([HostDetailScreen]) in the grid's place while one is open, and
+ * each host has up and whether it lists several profiles) and the acts only this screen has.
+ * What is drawn lives beside it: [ConnectGrid], the host page ([HostDetailScreen]) in the grid's
+ * place while one is open, and
  * [ConnectPrompts] over both. Each takes what it displays and hands back what was pressed.
  */
 @Composable
@@ -90,8 +91,8 @@ fun ConnectScreen(
     // The host streams at exactly this mode; "Native" settings resolve from the device display.
     val (w, h, hz) = settings.effectiveMode(context)
 
-    // Back from the background the browse sat idle with its re-query interval doubling: ask again,
-    // so returning to the screen is enough. Not on first entry, where ON_RESUME fires right after
+    // Back from the background the browse is idle, its re-query interval doubling: ask again, so
+    // returning to the screen is enough. Not on first entry, where ON_RESUME fires right after
     // the effect below starts the browse.
     DisposableEffect(Unit) {
         val lifecycle = (context as? LifecycleOwner)?.lifecycle
@@ -129,16 +130,13 @@ fun ConnectScreen(
             discovered.forEach { dh ->
                 val kh = saved.firstOrNull { it.matches(dh) } ?: return@forEach
                 if (knownHostStore.learnName(kh, dh.name)) any = true
-                if (dh.mac.isNotEmpty() && kh.mac != dh.mac) {
-                    knownHostStore.learnMac(kh, dh.mac)
-                    any = true
-                }
+                if (knownHostStore.learnMac(kh, dh.mac)) any = true
                 // Same for the OS-identity chain, so the card's icon survives the host sleeping.
                 if (dh.os.isNotEmpty() && kh.os != dh.os) {
                     knownHostStore.learnOs(kh, dh.os)
                     any = true
                 }
-                // And the mgmt port, so a host that moved off 47990 keeps its library once this
+                // And the mgmt port, so a host off DEFAULT_MGMT_PORT keeps its library once this
                 // device can no longer see the advert (VPN, routed subnet, multicast-dead Wi-Fi).
                 val mgmt = dh.mgmtPort
                 if (mgmt != null && kh.mgmtPort != mgmt) {
@@ -205,6 +203,8 @@ fun ConnectScreen(
     }
     // The title each paired host has up, by fingerprint: a card's "Playing …". Asked every lap.
     var nowPlaying by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    // The hosts that list two profiles or more, by fingerprint: where Switch profile is a choice.
+    var multiProfile by remember { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(ctl.savedHosts, ctl.identity) {
         val id = ctl.identity ?: return@LaunchedEffect
         while (true) {
@@ -219,12 +219,12 @@ fun ConnectScreen(
                 recordScreens(
                     kh.fpHex,
                     withContext(Dispatchers.IO) {
-                        DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                        DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
                     },
                 )
                 val up = withContext(Dispatchers.IO) {
                     LibraryClient.fetchRunning(
-                        kh.address, kh.effectiveMgmtPort, id.certPem, id.privateKeyPem, kh.fpHex, kh.port,
+                        kh.address, kh.effectiveMgmtPort, id, kh.pins, kh.port,
                     )
                 }.firstOrNull { it.isUp }?.title
                 nowPlaying = if (up == null) nowPlaying - kh.fpHex else nowPlaying + (kh.fpHex to up)
@@ -232,9 +232,18 @@ fun ConnectScreen(
                 // Stamp BEFORE the request, so a slow host cannot make every lap ask again.
                 hostActionsAt = hostActionsAt + (kh.fpHex to now)
                 val found = withContext(Dispatchers.IO) {
-                    HostActions.list(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                    HostActions.list(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
                 }
                 hostActions = hostActions + (kh.fpHex to found)
+                // A failed answer keeps what the host listed before.
+                when (val listing = withContext(Dispatchers.IO) {
+                    HostProfiles.fetch(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
+                }) {
+                    is ProfilesAnswer.Listed ->
+                        multiProfile = if (listing.rows.size > 1) multiProfile + kh.fpHex else multiProfile - kh.fpHex
+                    ProfilesAnswer.NoProfiles -> multiProfile = multiProfile - kh.fpHex
+                    is ProfilesAnswer.Failed -> {}
+                }
             }
             delay(30_000)
         }
@@ -284,12 +293,10 @@ fun ConnectScreen(
         ctl.refreshHosts()
     }
 
-    // "Copy link" — the self-emitted form every other client already hands out
-    // (design/client-deep-links.md §4): the host's STABLE id first, with `host=` and `fp=` alongside,
-    // so a link written today still lands on the right box after the host changes address or this
-    // client is reinstalled. A PINNED card copies its own preset with it, because that combination
-    // is the thing being copied; a host card copies no preset at all and so keeps honouring the
-    // host's binding, exactly like a tap on it does.
+    // "Copy link" — the self-emitted form (design/client-deep-links.md §4): the host's STABLE id
+    // first, with `host=` and `fp=` alongside, so it survives an address change and degrades to a
+    // confirmation sheet when the record is gone. A PINNED card copies its own preset; a host card
+    // copies none and keeps honouring the host's binding, like a tap on it.
     fun copyLink(kh: KnownHost, pin: StreamPreset?) {
         val url = DeepLinks.forHost(kh, preset = pin?.id).toUrl()
         val copied = putLinkOnClipboard(context, url)
@@ -314,7 +321,7 @@ fun ConnectScreen(
         scope.launch {
             ctl.notice = withContext(Dispatchers.IO) {
                 HostActions.invoke(
-                    id, kh.address, kh.effectiveMgmtPort, kh.fpHex, name, a.id, action, kh.port,
+                    id, kh.address, kh.effectiveMgmtPort, kh.pins, name, a.id, action, kh.port,
                 )
             }.words(context.resources)
         }
@@ -343,8 +350,8 @@ fun ConnectScreen(
         scope.launch {
             val (refused, found) = withContext(Dispatchers.IO) {
                 DisplayTargets.setPick(
-                    id, kh.address, kh.effectiveMgmtPort, kh.fpHex, pick, row.label, kh.port,
-                ) to DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                    id, kh.address, kh.effectiveMgmtPort, kh.pins, pick, row.label, kh.port,
+                ) to DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
             }
             recordScreens(kh.fpHex, found)
             refused?.let { ctl.status = it.words(res) }
@@ -357,7 +364,7 @@ fun ConnectScreen(
         switching = kh to null
         scope.launch {
             val answer = withContext(Dispatchers.IO) {
-                HostProfiles.fetch(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                HostProfiles.fetch(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
             }
             if (switching?.first?.id == kh.id) switching = kh to answer
         }
@@ -433,12 +440,21 @@ fun ConnectScreen(
                 connect = { ctl.connect(kh.address, kh.port, saved = kh) },
                 // The fetch authenticates with the pinned identity, so only a paired host browses.
                 browse = if (kh.paired) ({ onOpenLibrary(kh, null) }) else null,
-                switchProfile = if (kh.paired && kh.asProfile != null) ({ switchProfile(kh) }) else null,
+                switchProfile = if (kh.canSwitchProfile(multiProfile)) ({ switchProfile(kh) }) else null,
                 bind = { id -> write { HostRecords.bindPreset(knownHostStore, it, id, null) } },
                 togglePin = { id -> write { HostRecords.togglePin(knownHostStore, it, id) } },
                 pickScreen = { row -> pickScreen(kh, row) },
                 edit = { editTarget = kh },
+                giveAddress = { typed ->
+                    write {
+                        val (addr, port) = DeepLinks.typedHost(typed, it.port)
+                        if (addr.isNotEmpty()) knownHostStore.save(it.given(addr, port))
+                    }
+                },
+                useAddress = { row -> write { knownHostStore.save(it.movedTo(row.address, row.port)) } },
+                removeAddress = { row -> write { knownHostStore.save(it.withoutAddress(row.address, row.port)) } },
                 setClipboard = { on -> write { HostRecords.setClipboard(knownHostStore, it, on) } },
+                setKeepAddress = { on -> write { HostRecords.setKeepAddress(knownHostStore, it, on) } },
                 speedTest = { startSpeedTest(HostCardEntry(kh, null)) },
                 copyLink = { copyLink(kh, null) },
                 pair = {
@@ -476,6 +492,7 @@ fun ConnectScreen(
             onDetails = { kh -> detailId = kh.id },
             onWake = { kh -> ctl.wakeHost(kh) },
             onSwitchProfile = { kh -> switchProfile(kh) },
+            multiProfile = multiProfile,
             screens = screens,
             nowPlaying = nowPlaying,
             onCopyLink = { kh, pin -> copyLink(kh, pin) },
@@ -488,10 +505,8 @@ fun ConnectScreen(
         )
     }
 
-    // Add Host stayed behind while the other modals moved into ConnectPrompts: its form fields are
-    // remembered HERE, on purpose, so a half-typed address survives the sheet being dismissed and
-    // reopened. Moving the block without moving that state would quietly change what a dismiss
-    // costs; moving both is a separate decision from this one.
+    // Add Host is not in ConnectPrompts: its form fields are remembered HERE, so a half-typed
+    // address survives the sheet being dismissed and reopened.
     if (showManualSheet) {
         AddHostSheet(
             hostName = hostName,
@@ -534,7 +549,7 @@ fun ConnectScreen(
         ProfilePickerDialog(
             hostName = kh.name.ifBlank { kh.address },
             answer = answer,
-            saved = kh.asProfile,
+            saved = kh.remembered,
             gone = null,
             art = rememberProfileArt(kh),
             onPick = { pick ->
@@ -543,6 +558,11 @@ fun ConnectScreen(
                 switching = null
             },
             onDismiss = { switching = null },
+            onAskEveryTime = {
+                HostRecords.savePick(knownHostStore, kh, null)
+                ctl.refreshHosts()
+                switching = null
+            },
         )
     }
 
@@ -622,7 +642,8 @@ fun ConnectScreen(
 /**
  * One entry in the saved-hosts grid: a host's own card ([pin] null), or one of its pinned
  * host+preset cards. Pins are additive presentation state on the host record — never duplicated
- * host entries, which would fork pairing, trust and renames (design §5.2a).
+ * host entries, which would fork pairing, trust and renames
+ * (design/client-settings-profiles.md §5.2a).
  */
 internal data class HostCardEntry(val host: KnownHost, val pin: StreamPreset?) {
     val key: String get() = "card-${host.id}-${pin?.id ?: "primary"}"
@@ -651,27 +672,24 @@ internal fun hasLocalNetworkPermission(context: Context): Boolean =
         PackageManager.PERMISSION_GRANTED
 
 /**
- * True when a saved host and a discovered advert are the same machine. Two known fingerprints
- * decide it alone — it survives a DHCP address change, and it keeps the other OS of a dual-boot
- * box (one lease, one MAC, a certificate each) out of the record already saved for the first.
- * Only when one side is unpinned does the address answer. Mirrors the Apple client's
- * `StoredHost.matches` and the Rust `discovery::same_host`; de-dupes "Discovered" against
- * "Saved hosts".
+ * True when a saved host and a discovered advert are the same machine. The fingerprints decide it
+ * alone, by the name or by the ML-DSA-87 pin ([KnownHost.names]) — it survives a DHCP address
+ * change, and it keeps the other OS of a dual-boot box (one lease, one MAC, a certificate each)
+ * out of the record already saved for the first. Only when neither pair has both sides does the
+ * address answer. Mirrors the Apple client's `StoredHost.matches` and the Rust
+ * `discovery::same_host`; de-dupes "Discovered" against "Saved hosts".
  */
-internal fun KnownHost.matches(dh: DiscoveredHost): Boolean {
-    val advFp = dh.fingerprint?.lowercase()
-    if (!advFp.isNullOrEmpty() && fpHex.isNotEmpty()) return fpHex.lowercase() == advFp
-    return address == dh.host && port == dh.port
-}
+internal fun KnownHost.matches(dh: DiscoveredHost): Boolean =
+    names(dh.fingerprint, dh.pq) ?: (address == dh.host && port == dh.port)
 
 /**
  * True when a saved host is reachable RIGHT NOW: it answered the last QUIC probe. Deliberately NOT
  * "advertising on mDNS" — an advert is a cache entry a sleeping host keeps alive for up to 75
- * minutes, so reading it as presence left the pip green and Wake-on-LAN silent for exactly the
- * machine that needed waking. It also never covered a routed host (Tailscale/VPN), which answers a
- * dial it never advertised for.
+ * minutes, so reading it as presence would leave the pip green and Wake-on-LAN silent for exactly
+ * the machine that needs waking. It also never covers a routed host (Tailscale/VPN), which answers
+ * a dial it never advertised for.
  *
- * `internal`, not private: the touch grid draws the same pip in its own file now, and the console's
- * tile builder is handed this as a lambda so it never has to know what "reachable" is made of.
+ * `internal`, not private: ConnectGrid draws the same pip. The console tests `id in reachable`
+ * itself (ConsoleJson).
  */
 internal fun KnownHost.isOnline(reachable: Set<String>): Boolean = id in reachable

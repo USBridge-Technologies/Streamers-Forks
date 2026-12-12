@@ -26,12 +26,13 @@ pub enum PunktfunkError {
     Timeout,
     #[error("session closed")]
     Closed,
-    /// Host turned this connection away with a typed
-    /// [`crate::reject::RejectReason`], and the sentence it sent with it: empty when it had
-    /// none, and already sanitized. Distinct from transport ([`Self::Io`] / [`Self::Timeout`])
-    /// and a failed PIN ([`Self::Crypto`]).
+    /// Host turned this connection away with a typed [`crate::reject::RejectReason`], and
+    /// what it said with it, already sanitized: its sentence (`reason`, empty when it had
+    /// none) and, from a host that sent its `Refused` frame, the message that sentence is with
+    /// its values (`reason_id` empty otherwise). Distinct from transport ([`Self::Io`] /
+    /// [`Self::Timeout`]) and a failed PIN ([`Self::Crypto`]).
     #[error("rejected by host: {0}")]
-    Rejected(crate::reject::RejectReason, String),
+    Rejected(crate::reject::RejectReason, crate::quic::Refused),
 }
 
 pub type Result<T> = core::result::Result<T, PunktfunkError>;
@@ -75,6 +76,8 @@ pub enum PunktfunkStatus {
     RejectedSeatOccupied = -35,
     RejectedSeatUnavailable = -36,
     RejectedProfileLocked = -37,
+    RejectedPairAgain = -38,
+    RejectedHostNeedsUpdate = -39,
     Panic = -99,
 }
 
@@ -111,6 +114,8 @@ impl PunktfunkError {
                     R::SeatOccupied => PunktfunkStatus::RejectedSeatOccupied,
                     R::SeatUnavailable => PunktfunkStatus::RejectedSeatUnavailable,
                     R::ProfileLocked => PunktfunkStatus::RejectedProfileLocked,
+                    R::PairAgain => PunktfunkStatus::RejectedPairAgain,
+                    R::HostNeedsUpdate => PunktfunkStatus::RejectedHostNeedsUpdate,
                 }
             }
         }

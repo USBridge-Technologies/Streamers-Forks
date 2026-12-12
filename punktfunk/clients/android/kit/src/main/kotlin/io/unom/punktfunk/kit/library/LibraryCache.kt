@@ -9,14 +9,9 @@ import java.security.MessageDigest
 // On-disk cache for a host's library CATALOG — the list of titles, not their art. The Android
 // mirror of the Apple client's `LibraryCache.swift` and the Rust `pf_client_core::library_cache`.
 //
-// Cover art has been cached on disk for a while; the catalog behind it never was. Every visit to a
-// library refetched `GET /api/v1/library` and showed a spinner until that call returned. A host
-// that is asleep, or simply not reachable yet, therefore had an EMPTY library — which is the
-// opposite of what a player wants from the screen they use to decide what to play, and it makes
-// waking a host on library entry pointless: there would be nothing to look at while it boots.
-//
-// So the catalog is cached per host and rendered immediately, marked stale, and reconciled when the
-// host answers.
+// The catalog is cached per host and rendered immediately, marked stale, and reconciled when the
+// host answers. A host that is asleep, or not reachable yet, still shows its last-known library,
+// so waking a host on library entry leaves something to look at while it boots.
 //
 // Cache directory (`context.cacheDir`), not files: every byte is re-derivable from the host, so
 // Android is welcome to evict it under storage pressure. Unlike art, a catalog is small (a few
@@ -35,9 +30,8 @@ class LibraryCache(private val directory: File) {
      * This host's last-known catalog as [profile] plays it (null: the box's), or null if there is
      * no usable one. A shelf never shows another profile's titles.
      *
-     * A catalog written by an older build whose [GameEntry] had different fields decodes to null
-     * rather than throwing: a miss costs one fetch, which is what would have happened anyway.
-     * Never surfaced as an error.
+     * A file that does not decode (truncated, or not a catalog) reads as null rather than
+     * throwing: a miss costs one fetch. Never surfaced as an error.
      */
     fun load(hostKey: String, profile: String?): CachedLibrary? = try {
         val file = pathFor(hostKey, profile)
@@ -69,10 +63,11 @@ class LibraryCache(private val directory: File) {
                 .put("fetchedAt", fetchedAt)
                 .put("games", JSONArray().apply { games.forEach { put(encode(it)) } })
             // Write-then-rename: an app killed mid-write must not leave a half-file that the next
-            // launch reads as a corrupt catalog.
+            // launch reads as a corrupt catalog. Each write has its own temp file, so two writers
+            // of one host (a load and a library watch) never interleave in it.
             val target = pathFor(hostKey, profile)
             target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
+            val tmp = File.createTempFile(target.name, ".tmp", target.parentFile)
             tmp.writeText(root.toString())
             if (!tmp.renameTo(target)) {
                 tmp.delete()
@@ -139,6 +134,7 @@ class LibraryCache(private val directory: File) {
             g.releaseYear?.let { put("release_year", it) }
             if (g.genres.isNotEmpty()) put("genres", JSONArray(g.genres))
             g.stats?.let { put("stats", it.toJson()) }
+            g.install?.let { put("install", it.toJson()) }
             g.overrides?.let { put("overrides", it.toJson()) }
         }
 
@@ -162,6 +158,7 @@ class LibraryCache(private val directory: File) {
                 ?.let { a -> List(a.length()) { a.optString(it) }.filter { it.isNotBlank() } }
                 ?: emptyList(),
             stats = GameStats.from(o.optJSONObject("stats")),
+            install = TitleInstall.from(o.optJSONObject("install")),
             overrides = GameOverrides.from(o.optJSONObject("overrides")),
         )
     }

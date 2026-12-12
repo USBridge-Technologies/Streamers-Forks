@@ -43,10 +43,7 @@ pub fn speaker_active(mode: &str) -> bool {
         "mix" => {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                tracing::info!(
-                    "pad_speaker=\"mix\" is not implemented yet (TODO: fold the DS5 speaker \
-                     stream into the main session audio) — treating it as \"off\""
-                );
+                tracing::info!("pad_speaker=\"mix\" is not implemented — treating it as \"off\"");
             });
             false
         }
@@ -169,7 +166,8 @@ pub(crate) fn props_say_ds5(
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SinkNode {
-    /// Registry global id for [`pin_sink_volume`]. `0` = no walk produced this node (fixtures, named-but-unseen split parent).
+    /// Registry global id for `pin_sink_volume` (`pipewire.rs`). `0` = no walk produced this
+    /// node (fixtures, named-but-unseen split parent).
     pub(crate) id: u32,
     /// `node.name` — stream `target.object`.
     pub(crate) name: String,
@@ -220,8 +218,8 @@ pub(crate) fn is_unpositioned(positions: &[String]) -> bool {
 /// headphone jack. First match wins (v1: one pad).
 ///
 /// Public four-channel sinks beat the hidden `Audio/Sink/Internal` parent. On UCM
-/// split cards the parent is `AUX0..AUX3` with AUX0 dead / AUX1 = speaker, so
-/// index-exact speaker-on-0/1 throws away the left speaker. The public
+/// split cards the parent is `AUX0..AUX3` and the speaker plays AUX1 only (AUX0 is
+/// headphone-left), so index-exact speaker-on-0/1 throws away the left speaker. The public
 /// `SpeakerHaptic` sink folds 0/1 onto AUX1 and passes the coils. Pro Audio's
 /// public `AUX` quad is caught first.
 #[cfg(any(target_os = "linux", test))]
@@ -270,7 +268,8 @@ pub(crate) struct CardProfile {
     pub(crate) index: u32,
     pub(crate) name: String,
     pub(crate) description: String,
-    /// `SPA_PARAM_PROFILE_available` ≠ `no`. Selecting `no` leaves the card where it was.
+    /// `SPA_PARAM_PROFILE_available` ≠ `no`. ACP marks a profile `no` when every port of one
+    /// direction is unavailable (an unplugged jack), yet still switches to it (PipeWire 1.6).
     pub(crate) available: bool,
 }
 
@@ -349,8 +348,8 @@ pub(crate) fn container_guid_from_blob(bytes: &[u8]) -> Option<String> {
     ))
 }
 
-/// Pad-audio renderer: 0xD1 consumer. Opens the sink on the first frame so a session without
-/// a DualSense is an idle 10 ms poll. Exits on the session stop flag or the plane closing.
+/// Pad-audio renderer: 0xD1 consumer. Opens the sink on the first frame, so a session without
+/// a DualSense opens nothing. Exits on the session stop flag or the plane closing.
 pub(crate) fn spawn(
     connector: Arc<NativeClient>,
     stop: Arc<AtomicBool>,
@@ -378,7 +377,9 @@ fn run(connector: &NativeClient, stop: &AtomicBool, haptics: bool, speaker: bool
     let mut retry_at = Instant::now();
     let mut backoff = RETRY_MIN;
     while !stop.load(Ordering::SeqCst) {
-        let Some(f) = connector.next_pad_audio(Duration::from_millis(10)) else {
+        // A frame returns at once. The timeout only bounds how late `stop` and the session's
+        // end are seen, as on the main audio thread.
+        let Some(f) = connector.next_pad_audio(Duration::from_millis(100)) else {
             if connector.is_session_ended() {
                 break;
             }
@@ -397,7 +398,7 @@ fn run(connector: &NativeClient, stop: &AtomicBool, haptics: bool, speaker: bool
                     tracing::info!(
                         rendered = p,
                         ignored = f.pad,
-                        "pad audio from a second pad — v1 renders one physical DualSense"
+                        "pad audio from a second pad — only one DualSense renders"
                     );
                 }
                 continue;

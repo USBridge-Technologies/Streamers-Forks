@@ -1,16 +1,18 @@
 //! A sentence the host sent by the id of its message, in this app's language.
 //!
 //! The host names the message beside its English: an API error's `code` and `params`, a seat
-//! line's `detail_id`, a launch verdict's `message_id`, a close code's `reject_<token>`. An id
-//! this build has no message for, such as a newer host's, reads as the host's own English.
+//! line's `detail_id`, a launch verdict's `message_id`, a close code's `reject_<token>`, a
+//! refusal's `close_*` id. An id this build has no message for, such as a newer host's, reads
+//! as the host's own English.
 //! The host's screen echo is a reason code this app words itself ([`screen_wish_line`]).
 //! `clients/shared/host-text-vectors.json` pins the sentences for the Kotlin and Swift copies.
+//! [`shown`] is host or advert text as a terminal prints it.
 
 use punktfunk_core::quic::v2::hello::{RoleReason, ScreenWish};
 
-/// What a host may ask this app to say: its API errors, seat lines, launch verdicts and
-/// refusals. Any other message is the app's own.
-const IDS: [&str; 4] = ["apierr_", "launch_", "seatline_", "reject_"];
+/// What a host may ask this app to say: its API errors, seat lines, launch verdicts, close codes
+/// and refusals. Any other message is the app's own.
+const IDS: [&str; 5] = ["apierr_", "launch_", "seatline_", "reject_", "close_"];
 
 /// The message `id` names, filled from `params` (placeholder name, value), else `english`.
 /// A `count` parameter picks the plural form.
@@ -67,6 +69,12 @@ pub fn api_error(body: &str) -> Option<String> {
     (!said.is_empty()).then_some(said)
 }
 
+/// Host or advert text as a command line prints it: every control character (C0, DEL, C1) is
+/// dropped, so a name can't carry a terminal escape, a carriage return or a line break.
+pub fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// The stream-start line for a screen the session did not get as asked: `reason` from the
 /// host's echo, `wish` the preset's. The held monitors need no wish to name; any other reason
 /// names the wished role, or a monitor wish's connector. `None` when there is nothing to say.
@@ -87,9 +95,60 @@ pub fn screen_wish_line(wish: Option<&ScreenWish>, reason: RoleReason) -> Option
     }
 }
 
+/// The one line a session owes about its screen at start: that it is another device's, else
+/// why it is not the one asked ([`crate::host_text::screen_wish_line`]). One, because the
+/// presenter shows one notice at a time; the shared screen explains a lost wish too.
+pub fn start_line(
+    shared: bool,
+    wish: Option<&punktfunk_core::quic::v2::hello::ScreenWish>,
+    echo: Option<punktfunk_core::quic::v2::hello::RoleEcho>,
+) -> Option<String> {
+    if shared {
+        return Some(pf_l10n::client::notice_shared_screen().into());
+    }
+    crate::host_text::screen_wish_line(wish, echo?.reason)
+}
+
+/// The line a launch verdict owes the player: the host's message in this app's language when it
+/// names one this build has, else its English. `None` when the player got their game.
+pub fn launch_notice(outcome: &punktfunk_core::quic::LaunchOutcome) -> Option<String> {
+    if !outcome.kind.needs_telling()
+        || (outcome.message.is_empty() && outcome.message_id.is_empty())
+    {
+        return None;
+    }
+    let params: Vec<(&str, &str)> = outcome
+        .message_params
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let said = crate::host_text::word(&outcome.message_id, &params, &outcome.message);
+    (!said.is_empty()).then_some(said)
+}
+
+/// The line a launch hold ends with: the verdict's ([`launch_notice`]) when the host started
+/// nothing, refused or closed again at once. `None` for a game the player got, and for a host
+/// that said nothing, which leaves the hold to its own clock.
+pub fn launch_refusal(outcome: &punktfunk_core::quic::LaunchOutcome) -> Option<String> {
+    use punktfunk_core::quic::LaunchOutcomeKind;
+    let started_nothing = matches!(
+        outcome.kind,
+        LaunchOutcomeKind::Refused | LaunchOutcomeKind::Failed
+    );
+    launch_notice(outcome).filter(|_| started_nothing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An escape sequence, a line break or a C1 control prints as its visible characters only.
+    #[test]
+    fn shown_drops_control_characters() {
+        assert_eq!(shown("desk\u{1b}]0;title\u{7}"), "desk]0;title");
+        assert_eq!(shown("a\r\nb\tc\u{9b}2J\u{7f}"), "abc2J");
+        assert_eq!(shown("Wohnzimmer-PC ✓"), "Wohnzimmer-PC ✓");
+    }
 
     /// Every case of the shared file words as its `sentence`, and an id this build does not
     /// know, or one that is not the host's to ask for, as the host's `english`.
@@ -180,5 +239,86 @@ mod tests {
         );
         assert_eq!(api_error("<html>"), None);
         assert_eq!(api_error(r#"{"error":""}"#), None);
+    }
+
+    /// A preset's wish the host did not grant is said at start; a granted one, a session with
+    /// no echo, and a shared screen's say nothing of it.
+    #[test]
+    fn a_lost_screen_wish_is_said_at_start() {
+        use punktfunk_core::quic::v2::hello::{Role, RoleEcho, RoleReason, ScreenWish};
+        let echo = |reason| {
+            Some(RoleEcho {
+                role: Some(Role::Main),
+                reason,
+            })
+        };
+        let second = Some(&ScreenWish::Second);
+        assert_eq!(
+            start_line(false, second, echo(RoleReason::NotAllowed)).as_deref(),
+            Some("Couldn't use Second screen — only the host's owner can change the screen for this device")
+        );
+        assert_eq!(start_line(false, second, echo(RoleReason::AsAsked)), None);
+        assert_eq!(start_line(false, second, None), None, "an older host");
+        assert_eq!(
+            start_line(true, second, echo(RoleReason::NotAllowed)),
+            start_line(true, None, None),
+            "the shared screen is the one line"
+        );
+    }
+
+    /// A verdict that names its message reads in the app's language; one from a newer host, or
+    /// from an old one, reads as the host's English.
+    #[test]
+    fn a_launch_verdict_is_worded_by_its_message() {
+        use punktfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind};
+        let failed = |id: &str| {
+            LaunchOutcome::new(LaunchOutcomeKind::Failed, "The host's English.")
+                .worded(id, &[("title", "Quail"), ("seconds", "4")])
+        };
+        let known = failed("launch_closed_at_once");
+        assert_eq!(
+            launch_notice(&known).as_deref(),
+            Some("Couldn't start Quail \u{2014} it closed again after 4 s")
+        );
+        pf_l10n::with_language("en-XA", || {
+            let said = launch_notice(&known).unwrap();
+            assert!(said.starts_with('[') && said.contains("Quail"), "{said}");
+        });
+        assert_eq!(
+            launch_notice(&failed("launch_from_a_newer_host")).as_deref(),
+            Some("The host's English.")
+        );
+        let spawned = LaunchOutcome::new(LaunchOutcomeKind::Spawned, "Started.");
+        assert_eq!(launch_notice(&spawned), None);
+    }
+
+    /// A launch the host did not start ends the hold with its worded line; any other verdict,
+    /// or a refusal that says nothing, leaves the hold alone.
+    #[test]
+    fn only_a_launch_that_started_nothing_ends_the_hold() {
+        use punktfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind as Kind};
+        let closed = LaunchOutcome::new(Kind::Failed, "The host's English.").worded(
+            "launch_closed_at_once",
+            &[("title", "Quail"), ("seconds", "4")],
+        );
+        assert_eq!(
+            launch_refusal(&closed).as_deref(),
+            Some("Couldn't start Quail \u{2014} it closed again after 4 s")
+        );
+        let refused = LaunchOutcome::new(Kind::Refused, "Dota 2 is already running elsewhere.");
+        assert_eq!(
+            launch_refusal(&refused).as_deref(),
+            Some("Dota 2 is already running elsewhere.")
+        );
+        assert_eq!(launch_refusal(&LaunchOutcome::new(Kind::Refused, "")), None);
+        for kind in [
+            Kind::Spawned,
+            Kind::Adopted,
+            Kind::AdoptedUnknown,
+            Kind::SignInNeeded,
+        ] {
+            let said = LaunchOutcome::new(kind, "Quail was started a moment ago.");
+            assert_eq!(launch_refusal(&said), None, "{kind:?} is no refusal");
+        }
     }
 }

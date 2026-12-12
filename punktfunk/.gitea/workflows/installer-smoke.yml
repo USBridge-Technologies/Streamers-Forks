@@ -7,7 +7,7 @@
 # It drives the SHIPPED path end to end: scripts/install.sh, the stub, with
 # PUNKTFUNK_SETUP_BIN pointed at a punktfunk-setup built FROM THIS TREE. So the stub's argument
 # passing is under test alongside the installer, and the published binary is never involved —
-# only the probe job touches that (design/installer-v2.md WP4.3).
+# only the probe job touches that (design/installer-v2.md §6 and M4).
 #
 # Path-filtered on purpose: it pulls ~100 MB of packages per family, so it runs when the
 # installer or its fact source changes, not on every push. The cheap halves run in ci.yml on
@@ -23,7 +23,7 @@ on:
     paths:
       - 'l10n/**'
       - scripts/install.sh
-      - data/platforms.json
+      - packaging/platforms.json
       - crates/install/punktfunk-setup/**
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
@@ -35,7 +35,7 @@ on:
     paths:
       - 'l10n/**'
       - scripts/install.sh
-      - data/platforms.json
+      - packaging/platforms.json
       - crates/install/punktfunk-setup/**
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
@@ -47,7 +47,7 @@ on:
 jobs:
   # One static binary the family containers can all run, built from the PR's tree. musl needs no
   # C cross-toolchain here: the crate is pure Rust, so rust-lld plus the target's self-contained
-  # crt objects link it (measured: 984 KB static-pie, seconds to build).
+  # crt objects link it.
   setup-binary:
     name: build punktfunk-setup (musl)
     runs-on: ubuntu-24.04
@@ -58,6 +58,16 @@ jobs:
       RUSTFLAGS: -C linker=rust-lld -C link-self-contained=yes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # cargo clones every git dependency to resolve the workspace, windows-rs among them
+      # (1.5 GB), though this builds one crate. Restore only: ci.yml's push run saves the key.
+      - name: Restore cargo home
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-home-ci-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-home-ci-
       - name: Build the static installer from this tree
         run: |
           rustup target add x86_64-unknown-linux-musl
@@ -91,6 +101,21 @@ jobs:
         with:
           path: target/x86_64-unknown-linux-musl/release/punktfunk-setup
           key: punktfunk-setup-musl-${{ github.run_id }}
+      # A save the cache server refuses only warns: its 5 s lock wait loses to a stalled fsync.
+      # Look the entry up, and save once more after the stall if it is missing.
+      - id: saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/x86_64-unknown-linux-musl/release/punktfunk-setup
+          key: punktfunk-setup-musl-${{ github.run_id }}
+          lookup-only: true
+      - if: steps.saved.outputs.cache-hit != 'true'
+        run: sleep 30
+      - if: steps.saved.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/x86_64-unknown-linux-musl/release/punktfunk-setup
+          key: punktfunk-setup-musl-${{ github.run_id }}
 
   omarchy:
     name: omarchy integration self-check
@@ -119,7 +144,7 @@ jobs:
       PUNKTFUNK_SETUP_BIN: /usr/local/bin/punktfunk-setup
     steps:
       - name: Prepare the container
-        run: pacman -Syu --noconfirm --needed curl git nodejs && (pacman-key --init >/dev/null 2>&1 || true)
+        run: echo 'Server = http://192.168.1.58:8090/fastly.mirror.pkgbuild.com/$repo/os/$arch' > /etc/pacman.d/mirrorlist && pacman -Syu --noconfirm --needed curl git nodejs && (pacman-key --init >/dev/null 2>&1 || true)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -149,25 +174,34 @@ jobs:
           # script's own prerequisite (it says so and stops without it).
           - family: debian-13
             image: debian:trixie
-            prep: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git nodejs zstd
+            prep: sed -i 's|http://deb.debian.org/|http://192.168.1.58:8090/deb.debian.org/|' /etc/apt/sources.list.d/debian.sources && apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git nodejs zstd
             rmweb: apt-get purge -y punktfunk-web
             oncanary: grep -q ' canary main' /etc/apt/sources.list.d/punktfunk.list
             onstable: grep -q ' stable main' /etc/apt/sources.list.d/punktfunk.list
           # openh264 lives in fedora-cisco-openh264, hosted by Cisco rather than on the Fedora
-          # mirrors, and the runners cannot reach it — one unreachable package failed the whole
-          # transaction while the other 251 pulled at 15 MiB/s. It arrives as a weak dep of
+          # mirrors, and the runners cannot reach it — one unreachable package fails the whole
+          # transaction. It arrives as a weak dep of
           # other packages, and punktfunk vendors its own openh264, so dropping the repo costs the
           # smoke nothing. This is the debian row's --no-install-recommends, aimed at one repo.
           - family: fedora-44
             image: fedora:44
-            prep: rm -f /etc/yum.repos.d/fedora-cisco-openh264*.repo && dnf install -y -q curl git nodejs zstd
+            prep: rm -f /etc/yum.repos.d/fedora-cisco-openh264*.repo && sed -i -E -e 's/^metalink=/#metalink=/' -e 's|^#?baseurl=https?://download\.example/pub/fedora/linux|baseurl=http://192.168.1.58:8090/ftp.fau.de/fedora/linux|' /etc/yum.repos.d/fedora*.repo && dnf install -y -q curl git nodejs zstd
             rmweb: dnf remove -y punktfunk-web
             haveclient: rpm -q punktfunk-client
             oncanary: grep -q 'fedora-44-canary' /etc/yum.repos.d/punktfunk.repo
             onstable: grep -q 'rpm/fedora-44$' /etc/yum.repos.d/punktfunk.repo
+          # No mirror rewrite: ci-core's package mirror carries no openSUSE, so this row's
+          # packages come over the WAN.
+          - family: opensuse-tumbleweed
+            image: opensuse/tumbleweed
+            prep: zypper --non-interactive install curl git nodejs zstd tar gzip
+            rmweb: zypper --non-interactive remove punktfunk-web
+            haveclient: rpm -q punktfunk-client
+            oncanary: grep -q 'rpm/opensuse-tumbleweed-canary$' /etc/zypp/repos.d/punktfunk.repo
+            onstable: grep -q 'rpm/opensuse-tumbleweed$' /etc/zypp/repos.d/punktfunk.repo
           - family: arch
             image: archlinux:base
-            prep: pacman -Syu --noconfirm --needed curl git nodejs && (pacman-key --init >/dev/null 2>&1 || true)
+            prep: echo 'Server = http://192.168.1.58:8090/fastly.mirror.pkgbuild.com/$repo/os/$arch' > /etc/pacman.d/mirrorlist && pacman -Syu --noconfirm --needed curl git nodejs && (pacman-key --init >/dev/null 2>&1 || true)
             rmweb: pacman -Rns --noconfirm punktfunk-web
             haveclient: pacman -Q punktfunk-client
             # The published STABLE host and client each ship /usr/share/icons/.../
@@ -202,17 +236,17 @@ jobs:
           punktfunk-host detect-conflicts
       # The console is the whole management surface — pairing, approving a device, every setting.
       # A host without it can be installed and still be useless, so assert it by name: the binary
-      # the package puts on PATH and the user unit step 6 enables.
+      # the package puts on PATH and the user unit the installer's start step
+      # (`start_steps` in plan.rs) enables.
       - name: The web console is installed too
         run: |
           command -v punktfunk-web-server
           test -f /usr/lib/systemd/user/punktfunk-web.service
       - name: Re-running is a no-op install
         run: $PF --yes --no-start | grep -q 'already installed'
-      # The reported Fedora failure, as a test: a box that has the host but lost (or never got)
-      # the console must get one back from a re-run. Before the per-package check, the installer
-      # saw punktfunk-host on PATH, declared itself done, and left the box without a console
-      # while still printing the console's URL.
+      # A box that has the host but lost (or never got) the console must get one back from a
+      # re-run: the installer checks each package (`Facts::fully_installed`), not just
+      # punktfunk-host on PATH.
       - name: A host without a console gets one back on re-run
         run: |
           ${{ matrix.rmweb }}
@@ -252,7 +286,7 @@ jobs:
           test "$(punktfunk-host --version | head -1)" = "$canary_v" \
             || { echo "a bare re-run moved a canary box off $canary_v"; exit 1; }
           $PF --yes --no-start --channel stable
-      # M3: the client comes from the same family repo, so this is one more package from a
+      # The client comes from the same family repo, so this is one more package from a
       # repo the steps above already proved works. The flatpak fallback — the sysext boxes and
       # any distro without a repo — is deliberately NOT installed here: flatpak in a container
       # needs a session bus and buys nothing, so the crate's goldens assert its line instead.
@@ -274,5 +308,22 @@ jobs:
         run: |
           $PF --yes --uninstall
           ! command -v punktfunk-host
-          ! test -e /etc/apt/sources.list.d/punktfunk.list -o -e /etc/yum.repos.d/punktfunk.repo
+          ! test -e /etc/apt/sources.list.d/punktfunk.list -o -e /etc/yum.repos.d/punktfunk.repo \
+              -o -e /etc/zypp/repos.d/punktfunk.repo
           ! grep -q '^\[punktfunk\]' /etc/pacman.conf 2>/dev/null
+      # A plain uninstall keeps what a reinstall picks up. --delete-data deletes it, in the home
+      # and under /var/lib, and nothing beside it. `test !` and not a bare `!`: errexit skips
+      # a negated command.
+      - name: --delete-data takes Punktfunk's data, and only that
+        run: |
+          mkdir -p "$HOME/.config/punktfunk" "$HOME/.config/pf-smoke-other" /var/lib/punktfunk /var/lib/pf-smoke-other
+          touch "$HOME/.config/punktfunk/kept" "$HOME/.config/pf-smoke-other/kept" /var/lib/punktfunk/kept /var/lib/pf-smoke-other/kept
+          $PF --yes --uninstall
+          test -e "$HOME/.config/punktfunk/kept"
+          test -e /var/lib/punktfunk/kept
+          $PF --yes --uninstall --delete-data
+          test ! -e "$HOME/.config/punktfunk"
+          test ! -e /var/lib/punktfunk
+          test -e "$HOME/.config/pf-smoke-other/kept"
+          test -e /var/lib/pf-smoke-other/kept
+          rm -rf "$HOME/.config/pf-smoke-other" /var/lib/pf-smoke-other

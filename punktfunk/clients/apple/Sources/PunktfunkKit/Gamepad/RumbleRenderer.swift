@@ -2,6 +2,7 @@ import CoreHaptics
 import Foundation
 import GameController
 import os
+import PunktfunkShared
 
 private let log = ClientLog(category: "gamepad")
 
@@ -47,7 +48,7 @@ enum RumbleTuning {
     static func amplitude(_ wire: UInt16) -> Float { Float(wire) / 65535 }
     /// Wire amplitude → DualSense HID motor byte, floored at 1 for a nonzero command: the top
     /// byte of a level below 0x0100 is 0, and a weak rumble must still move. Android's
-    /// `toAmplitude` floors the same way.
+    /// `wireAmplitudeToByte` floors the same way.
     static func hidByte(_ wire: UInt16) -> UInt8 {
         let b = UInt8(wire >> 8)
         return wire != 0 && b == 0 ? 1 : b
@@ -68,13 +69,14 @@ enum RumbleTuning {
 }
 
 /// Rumble → the active physical controller (CoreHaptics; a DualSense on macOS goes over raw HID
-/// instead, see `DualSenseHID`). Rumble is idempotent state on a lossy channel, and the
+/// instead, see `DualSenseHID`, and a Switch Pro on macOS plays the host's Switch rumble reports
+/// once they arrive, see `SwitchProHID`). Rumble is idempotent state on a lossy channel, and the
 /// actuator's divergence from that state is bounded:
 ///  1. **No infinite events.** A motor plays finite `segmentSeconds` segments; while the level
 ///     holds, the successor is scheduled on the engine timeline to start exactly when the
 ///     current segment expires. A leaked player therefore self-silences in ≤ `segmentSeconds`.
-///  2. **Idempotent targets.** An update equal to the current target (the host re-sends rumble
-///     state every 500 ms) is a liveness stamp, never a player rebuild.
+///  2. **Idempotent targets.** An update equal to the current target (the host's `RumbleLeases`
+///     renews an active level inside its TTL) is a liveness stamp, never a player rebuild.
 ///  3. **Zero is immediate, ramps are throttled.** (0,0) stops players the moment it lands;
 ///     nonzero→nonzero changes rebuild at most every `minRebakeSeconds` per motor.
 ///  4. **Escalating stop.** A throwing `player.stop` stops the whole engine, which is rebuilt
@@ -129,9 +131,9 @@ final class RumbleRenderer: @unchecked Sendable {
     private var high: Motor?
     /// The two Xbox impulse-trigger motors, when the pad offers
     /// `GCHapticsLocality.leftTrigger`/`.rightTrigger`. **Nil is the normal case** — every pad but
-    /// an Xbox One/Series/Elite has no such actuator, and the tree has already observed Xbox pads
-    /// on Apple exposing no haptics engine at all — so their absence is never logged and never
-    /// counts as a setup failure. Independent of the handle split: a pad may offer trigger
+    /// an Xbox One/Series/Elite has no such actuator, and an Xbox pad can expose no haptics
+    /// engine at all (see `broken`) — so their absence is never logged and never counts as a
+    /// setup failure. Independent of the handle split: a pad may offer trigger
     /// localities with or without split handles, and losing one does not implicate the other.
     private var leftTrigger: Motor?
     private var rightTrigger: Motor?
@@ -142,6 +144,8 @@ final class RumbleRenderer: @unchecked Sendable {
     /// evdev's `FF_RUMBLE` each carry exactly two magnitudes).
     private var target: (low: UInt16, high: UInt16, leftTrigger: UInt16, rightTrigger: UInt16) =
         (0, 0, 0, 0)
+    /// When `target` last changed.
+    private var targetChangedAt: ContinuousClock.Instant?
     /// Runs while anything is (or should be) audible: segment re-arm, throttled-level catch-up,
     /// engine rebuild after a reset, HID keepalive. Nil while silent,
     /// so an idle controller costs no timer wakeups and no radio traffic.
@@ -182,6 +186,15 @@ final class RumbleRenderer: @unchecked Sendable {
     private var dualSenseHID: DualSenseHID?
     private var lastHidWrite: (levels: (UInt8, UInt8), at: DispatchTime) =
         ((0, 0), DispatchTime(uptimeNanoseconds: 0))
+    /// Set from the host's first Switch rumble report for a Switch Pro. While set, those reports
+    /// own the motors: `target` still records each level command, and `render` plays none.
+    private var switchHID: SwitchProHID?
+    private var switchPacer: SwitchRumble.Pacer?
+    /// Runs every `SwitchRumble.tickMs` while the pacer is busy; the 50 ms ticker is too slow.
+    private var switchTicker: DispatchSourceTimer?
+    /// This controller plays levels only: it is not a Switch Pro, or its device did not open or
+    /// refused a write. `retarget` clears it.
+    private var levelsOnly = false
     #endif
 
     init(actuator: Actuator = .controller) {
@@ -198,6 +211,7 @@ final class RumbleRenderer: @unchecked Sendable {
         queue.async {
             self.teardown()
             self.closeHID()
+            self.closeSwitch()
             // A RELEASE clears the level; a swap keeps it (see `render` below). `updateTicker`
             // keys off `target`, so a non-zero one left behind here spins a 50 ms timer against
             // no controller for the rest of the process, and deallocates an active source.
@@ -240,6 +254,7 @@ final class RumbleRenderer: @unchecked Sendable {
             }
             guard next != self.target else { return }
             self.target = next
+            self.targetChangedAt = .now
             self.render()
         }
     }
@@ -253,14 +268,19 @@ final class RumbleRenderer: @unchecked Sendable {
             self.wasActive = false
             self.teardown()
             self.closeHID()
+            self.closeSwitch()
         }
     }
 
     // MARK: - Reconciliation (all on `queue`)
 
     /// Drive the actuators toward `target`. Idempotent — safe to call from every wire update,
-    /// tick, and retarget; when everything already matches it does nothing.
+    /// tick, and retarget; when everything already matches it does nothing. A pad playing the
+    /// host's Switch rumble reports gets nothing, and runs no ticker.
     private func render() {
+        #if os(macOS)
+        if switchPacer != nil { return }
+        #endif
         defer { updateTicker() }
         if renderHID() { return }
         guard !broken else { return }
@@ -459,7 +479,7 @@ final class RumbleRenderer: @unchecked Sendable {
             // the controller changes; latch off (retarget clears it) and say so once.
             log.info("rumble: active controller exposes no haptics engine — rumble unavailable")
             broken = true
-            reportHealth("This controller exposes no rumble engine to apps on this OS.")
+            reportHealth(String(localized: L10n.applePadtestHealthNoEngine))
             return
         }
         let localities = haptics.supportedLocalities
@@ -516,9 +536,7 @@ final class RumbleRenderer: @unchecked Sendable {
             // One failure is a hiccup; repeated ones are the wedged-service signature (every
             // XPC connection to gamecontrollerd.haptics breaks — no app on the device can
             // rumble until it relaunches). Say so instead of failing silently.
-            reportHealth(
-                "The system haptics service is refusing connections — no app can rumble a "
-                    + "controller right now. Rebooting the device usually clears it.")
+            reportHealth(String(localized: L10n.applePadtestHealthService))
         }
     }
 
@@ -530,7 +548,7 @@ final class RumbleRenderer: @unchecked Sendable {
         guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else {
             log.info("rumble: this device has no haptic actuator — device rumble unavailable")
             broken = true
-            reportHealth("This device has no haptic actuator.")
+            reportHealth(String(localized: L10n.applePadtestHealthNoActuator))
             return
         }
         do {
@@ -562,12 +580,10 @@ final class RumbleRenderer: @unchecked Sendable {
         // letting a haptics-only engine join it is a needless coupling that can get its
         // gamecontrollerd XPC connection interrupted (the repeated -4811 server-connection breaks).
         engine.playsHapticsOnly = true
-        // The haptic server can stop or reset the engine out from under us — app backgrounding, an
-        // audio-session interruption (a call, Siri, another audio app), or a server crash. Left
-        // unhandled the players go dead and every later rumble throws, latching rumble off for the
-        // rest of the session (the "rumble worked, then went spotty" failure). Tear down on the
-        // serial queue; the ticker (or the next wire update) lazily rebuilds the engine and
-        // re-renders the still-current target.
+        // The haptic server can stop or reset the engine out from under us (backgrounding, an
+        // audio-session interruption, a server crash); left unhandled, every later rumble throws.
+        // Tear down on the serial queue; the ticker (or the next wire update) lazily rebuilds
+        // the engine and re-renders the still-current target.
         engine.stoppedHandler = { [weak self] reason in
             log.info("rumble: haptic engine stopped (reason \(reason.rawValue, privacy: .public)) — will rebuild")
             self?.queue.async { self?.teardown() }
@@ -629,22 +645,27 @@ final class RumbleRenderer: @unchecked Sendable {
         let hid = DualSenseHID()
         // Ask for the device this renderer's controller actually is, so two attached DualSenses
         // do not both get driven through whichever one an unordered Set happened to yield first.
-        guard hid.open(preferringLocationID: Self.hidLocationID(for: c)) else { return }
+        let id = Self.hidLocationID(for: c, among: DualSenseHID.attachedLocationIDs()) {
+            $0.extendedGamepad is GCDualSenseGamepad
+        }
+        guard hid.open(preferringLocationID: id) else { return }
         dualSenseHID = hid
         #endif
     }
 
     #if os(macOS)
-    /// Correlate a `GCController` with an IOKit location id.
+    /// Correlate a `GCController` with an IOKit location id: `ids` are the attached devices of
+    /// the kind that `peer` picks out of GameController's controllers.
     ///
     /// GameController exposes no location id, so there is no direct mapping. What it does expose is
     /// a stable per-controller ordering, and IOKit's location ids are stable per port: pairing the
-    /// two by rank makes each renderer pick a *distinct* device, which is the property that was
-    /// missing. With one pad attached this is the same device it always was.
-    static func hidLocationID(for c: GCController) -> UInt32? {
-        let ids = DualSenseHID.attachedLocationIDs()
+    /// two by rank makes each renderer pick a *distinct* device. With one pad attached, that
+    /// pad's id is the answer.
+    static func hidLocationID(
+        for c: GCController, among ids: [UInt32], peer: (GCController) -> Bool
+    ) -> UInt32? {
         guard ids.count > 1 else { return ids.first }
-        let peers = GCController.controllers().filter { $0.extendedGamepad is GCDualSenseGamepad }
+        let peers = GCController.controllers().filter(peer)
         guard let rank = peers.firstIndex(where: { $0 === c }), rank < ids.count else {
             return ids.first
         }
@@ -683,7 +704,7 @@ final class RumbleRenderer: @unchecked Sendable {
                 // rebuilds it. Health is reported so the state is visible rather than silent.
                 log.error("rumble: HID write failed — dropping the handle, falling back")
                 closeHID()
-                reportHealth("Lost the direct connection to this DualSense; using the system path.")
+                reportHealth(String(localized: L10n.applePadtestHealthHidLost))
                 return false
             }
         }
@@ -698,6 +719,100 @@ final class RumbleRenderer: @unchecked Sendable {
         dualSenseHID?.close() // writes (0,0) before releasing
         dualSenseHID = nil
         lastHidWrite = ((0, 0), DispatchTime(uptimeNanoseconds: 0))
+        #endif
+    }
+
+    // MARK: - Switch Pro rumble reports (macOS)
+    //
+    // A game's rumble reports to the host's virtual Switch Pro, written to a physical Switch Pro
+    // over raw HID (see `SwitchProHID`). Runs on the serial `queue`, like the rest of the renderer.
+
+    #if os(macOS)
+    /// Play one of the host's Switch rumble reports. Only a Switch Pro whose device opens takes
+    /// them; from the first one they own its motors, and the level players stop.
+    func playSwitchReport(_ report: [UInt8]) {
+        queue.async { self.takeSwitchReport(report) }
+    }
+
+    private func takeSwitchReport(_ report: [UInt8]) {
+        let now = ContinuousClock.now
+        if switchPacer == nil {
+            guard !levelsOnly else { return }
+            guard let c = controller, Self.isSwitchPro(c) else {
+                levelsOnly = true
+                return
+            }
+            let hid = SwitchProHID()
+            let id = Self.hidLocationID(
+                for: c, among: SwitchProHID.attachedLocationIDs(), peer: Self.isSwitchPro)
+            guard hid.open(preferringLocationID: id) else {
+                levelsOnly = true
+                return
+            }
+            teardown()
+            ticker?.cancel()
+            ticker = nil
+            switchHID = hid
+            // Only level players that may still be writing make the first report wait.
+            let recent = targetChangedAt.map { now - $0 < SwitchRumble.settle } ?? false
+            let levels = target != (0, 0, 0, 0) || recent
+            switchPacer = SwitchRumble.Pacer(notBefore: levels ? now + SwitchRumble.settle : nil)
+        }
+        switchPacer?.take(report, now: now)
+        tickSwitch()
+    }
+
+    /// Write the report that is due, and keep the fast ticker running while the pacer is busy.
+    /// A refused write hands the motors back to the level path for this controller.
+    private func tickSwitch() {
+        guard let hid = switchHID else { return }
+        if let report = switchPacer?.due(.now), !hid.write(report) {
+            switchPacer = nil // no stop: the pad ends an unrefreshed rumble on its own
+            closeSwitch()
+            levelsOnly = true
+            render()
+            return
+        }
+        let busy = switchPacer?.busy ?? false
+        if busy, switchTicker == nil {
+            let tick = DispatchTimeInterval.milliseconds(SwitchRumble.tickMs)
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + tick, repeating: tick)
+            t.setEventHandler { [weak self] in self?.tickSwitch() }
+            t.resume()
+            switchTicker = t
+        } else if !busy, let t = switchTicker {
+            t.cancel()
+            switchTicker = nil
+        }
+    }
+
+    /// The controller is a Switch Pro Controller, as `GamepadManager` detects one.
+    static func isSwitchPro(_ c: GCController) -> Bool {
+        GamepadManager.padKind(c.extendedGamepad, productCategory: c.productCategory) == .switchPro
+    }
+    #endif
+
+    /// Stop the host's Switch rumble reports now and give the pad back, for a session that no
+    /// longer owns the pads. The next report takes the pad again.
+    func releaseSwitch() {
+        queue.async { self.closeSwitch() }
+    }
+
+    /// Release the Switch Pro. A report still playing gets a stop, written after the gap.
+    private func closeSwitch() {
+        #if os(macOS)
+        if let hid = switchHID, let wait = switchPacer?.stopWait(.now) {
+            let c = wait.components
+            Thread.sleep(forTimeInterval: Double(c.seconds) + Double(c.attoseconds) / 1e18)
+            _ = hid.write(SwitchRumble.neutral)
+        }
+        switchTicker?.cancel()
+        switchTicker = nil
+        switchHID?.close()
+        switchHID = nil
+        switchPacer = nil
+        levelsOnly = false
         #endif
     }
 

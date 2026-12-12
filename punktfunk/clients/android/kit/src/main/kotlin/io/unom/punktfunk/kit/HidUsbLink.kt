@@ -19,8 +19,8 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Generic USB transport for a client-captured HID controller — the device-agnostic half of what
- * [Sc2UsbLink] pioneered, now shared with the Sony capture ([DsCapture]). Claims the controller
+ * Generic USB transport for a client-captured HID controller — the device-agnostic half shared by
+ * [Sc2UsbLink] and the Sony capture ([DsCapture]). Claims the controller
  * interface(s) — `force = true` detaches the kernel/OS driver, so a captured pad can't
  * double-drive the ordinary InputDevice path — runs a multiplexed [UsbRequest] read loop, and
  * writes the host/capture's reports back to the device (interrupt-OUT when the interface has one,
@@ -30,8 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * to claim, and an optional keep-alive (feature reports re-sent on a firmware-watchdog cadence —
  * the SC2's lizard-mode refresh; a DualSense needs none).
  *
- * **Unplug is signalled, never inferred from silence:** a quiet controller is not a missing one
- * (an SC2 on-glass round tripped exactly this — a 5 s silence heuristic firing on an idle pad).
+ * **Unplug is signalled, never inferred from silence:** a quiet controller is not a missing one.
  * The real signals are [UsbManager.ACTION_USB_DEVICE_DETACHED] for this device, or `requestWait`
  * returning sustained hard errors (every transfer fails instantly once the fd is dead).
  */
@@ -63,25 +62,45 @@ class HidUsbLink(
 
     private val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
 
-    /** One claimed interface: its endpoints + the read state the reader thread owns. */
+    /** One claimed interface: its endpoints, the IN state the reader thread owns, and the OUT
+     *  state under the claim's lock. */
     private class Claim(
         val iface: UsbInterface,
         val epIn: UsbEndpoint,
         val epOut: UsbEndpoint?,
     ) {
-        // Direct: UsbRequest.queue copies a heap buffer into a fresh direct one on every report.
+        // Direct: for a heap buffer, UsbRequest.queue allocates a fresh direct one on every report
+        // and dequeue copies it back (API 37).
         val inBuf: ByteBuffer = ByteBuffer.allocateDirect(64)
         var inReq: UsbRequest? = null
-        var outReq: UsbRequest? = null
+        /** Set by the reader, closed and cleared under the claim's lock ([submitOut]). */
+        @Volatile var outReq: UsbRequest? = null
+        /** An OUT transfer is in flight. Under the claim's lock. */
         var outBusy = false
         /** Read by the keep-alive thread to find the interfaces that carry a pad. */
         @Volatile var reports = 0L
 
-        /** Pending OUT reports, submitted by the reader thread — only one thread may drive a
-         *  connection's [UsbRequest]s ([UsbDeviceConnection.requestWait] returns ANY completed
-         *  request; a second waiter would steal the reader's completions). See [OutReportQueue]
-         *  for what gets discarded when it fills, and why that is not simply "the oldest". */
+        /** Pending OUT reports. Any thread submits them ([submitOut]); only the reader waits for
+         *  completions ([UsbDeviceConnection.requestWait] returns ANY completed request; a second
+         *  waiter would steal the reader's). See [OutReportQueue] for what gets discarded when it
+         *  fills, and why that is not simply "the oldest". */
         val outQueue = OutReportQueue<ByteArray>()
+
+        /**
+         * Submit pending OUT reports until one is in flight or none is left. Called by [writeRaw]
+         * and by the reader on each OUT completion, so a report never waits for the reader's next
+         * wake. The claim's lock orders it with that completion and with the close in
+         * [finishReader]: a request is never queued twice, nor after it closed.
+         */
+        fun submitOut() {
+            synchronized(this) {
+                val req = outReq ?: return
+                while (!outBusy) {
+                    val data = outQueue.poll() ?: return
+                    outBusy = runCatching { req.queue(ByteBuffer.wrap(data)) }.getOrDefault(false)
+                }
+            }
+        }
     }
 
     private var connection: UsbDeviceConnection? = null
@@ -112,9 +131,9 @@ class HidUsbLink(
      * **Not a convenience — a correctness requirement.** `UsbDeviceConnection.requestWait()`
      * returns *any* completed request on that connection, and the same is true of the usbfs reap
      * ioctl underneath it: two independent transfer engines sharing one descriptor steal each
-     * other's completions. This link's reader owns its connection exclusively (see the note on
-     * [Claim.outQueue]), so anything else driving transfers on this device — the isochronous audio
-     * renderer — must open its own.
+     * other's completions. Only this link's reader reaps completions on its connection (see the
+     * note on [Claim.outQueue]), so anything else driving transfers on this device — the
+     * isochronous audio renderer — must open its own.
      *
      * usbfs allows the same device to be opened many times, and claims are per (descriptor,
      * interface), so a claim made on this connection does not conflict with one made on that.
@@ -265,13 +284,14 @@ class HidUsbLink(
     }
 
     /**
-     * The multiplexed read loop: one IN request queued per claimed interface at all times, OUT
-     * writes submitted from each [Claim.outQueue], completions routed via [UsbRequest.getClientData]. It
-     * never blocks on EP0, so input keeps flowing while a control transfer is in flight.
+     * The multiplexed read loop: one IN request queued per claimed interface at all times, every
+     * completion (IN and OUT) reaped here and routed via [UsbRequest.getClientData]. It never
+     * blocks on EP0, so input keeps flowing while a control transfer is in flight.
      */
     private fun readLoop(conn: UsbDeviceConnection, claims: List<Claim>) {
-        // The system's own input reader runs here; a default-priority thread queues behind
-        // the decoder's and the UI's work for the wake that carries a button edge.
+        // The system's own input reader runs here (AOSP 11 through main); a default-priority
+        // thread queues behind the decoder's and the UI's work for the wake that carries a button
+        // edge.
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         val live = claims.filter { c ->
             val req = UsbRequest()
@@ -306,12 +326,6 @@ class HidUsbLink(
         try {
             while (running) {
                 val now = android.os.SystemClock.elapsedRealtime()
-                // Submit each interface's next pending OUT report.
-                for (c in live) {
-                    val req = c.outReq ?: continue
-                    if (c.outBusy) continue
-                    c.outQueue.poll()?.let { data -> if (req.queue(ByteBuffer.wrap(data))) c.outBusy = true }
-                }
                 val done = try {
                     conn.requestWait(READ_TIMEOUT_MS)
                 } catch (_: TimeoutException) {
@@ -354,7 +368,8 @@ class HidUsbLink(
                         break
                     }
                 } else if (done === claim.outReq) {
-                    claim.outBusy = false
+                    synchronized(claim) { claim.outBusy = false }
+                    claim.submitOut()
                 }
             }
         } finally {
@@ -368,11 +383,10 @@ class HidUsbLink(
      * broadcast (main thread) or the reader thread on its way out.
      *
      * This only *signals*; releasing the connection and the interfaces stays the owner's job, via
-     * the [stop] its `onClosed` handler calls. Previously nothing released them on this path: the
-     * detach receiver flipped a flag and fired the callback, so an unplug left the connection open,
-     * the interfaces claimed (the pad could not return to Android's own input stack) and the
-     * receiver still registered — and a re-plug overwrote the field holding it, leaking a receiver
-     * that stayed live for the process's lifetime.
+     * the [stop] its `onClosed` handler calls. Without that call an unplug leaves the connection
+     * open, the interfaces claimed (the pad cannot return to Android's own input stack) and the
+     * detach receiver registered; a re-plug's [start] then overwrites its field, leaking it for
+     * the process's lifetime.
      */
     private fun linkDown() {
         running = false
@@ -382,9 +396,11 @@ class HidUsbLink(
     private fun finishReader(claims: List<Claim>) {
         for (c in claims) {
             runCatching { c.inReq?.cancel(); c.inReq?.close() }
-            runCatching { c.outReq?.cancel(); c.outReq?.close() }
             c.inReq = null
-            c.outReq = null
+            synchronized(c) {
+                runCatching { c.outReq?.cancel(); c.outReq?.close() }
+                c.outReq = null
+            }
         }
     }
 
@@ -412,8 +428,8 @@ class HidUsbLink(
         return when (kind) {
             0 -> {
                 if (target.outReq != null) {
-                    // Interrupt-OUT rides UsbRequests submitted by the reader thread.
-                    target.outQueue.offer(data, coalesce)
+                    // Interrupt-OUT: queued, and sent at once unless a transfer is in flight.
+                    target.outQueue.offer(data, coalesce).also { target.submitOut() }
                 } else {
                     setReport(REPORT_TYPE_OUTPUT, data, iface)
                 }
@@ -491,8 +507,9 @@ class HidUsbLink(
      * ⚠ **Once, at claim time; never per input report.** EP0 is independent of the interrupt
      * endpoints (see [sendReport]), so this is safe alongside the reader thread — but it BLOCKS the
      * calling thread for up to [WRITE_TIMEOUT_MS], and a blocking control transfer in the report
-     * path would wreck capture latency. The one caller reads a Sony pad's fixed motion calibration
-     * when the capture engages ([DsCapture]).
+     * path would wreck capture latency. The callers are [DsCapture]'s read of a Sony pad's fixed
+     * motion calibration and [Sc2UsbLink.exchange]'s read of a 2015 pad's query reply, both at
+     * claim time.
      */
     fun getReport(type: Int, id: Int, len: Int, iface: Int = ANY_IFACE): ByteArray? {
         if (len <= 0) return null
@@ -543,6 +560,8 @@ class HidUsbLink(
      * Safe to call from the `onClosed` handler itself — that is how an unplug gets cleaned up,
      * and it arrives on the reader thread, which must not try to join itself. Both threads are
      * joined before the connection closes: a transfer in flight must not lose its descriptor.
+     * Each OUT request closes under its claim's lock before that, so a writer never queues on a
+     * closed connection, even when the reader's join timed out.
      */
     fun stop() {
         running = false
@@ -566,6 +585,12 @@ class HidUsbLink(
             c.outQueue.clear()
         }
         activeClaim = null
+        for (c in claims) {
+            synchronized(c) {
+                runCatching { c.outReq?.cancel(); c.outReq?.close() }
+                c.outReq = null
+            }
+        }
         for (c in claims) runCatching { connection?.releaseInterface(c.iface) }
         claims = emptyList()
         runCatching { connection?.close() }

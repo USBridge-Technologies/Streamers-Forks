@@ -1,9 +1,11 @@
 //! Every number on the `punktfunk/2` wire, in one file.
 //!
-//! Frame types, stream types, datagram kinds, feature bits and close codes are allocated here,
-//! each with a doc line; a message's field tags live in the module named after it. Two branches
-//! that take the same number then conflict in this file instead of on the wire. A number is
-//! never reused for a second meaning: a peer that skips an unknown one cannot tell two apart.
+//! Frame types, stream types, datagram kinds, feature bits and stream stop codes are allocated
+//! here, each with a doc line; a message's field tags live in the module named after it, and a
+//! close code beside its user ([`crate::reject`] for refusals) with a row in `tests::CODES`. Two
+//! branches that take the same number then conflict in this file instead of on the wire. A
+//! number is never reused for a second meaning: a peer that skips an unknown one cannot tell two
+//! apart.
 //!
 //! `tests::every_number_is_tabled` fails until a new constant is in its table, and
 //! `tests::numbers_are_unique` until it differs from its neighbours.
@@ -20,7 +22,7 @@ pub const MEDIA_EXPORTER_LABEL: &[u8] = b"EXPORTER-punktfunk/2 media";
 pub const UNKNOWN_MAX_BODY: usize = 64 * 1024;
 
 // Frame types. Handshake 0x01–0x0F, pairing 0x10–0x1F, session control 0x20–0x3F,
-// clipboard 0x40–0x4F, input stream 0x50–0x5F.
+// clipboard 0x40–0x4F, input 0x50–0x5F.
 
 /// `client → host`, first frame: everything the client knows about itself and its ask.
 pub const MSG_CLIENT_HELLO: u64 = 0x01;
@@ -38,6 +40,9 @@ pub const MSG_REFUSED: u64 = 0x06;
 /// `client → host`, right after `ClientHello` on the first dial only: a profile's password or
 /// key proof (`ProfileUnlock`). Never on the dial a `Redirect` sends.
 pub const MSG_PROFILE_UNLOCK: u64 = 0x07;
+/// `host → client`, instead of `ServerHello`: the host holds the pin the hello offered; dial
+/// again with the ML-DSA-87 certificate (`Rollover`).
+pub const MSG_ROLLOVER: u64 = 0x08;
 
 /// `client → host`: begin pairing (`PairRequest`).
 pub const MSG_PAIR_REQUEST: u64 = 0x10;
@@ -49,7 +54,8 @@ pub const MSG_PAIR_PROOF: u64 = 0x12;
 pub const MSG_PAIR_RESULT: u64 = 0x13;
 /// `host → client`: prove the paired device key on a carrier without client certificates.
 pub const MSG_AUTH_CHALLENGE: u64 = 0x14;
-/// `client → host`: the device key and its signature over the challenge.
+/// `client → host`: the device key and its signature over the challenge. Its bound fits an
+/// ML-DSA-87 key and signature, about 7.3 KB.
 pub const MSG_AUTH_RESPONSE: u64 = 0x15;
 
 /// `client → host`: switch display mode without reconnecting.
@@ -108,8 +114,9 @@ pub const MSG_CLIP_FETCH: u64 = 0x43;
 /// Transfer stream, answer: status and size, then the bytes until FIN.
 pub const MSG_CLIP_FETCH_HDR: u64 = 0x44;
 
-/// Control stream: one input edge — a key press or release — that must not be lost, in order
-/// with the others. The body is the event's own encoding.
+/// Control stream: one input edge ([`crate::quic::InputEdge`]) — a key or mouse-button press or
+/// release, or a character of text — that must not be lost, in order with the others. The body
+/// is the event's own encoding.
 pub const MSG_INPUT_EVENT: u64 = 0x50;
 /// `client → host`, control stream: a captured pad's USB serial and feature replies, before its
 /// arrival (`PadIdentity`).
@@ -127,12 +134,13 @@ pub const FRAMES: &[(&str, u64, usize)] = &[
     ("MSG_REDIRECT", MSG_REDIRECT, 1024),
     ("MSG_REFUSED", MSG_REFUSED, 1024),
     ("MSG_PROFILE_UNLOCK", MSG_PROFILE_UNLOCK, 2048),
-    ("MSG_PAIR_REQUEST", MSG_PAIR_REQUEST, 4096),
+    ("MSG_ROLLOVER", MSG_ROLLOVER, 256),
+    ("MSG_PAIR_REQUEST", MSG_PAIR_REQUEST, 8 * 1024),
     ("MSG_PAIR_CHALLENGE", MSG_PAIR_CHALLENGE, 1024),
     ("MSG_PAIR_PROOF", MSG_PAIR_PROOF, 256),
     ("MSG_PAIR_RESULT", MSG_PAIR_RESULT, 256),
     ("MSG_AUTH_CHALLENGE", MSG_AUTH_CHALLENGE, 256),
-    ("MSG_AUTH_RESPONSE", MSG_AUTH_RESPONSE, 1024),
+    ("MSG_AUTH_RESPONSE", MSG_AUTH_RESPONSE, 8 * 1024),
     ("MSG_RECONFIGURE", MSG_RECONFIGURE, 1024),
     ("MSG_RECONFIGURED", MSG_RECONFIGURED, 1024),
     ("MSG_STREAM_CONFIG", MSG_STREAM_CONFIG, 4096),
@@ -185,6 +193,9 @@ pub const STREAM_INPUT: u64 = 0x01;
 pub const STREAM_TRANSFER: u64 = 0x02;
 /// Bidirectional, one per request: the management API.
 pub const STREAM_MANAGEMENT: u64 = 0x03;
+/// Host → client, unidirectional, one per refusal: the [`MSG_REFUSED`] frame that words the
+/// close that follows. A client that never accepts it still reads the close.
+pub const STREAM_REFUSAL: u64 = 0x04;
 
 // Datagram kinds: the first varint of every QUIC (and WebTransport) datagram. An unknown kind
 // is dropped and counted.
@@ -197,7 +208,8 @@ pub const DGRAM_AUDIO: u64 = 0x01;
 pub const DGRAM_INPUT_STATE: u64 = 0x02;
 /// Client → host receive state: each report window, and an open ask repeated a few times.
 pub const DGRAM_FEEDBACK: u64 = 0x03;
-/// Clock probe and echo.
+/// Reserved for clock probe and echo; nothing sends or reads it. Clock rounds ride the control
+/// stream ([`MSG_CLOCK_PROBE`], [`MSG_CLOCK_ECHO`]).
 pub const DGRAM_CLOCK: u64 = 0x04;
 /// Host → client rumble.
 pub const DGRAM_RUMBLE: u64 = 0x05;
@@ -234,9 +246,10 @@ pub const FEATURE_PAD_WRITES: u32 = 33;
 /// Both ends: the client reads `ServerHello`'s profile echo and follows a `Redirect`, and the
 /// host resolves `ClientHello`'s profile. A host redirects only a client that sets it.
 pub const FEATURE_PROFILES: u32 = 34;
-/// Both ends: a sealed media packet leaves its whole 30-byte header in the clear, bound as
-/// associated data, so the receiver opens each shard straight into its frame. Without it only
-/// the tag and packet number are clear.
+/// Both ends: a sealed media packet leaves its whole header
+/// ([`V2_HEADER_LEN`](crate::packet::V2_HEADER_LEN) bytes) in the clear, bound as associated
+/// data, so the receiver opens each shard straight into its frame. Without it only the tag and
+/// packet number are clear.
 pub const FEATURE_CLEAR_PLACEMENT: u32 = 35;
 /// Both ends, beside [`FEATURE_STREAM_CONFIG`]: an epoch's `StreamConfig` may change codec, bit
 /// depth, colour or chroma, and the client rebuilds its decoder at that epoch's first frame. The
@@ -251,7 +264,9 @@ pub const FEATURE_AUDIO_EPOCH: u32 = 37;
 pub const FEATURE_SCREENS: u32 = 38;
 /// Both ends: a finger or continuous scroll may carry
 /// [`SCROLL_FLAG_AXIS_UNITS`](crate::input::scroll::SCROLL_FLAG_AXIS_UNITS), and a host that
-/// injects wheel clicks counts it at Qt's 10 units a click instead of 60 DIP.
+/// injects wheel clicks counts it at
+/// [`SCROLL_AXIS_UNITS_PER_DETENT`](crate::input::scroll::SCROLL_AXIS_UNITS_PER_DETENT) a click
+/// instead of [`SCROLL_DIP_PER_DETENT`](crate::input::scroll::SCROLL_DIP_PER_DETENT).
 pub const FEATURE_SCROLL_AXIS_UNITS: u32 = 39;
 /// Both ends: the client's display shows full-range SDR as studio range (Qualcomm's display
 /// HAL), so the host encodes SDR at studio range. HDR follows [`FEATURE_STUDIO_RANGE_HDR`]. The
@@ -267,6 +282,18 @@ pub const FEATURE_PROFILE_UNLOCK: u32 = 42;
 /// Client, on one dial: a `ProfileUnlock` follows this `ClientHello` on the control stream
 /// ([`super::hello::ClientHello::unlock_follows`]). A host never sets it.
 pub const FEATURE_UNLOCK_FOLLOWS: u32 = 43;
+/// Both ends: a lossless PCM frame too big for one datagram travels as `0xD5` parts
+/// ([`AUDIO_PCM_PARTS_MAGIC`](crate::quic::AUDIO_PCM_PARTS_MAGIC)), which the client joins
+/// before its decoder. A host sends parts only to a client that sets it.
+pub const FEATURE_PCM_PARTS: u32 = 44;
+/// Both ends: the host presents `TouchpadFrame`s (rich kind `0x06`) on a virtual touchpad of its
+/// own, so the host OS owns pointer speed, scrolling and gestures. A client sends frames only
+/// under it.
+pub const FEATURE_TOUCHPAD: u32 = 45;
+/// Host, beside [`FEATURE_TOUCHPAD`]: the host OS turns a tap on that touchpad into a click.
+/// Without it a source with no button of its own makes its own clicks and retracts its taps.
+/// The client offers it to read it.
+pub const FEATURE_TOUCHPAD_TAPS: u32 = 46;
 
 #[cfg(test)]
 mod tests {
@@ -277,6 +304,7 @@ mod tests {
         ("STREAM_INPUT", STREAM_INPUT),
         ("STREAM_TRANSFER", STREAM_TRANSFER),
         ("STREAM_MANAGEMENT", STREAM_MANAGEMENT),
+        ("STREAM_REFUSAL", STREAM_REFUSAL),
     ];
 
     const DGRAMS: &[(&str, u64)] = &[
@@ -310,6 +338,9 @@ mod tests {
         ("FEATURE_STUDIO_RANGE_HDR", FEATURE_STUDIO_RANGE_HDR),
         ("FEATURE_PROFILE_UNLOCK", FEATURE_PROFILE_UNLOCK),
         ("FEATURE_UNLOCK_FOLLOWS", FEATURE_UNLOCK_FOLLOWS),
+        ("FEATURE_PCM_PARTS", FEATURE_PCM_PARTS),
+        ("FEATURE_TOUCHPAD", FEATURE_TOUCHPAD),
+        ("FEATURE_TOUCHPAD_TAPS", FEATURE_TOUCHPAD_TAPS),
     ];
 
     /// Every close and stop code either wire uses: v1's live on, and v2 adds its own.
@@ -392,6 +423,14 @@ mod tests {
         (
             "PROFILE_LOCKED_CLOSE_CODE",
             crate::reject::PROFILE_LOCKED_CLOSE_CODE,
+        ),
+        (
+            "PAIR_AGAIN_CLOSE_CODE",
+            crate::reject::PAIR_AGAIN_CLOSE_CODE,
+        ),
+        (
+            "HOST_NEEDS_UPDATE_CLOSE_CODE",
+            crate::reject::HOST_NEEDS_UPDATE_CLOSE_CODE,
         ),
         ("CLIP_CANCELLED_CODE", 0x70),
         ("STOP_UNKNOWN_STREAM", STOP_UNKNOWN_STREAM),

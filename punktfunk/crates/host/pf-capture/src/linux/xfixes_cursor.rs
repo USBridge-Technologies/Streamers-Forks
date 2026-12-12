@@ -58,6 +58,10 @@ const GS_MOUSE_FOCUS: &str = "GAMESCOPE_MOUSE_FOCUS_DISPLAY";
 /// One `GetProperty` per display per interval vs the 250 Hz pointer poll.
 const FEEDBACK_RESYNC: Duration = Duration::from_millis(250);
 
+/// A mode change resizes the root and the PipeWire frame a moment apart. Only a
+/// mismatch that outlasts this is the `-w/-h` vs `-W/-H` split worth a warning.
+const SCALE_SETTLE: Duration = Duration::from_secs(2);
+
 /// Running XFixes cursor reader. Drop stops the worker and waits — bounded —
 /// for it to release the X connections.
 pub(super) struct XFixesCursorSource {
@@ -86,6 +90,9 @@ impl XFixesCursorSource {
         let join = std::thread::Builder::new()
             .name("pf-gs-cursor".into())
             .spawn(move || {
+                // The pointer rides every frame: raised like send. A stream thread RealtimeKit
+                // raised passes no raise to what it spawns.
+                pf_frame::thread_qos::boost_thread_priority(false);
                 // On this thread, not the caller's: an Xwayland that accepts and never
                 // answers holds the X handshake, which has no read timeout.
                 let mut displays = Vec::new();
@@ -208,9 +215,10 @@ fn connect(dpy: &str, xauthority: Option<&str>) -> Result<Connected, String> {
         .and_then(|c| c.check())
         .map_err(|e| format!("SelectCursorInput: {e}"))?;
 
-    // Intern with `only_if_exists=false` so we have an id if gamescope sets
-    // the property later. PROPERTY_CHANGE failure is not fatal: resync still
-    // tracks it at [`FEEDBACK_RESYNC`].
+    // Intern with `only_if_exists=false` so we have an id if gamescope sets the
+    // property later; resync tracks the atoms at [`FEEDBACK_RESYNC`] if
+    // PROPERTY_CHANGE fails. STRUCTURE_NOTIFY brings the root's ConfigureNotify
+    // when gamescope changes mode mid-session.
     let atoms = [GS_CURSOR_FEEDBACK, GS_MOUSE_FOCUS].map(|name| {
         conn.intern_atom(false, name.as_bytes())
             .map_err(ReplyError::from)
@@ -220,10 +228,17 @@ fn connect(dpy: &str, xauthority: Option<&str>) -> Result<Connected, String> {
     });
     if let Ok(c) = conn.change_window_attributes(
         root,
-        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        &ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
     ) {
         let _ = c.check();
     }
+    // A resize between the setup reply and the selection sent us no event.
+    let root_size = conn
+        .get_geometry(root)
+        .map_err(ReplyError::from)
+        .and_then(|c| c.reply())
+        .map_or(root_size, |g| (g.width, g.height));
     let _ = conn.flush();
     Ok((conn, root, root_size, atoms))
 }
@@ -396,7 +411,8 @@ struct XDisplay {
     conn: RustConnection,
     root: Window,
     /// Nested root size — `QueryPointer` space, not necessarily the captured
-    /// frame (see [`scale_to_frame`]).
+    /// frame (see [`scale_to_frame`]). Follows the root's ConfigureNotify, so a
+    /// mode change mid-session rescales the pointer.
     root_size: (u16, u16),
     /// Last polled position; a change since the previous tick marks focus.
     last_pos: Option<(i32, i32)>,
@@ -440,16 +456,19 @@ impl XDisplay {
         d
     }
 
-    /// Drain this display's events, re-read the gamescope atoms when one changed (or on
-    /// `resync`), then poll the pointer. `true` when it moved since the last poll; an I/O
+    /// Drain this display's events, take a resized root, and re-read the gamescope atoms
+    /// when one changed (or on `resync`). No round trip unless an atom is re-read; an I/O
     /// error marks the display dead.
-    fn pump(&mut self, resync: bool) -> bool {
+    fn drain(&mut self, resync: bool) {
         // CursorNotify = shape changed. PropertyNotify on either gamescope atom
         // = a new verdict or focus (the root has many properties).
         let mut need_feedback = resync;
         loop {
             match self.conn.poll_for_event() {
                 Ok(Some(Event::XfixesCursorNotify(_))) => self.need_shape = true,
+                Ok(Some(Event::ConfigureNotify(ev))) if ev.window == self.root => {
+                    self.root_size = (ev.width, ev.height);
+                }
                 Ok(Some(Event::PropertyNotify(ev))) => {
                     need_feedback |= ev.atom != 0
                         && (ev.atom == self.feedback_atom || ev.atom == self.focus_atom);
@@ -465,6 +484,11 @@ impl XDisplay {
         if need_feedback && !self.dead {
             self.resync_gamescope_atoms();
         }
+    }
+
+    /// Read the pointer: one round trip. `true` when it moved since the last read; an I/O
+    /// error marks the display dead.
+    fn poll_pointer(&mut self) -> bool {
         match fetch_pointer(&self.conn, self.root) {
             Ok(p) if p.same_screen => {
                 let pos = (i32::from(p.root_x), i32::from(p.root_y));
@@ -537,6 +561,7 @@ fn run(
 ) {
     let mut last_discover = std::time::Instant::now();
     let mut warned_scale = false;
+    let mut mismatch_since: Option<std::time::Instant> = None;
     let mut active = 0usize;
     let mut serial = OverlaySerial::default();
     let mut warned_image = false;
@@ -553,21 +578,9 @@ fn run(
             rediscover(&mut displays, &targets, false);
         }
 
-        // Pointer motion is the fallback focus signal when no display publishes
-        // a cursor verdict.
-        let mut active_moved = false;
-        let mut other_moved: Option<usize> = None;
-        for (i, d) in displays.iter_mut().enumerate() {
-            if d.dead || !d.pump(resync) {
-                continue;
-            }
-            if i == active {
-                active_moved = true;
-            } else if other_moved.is_none() {
-                other_moved = Some(i);
-            }
+        for d in displays.iter_mut().filter(|d| !d.dead) {
+            d.drain(resync);
         }
-
         let states: Vec<(bool, Option<bool>)> =
             displays.iter().map(|d| (d.dead, d.gs_visible)).collect();
         let focus = focus_index(
@@ -576,6 +589,23 @@ fn run(
                 .map(|d| (d.dead, d.name.as_str(), d.mouse_focus.as_deref()))
                 .collect::<Vec<_>>(),
         );
+        // A focus or a verdict picks the display, and only its pointer is read. With
+        // neither, every pointer is read: motion is the fallback focus signal.
+        let decided = focus.is_some() || states.iter().any(|&(dead, v)| !dead && v.is_some());
+        let mut active_moved = false;
+        let mut other_moved: Option<usize> = None;
+        if !decided {
+            for (i, d) in displays.iter_mut().enumerate() {
+                if d.dead || !d.poll_pointer() {
+                    continue;
+                }
+                if i == active {
+                    active_moved = true;
+                } else if other_moved.is_none() {
+                    other_moved = Some(i);
+                }
+            }
+        }
         let hidden_by_gamescope;
         (active, hidden_by_gamescope) =
             pick_active(&states, focus, active, active_moved, other_moved);
@@ -587,6 +617,15 @@ fn run(
                     continue;
                 }
             }
+        }
+        if decided {
+            // An unread position goes stale: a later motion tick must not take it for a move.
+            for (i, d) in displays.iter_mut().enumerate() {
+                if i != active {
+                    d.last_pos = None;
+                }
+            }
+            displays[active].poll_pointer();
         }
 
         if displays[active].need_shape {
@@ -615,9 +654,15 @@ fn run(
             .unwrap_or_else(|e| e.into_inner())
             .fixated;
         let frame = fixated.map_or((0, 0), |f| f.size);
-        if !warned_scale
-            && frame.0 != 0
-            && (u32::from(d.root_size.0), u32::from(d.root_size.1)) != frame
+        let mismatched =
+            frame.0 != 0 && (u32::from(d.root_size.0), u32::from(d.root_size.1)) != frame;
+        if !mismatched {
+            mismatch_since = None;
+        } else if !warned_scale
+            && mismatch_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= SCALE_SETTLE
         {
             warned_scale = true;
             tracing::warn!(
@@ -625,7 +670,7 @@ fn run(
                 root = %format!("{}x{}", d.root_size.0, d.root_size.1),
                 negotiated = %format!("{}x{}", frame.0, frame.1),
                 "gamescope cursor: the nested root and the captured frame are different sizes \
-                 (gamescope -w/-h vs -W/-H) — scaling the pointer POSITION into frame space; the \
+                 (gamescope -w/-h vs -W/-H) — scaling the pointer position into frame space; the \
                  cursor bitmap stays at root scale"
             );
         }
@@ -964,7 +1009,6 @@ mod tests {
         assert_eq!(s.for_key((1, 6)), 3, "another display reusing the number");
     }
 
-    /// A 5K frame times a 5K coordinate overflows `i32` — scale in `i64`.
     #[test]
     fn scaling_does_not_overflow_at_5k() {
         assert_eq!(

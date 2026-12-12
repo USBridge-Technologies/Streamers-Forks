@@ -9,6 +9,7 @@
 //! the service.
 
 use super::*;
+use pf_seats::windows::lent::{Hardware, Holder, UsbPad};
 use pf_seats::windows::pipe::{wake, PipeServer};
 use pf_seats::{SeatService, WindowsBackend};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,35 @@ pub(super) struct SeatsSlot {
     backend: Option<WindowsBackend>,
 }
 
+/// The box's USB devices and the desk fence over them, for the pads a seat is lent.
+struct DeskPads;
+
+impl Hardware for DeskPads {
+    fn present(&self) -> Vec<UsbPad> {
+        let pad = |usb: pf_inject::desk_fence::UsbDevice| UsbPad {
+            instance: usb.instance,
+            vendor_id: usb.vendor_id,
+            product_id: usb.product_id,
+            name: usb.name,
+            interfaces: usb.interfaces,
+            controller: usb.controller,
+        };
+        pf_inject::desk_fence::usb_devices()
+            .into_iter()
+            .map(pad)
+            .collect()
+    }
+
+    fn hand(&self, instance: &str, holder: Holder, restart: bool) -> Result<(), String> {
+        let session = match holder {
+            Holder::Desk => None,
+            Holder::Parked => Some(pf_inject::desk_fence::PARKED),
+            Holder::Session(session) => Some(session),
+        };
+        pf_inject::desk_fence::hand(instance, session, restart).map_err(|e| format!("{e:#}"))
+    }
+}
+
 impl SeatsSlot {
     /// Opens the ledger beside the host config and serves it in the background. `exe` is this
     /// service's own `punktfunk-host.exe`, which every seat host runs.
@@ -31,6 +61,7 @@ impl SeatsSlot {
         let opened = WindowsBackend::open(&root, exe.to_path_buf())
             .map_err(anyhow::Error::from)
             .and_then(|backend| {
+                let backend = backend.with_seat_limit(pf_host_config::config().seat_limit);
                 let service = SeatService::open(&root, backend.clone())?;
                 Ok((backend, Arc::new(service)))
             });
@@ -44,6 +75,7 @@ impl SeatsSlot {
                 };
             }
         };
+        backend.equip_pads(Arc::new(DeskPads), &service.ledger());
         let loop_stop = Arc::clone(&stop);
         let loop_backend = backend.clone();
         let spawned = std::thread::Builder::new()
@@ -63,14 +95,9 @@ impl SeatsSlot {
                 warm.keep_rdp_local();
                 drop(pf_seats::backend::PlatformBackend::seating(&warm));
                 warm.delete_owed_profiles();
-                for second in 1_u64.. {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if checks_stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if second % RDP_LOCAL_TICK_SECS == 0 {
-                        warm.keep_rdp_local();
-                    }
+                let tick = std::time::Duration::from_secs(RDP_LOCAL_TICK_SECS);
+                while !crate::seats::lifecycle::wait_stop(&checks_stop, tick) {
+                    warm.keep_rdp_local();
                 }
             });
         SeatsSlot {
@@ -135,6 +162,7 @@ fn warm(
 impl Drop for SeatsSlot {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        crate::seats::lifecycle::wake_stopped();
         wake(pf_seats::ipc::PIPE_NAME);
         if let Some(backend) = &self.backend {
             backend.stop_all();

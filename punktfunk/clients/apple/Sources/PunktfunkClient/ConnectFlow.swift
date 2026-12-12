@@ -26,7 +26,7 @@ struct ConnectFlow {
     /// "Wake Host" action is unaffected either way.
     @Binding var autoWake: Bool
     /// A fresh `pair=required`/unknown host the user tapped: drives the choice between no-PIN
-    /// delegated approval ("Request Access") and the SPAKE2 PIN ceremony (rule 3b).
+    /// delegated approval ("Request Access") and the SPAKE2 PIN ceremony.
     @Binding var approvalChoice: ApprovalRequest?
     /// A delegated-approval connect is in flight (host parks it until the operator approves):
     /// drives the cancelable "Waiting for approval" prompt and the pin-as-paired on success.
@@ -39,12 +39,21 @@ struct ConnectFlow {
     @Binding var unlockAsk: UnlockAsk?
 
     /// What this window's flow keeps between taps, since a `ConnectFlow` lives for one use.
-    @MainActor
+    @MainActor @Observable
     final class Life {
+        /// A tap's profile ask. `late`: unanswered past the grace, so the takeover names its host.
+        struct Asking {
+            let id = UUID()
+            let hostID: StoredHost.ID
+            let hostName: String
+            var late = false
+        }
+
         /// False while the window is gone: work begun before then never dials for its model.
         private(set) var isOpen = true
-        /// A tap's profile fetch is running: another tap does nothing until it answers.
-        var fetching = false
+        /// A tap's profile ask is running: another tap does nothing until it answers. Cancel
+        /// clears it, and its answer then dials nothing.
+        var asking: Asking?
 
         func close() { isOpen = false }
         /// The root view is back with the same state: its taps must work again.
@@ -90,7 +99,7 @@ struct ConnectFlow {
         preset: PresetSelection = .inherit, allowTofu: Bool? = nil,
         fromLibrary: Bool = false, profile: ProfileChoice = .ask(), fromLink: Bool = false
     ) {
-        guard life.isOpen, !life.fetching else { return }
+        guard life.isOpen, life.asking == nil else { return }
         let door = ConnectPlan.door(
             pinned: host.pinnedSHA256 != nil, allowTofu: allowTofu,
             advertsTofu: discovery.hosts.contains { host.matches($0) && $0.allowsTofu },
@@ -128,15 +137,25 @@ struct ConnectFlow {
     }
 
     /// Ask the host who is playing, then run `go` with the profile to dial as and what opens it.
-    /// `ConnectPlan.afterProfiles` decides what follows the list.
+    /// An ask slower than the grace raises the connect takeover; its Cancel drops the answer.
+    /// `ConnectPlan.afterProfiles` decides what follows the list. The picker saves its pick only
+    /// with Remember on, and forgets the saved one without, as the console's does.
     private func askProfile(
         _ host: StoredHost, link: String?, go: @escaping @MainActor (ProfileDial) -> Void
     ) {
         let saved = (store.hosts.first { $0.id == host.id } ?? host).pickedProfile
-        life.fetching = true
+        let ask = Life.Asking(hostID: host.id, hostName: host.displayName)
+        life.asking = ask
+        Task { @MainActor in
+            // The console's grace: a list faster than this opens its sheet without a flash.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if life.asking?.id == ask.id { life.asking?.late = true }
+        }
         Task { @MainActor in
             let answer = await ProfileFetch.list(host, within: ProfileFetch.wait)
-            life.fetching = false
+            guard life.asking?.id == ask.id else { return }
+            // Down in the same turn as any sheet below, so none opens over the takeover.
+            life.asking = nil
             guard life.isOpen else { return }
             let rows = answer.rows
             let unlocked: @MainActor (String?) -> Void = { id in
@@ -160,9 +179,10 @@ struct ConnectFlow {
                 settleSeat(host, rows: rows, id: id, go: unlocked)
             case .pick(let rows, let saved, let gone):
                 profileAsk = ProfileAsk(
-                    host: host, content: .choose(rows, saved: saved, gone: gone),
+                    host: host, content: .choose(rows, saved: saved, gone: gone), connects: true,
                     pick: { pick in
-                        store.setProfile(host.id, pick)
+                        guard let pick else { return }
+                        store.setProfile(host.id, pick.remember ? pick : nil)
                         settleSeat(host, rows: rows, id: pick.id, afterSheet: true, go: unlocked)
                     })
             }
@@ -456,8 +476,8 @@ struct ConnectFlow {
 
     /// Runs `go` with the launched game's overrides: a tile's entry at once (the hold mounts in
     /// this turn), else the catalog cached for `profile`, the one this connect plays as, once
-    /// read. A title never fetched here gets nil and dials as before; the host still lowers the
-    /// mode and swaps the pad.
+    /// read. A title never fetched here gets nil and dials without overrides; the host still
+    /// lowers the mode and swaps the pad.
     private func launchOverrides(
         _ host: StoredHost, _ launchID: String?, as profile: String?,
         go: @escaping @MainActor (GameOverrides?) -> Void
@@ -515,7 +535,8 @@ struct ConnectFlow {
                 Result {
                     let identity = try ClientIdentityStore.shared.loadForPairing()
                     return try PunktfunkKit.requestAccess(
-                        host: address, port: port, identity: identity, pinSHA256: pin,
+                        host: address, port: port, identity: identity,
+                        pq: ClientIdentityStore.pqIdentity(), pinSHA256: pin,
                         name: DeviceName.current)
                 }
             }.value
@@ -523,11 +544,13 @@ struct ConnectFlow {
             guard awaiting.wrappedValue?.token == req.token else { return }
             awaiting.wrappedValue = nil
             switch result {
-            case .success(let fingerprint):
-                store.pin(req.host.id, fingerprint: fingerprint)
+            case .success(let paired):
                 var pinned = req.host
-                pinned.pinnedSHA256 = fingerprint
-                req.thenConnect?(pinned)
+                (pinned.pinnedSHA256, pinned.pqPin) = (paired.fingerprint, paired.pqPin)
+                // The record that holds the pin now, which is another when this one folded.
+                let kept = store.pin(
+                    req.host.id, fingerprint: paired.fingerprint, pqPin: paired.pqPin)
+                req.thenConnect?(kept ?? pinned)
             case .failure(let error):
                 model.errorMessage = ConnectOffer.failureMessage(
                     error, hostName: req.host.displayName, pinned: false, requestAccess: true,
@@ -543,6 +566,11 @@ struct ConnectFlow {
         model.disconnect()
     }
 
+    /// Cancel on the connect takeover: drops the profile ask it covers, else ends the dial.
+    func cancelConnect() {
+        if life.asking != nil { life.asking = nil } else { model.disconnect() }
+    }
+
     /// Explicit wake-only (a host card's or the library's "Wake Host"): fire the packet and wait
     /// for the host to come online, then run `onOnline`, but don't connect.
     func wakeOnly(_ host: StoredHost, onOnline: @escaping () -> Void = {}) {
@@ -555,17 +583,17 @@ struct ConnectFlow {
 
     /// Tap a discovered host: save it (so the session has a stored identity and the trust pin
     /// persists), then connect or pair per the host's advertised policy. The host is the policy
-    /// authority — TOFU is offered ONLY when it explicitly advertised `pair=optional` (rule 3a);
-    /// a `pair=required` host, or one with no/unknown `pair` field, gets the approval choice
-    /// (request access / pair with PIN) (rule 3b). (A pinned discovered host connects silently
-    /// inside `connect`.)
+    /// authority — TOFU is offered ONLY when it explicitly advertised `pair=optional`; a
+    /// `pair=required` host, or one with no/unknown `pair` field, gets the approval choice
+    /// (request access / pair with PIN). (A pinned discovered host connects silently inside
+    /// `connect`.)
     func connectDiscovered(_ d: DiscoveredHost) {
-        guard !model.isBusy, !life.fetching else { return }
+        guard !model.isBusy, life.asking == nil else { return }
         let host = save(d)
         if d.allowsTofu {
             connect(host, allowTofu: true)
         } else {
-            // pair=required / unknown policy (rule 3b): offer no-PIN delegated approval or PIN.
+            // pair=required / unknown policy: offer no-PIN delegated approval or PIN.
             approvalChoice = ApprovalRequest(
                 host: host, advertisedFingerprint: pinFingerprint(d.fingerprintHex))
         }
@@ -578,22 +606,6 @@ struct ConnectFlow {
         return host
     }
 
-    /// The console Pair screen's "Request access" on a saved host: keep its pin, else take
-    /// the one its advert carries.
-    func consoleRequestAccess(_ host: StoredHost) {
-        requestAccess(
-            ApprovalRequest(
-                host: host,
-                advertisedFingerprint: host.pinnedSHA256 ?? advertisedFingerprint(for: host)))
-    }
-
-    /// The same on a host the console only saw advertised: saved first, as a tap on it would.
-    func requestAccessDiscovered(_ d: DiscoveredHost) {
-        guard !model.isBusy else { return }
-        requestAccess(
-            ApprovalRequest(host: save(d), advertisedFingerprint: pinFingerprint(d.fingerprintHex)))
-    }
-
     /// The certificate fingerprint a live mDNS advert carries for this saved host (advisory — see
     /// `HostDiscovery`), to pin during a delegated-approval wait. nil if the host isn't currently
     /// advertising or advertised no/invalid `fp`.
@@ -602,8 +614,8 @@ struct ConnectFlow {
     }
 
     /// Parse an advertised cert fingerprint (lowercase hex) into the 32-byte pin the connect
-    /// expects; nil unless it's exactly a 32-byte (SHA-256) value, so a malformed advert falls
-    /// back to trust-on-first-use rather than failing the connect closed.
+    /// expects; nil unless it's exactly a 32-byte (SHA-256) value. A malformed advert is no
+    /// pin: the approval choice then offers PIN pairing only.
     private func pinFingerprint(_ hex: String?) -> Data? {
         guard let hex, let data = Data(hexString: hex), data.count == 32 else { return nil }
         return data

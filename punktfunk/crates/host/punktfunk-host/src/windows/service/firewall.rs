@@ -81,8 +81,8 @@ fn udp_ports(native_port: u16) -> String {
 /// Inbound streaming + mgmt rules, and the optional planes' ([`sync_plane_rules`]). Best-effort;
 /// never fails the install. Scoped by [`firewall_profile_arg`] and this executable
 /// ([`fw_add_rule_args`]). The mgmt port is deliberate: `serve` binds mgmt/library to all
-/// interfaces; off-loopback `mgmt::require_auth` is read-only to a paired client cert, so
-/// opening it adds no admin surface.
+/// interfaces; off loopback, `require_auth` (`mgmt/auth.rs`) refuses the admin API and admits a
+/// paired client only to `cert_may_access`, so opening it adds no admin surface.
 pub(super) fn add_firewall_rules(allow_public: bool) {
     let profile = firewall_profile_arg(allow_public);
     // `service install` remove-then-adds on every upgrade, so a moved install cannot leave a
@@ -97,7 +97,7 @@ pub(super) fn add_firewall_rules(allow_public: bool) {
             None
         }
     };
-    // Mgmt/library (LAN read-only, paired-cert) on the port host.env gives `serve`; `--mgmt-bind`
+    // Mgmt/library (LAN: paired-cert allowlist) on the port host.env gives `serve`; `--mgmt-bind`
     // lands there first.
     let host_env = std::fs::read_to_string(host_env_path()).unwrap_or_default();
     let listen = pf_host_config::listen::ListenPlan::from_host_env(&host_env);
@@ -136,12 +136,13 @@ pub(super) fn add_firewall_rules(allow_public: bool) {
         println!(
             "Note: streaming ports are open on Private/Domain networks only. On a network Windows \
              classifies as Public, clients won't connect — set that network to Private, or reinstall \
-             with the 'Allow connections on Public networks' option."
+             with 'Public-network firewall rules' on."
         );
     }
 }
 
-/// The any-UDP rule a host with a second video port needed. Video now rides the native port.
+/// The any-UDP rule a host with a second video port needed. Video rides the native port, so
+/// [`remove_firewall_rules`] only deletes it.
 const FW_DATA_PLANE_RULE: &str = "Punktfunk UDP (data plane)";
 
 pub(super) fn remove_firewall_rules() {
@@ -270,11 +271,10 @@ pub(super) fn warn_if_public_network() {
     }
     if active_network_is_public() == Some(true) {
         tracing::warn!(
-            "this machine's current network is classified Public (an untrusted-network profile), so \
-             punktfunk's streaming ports are firewalled off here and clients on this network can't \
-             reach the host. Fix: set the network to Private (Windows Settings > Network > \
-             properties) — or, only for a network you trust, reinstall with the 'Allow connections \
-             on Public networks' option."
+            "this machine's network is classified Public, so the firewall blocks punktfunk's streaming \
+             ports and clients on it can't reach the host — set the network to Private (Windows \
+             Settings > Network > properties), or for a network you trust, reinstall with \
+             'Public-network firewall rules' on"
         );
     }
 }
@@ -309,10 +309,13 @@ mod firewall_tests {
     #[test]
     fn the_udp_rule_opens_every_seat_port() {
         let rule = |host_env: &str| udp_ports(ListenPlan::from_host_env(host_env).native_port);
-        assert_eq!(rule(""), "9777,9779,9780,9781,9782,5353");
+        assert_eq!(
+            rule(""),
+            "9777,9779,9780,9781,9782,9787,9788,9789,9790,5353"
+        );
         assert_eq!(
             rule("PUNKTFUNK_NATIVE_PORT=9800\n"),
-            "9800,9779,9780,9781,9782,5353"
+            "9800,9779,9780,9781,9782,9787,9788,9789,9790,5353"
         );
     }
 
@@ -329,7 +332,7 @@ mod firewall_tests {
         assert_eq!(names(true), [FW_GAMESTREAM_RULE, FW_GAMESTREAM_RULE]);
         assert_eq!(
             plane_rules(Some(9778), false)[0].2,
-            "9778,9783,9784,9785,9786"
+            "9778,9783,9784,9785,9786,9791,9792,9793,9794"
         );
     }
 

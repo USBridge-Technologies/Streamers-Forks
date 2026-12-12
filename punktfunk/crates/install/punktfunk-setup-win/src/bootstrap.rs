@@ -6,9 +6,8 @@
 //! Elevated (the host installer), the dir is created with an explicit SDDL — owner
 //! Administrators, SYSTEM + Administrators only, protected, inherited — so it passes the
 //! host's `ensure_admin_only_source` by construction: driver staging and the password temp
-//! file are served from it. Unelevated (the per-user client, M4) it is a plain dir under
-//! LOCALAPPDATA. Cleanup is left to a later run: a process cannot delete the directory it
-//! runs from.
+//! file are served from it. Unelevated (the per-user client) it is a plain dir under
+//! LOCALAPPDATA. The parent removes the dir once the child has exited, best effort.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,8 +42,9 @@ pub fn relaunch_if_packed() -> Option<ExitCode> {
     })
 }
 
-// The one raw spawn outside `SystemRunner`: this is the self-extractor re-running itself,
-// not a plan step — no demo or test fake can stand in for it, which is what the fence guards.
+// A raw spawn outside `SystemRunner`: the self-extractor re-running itself, and the `icacls`
+// that re-owns its root. Neither is a plan step a demo or test fake can stand in for, which is
+// what the fence guards.
 #[allow(clippy::disallowed_methods)]
 fn extract_and_run(exe: &Path, data: &[u8], payload: &[u8]) -> Result<ExitCode, String> {
     let root = fresh_root()?;
@@ -63,13 +63,12 @@ fn extract_and_run(exe: &Path, data: &[u8], payload: &[u8]) -> Result<ExitCode, 
             .stderr(std::process::Stdio::null())
             .status();
     }
-    // The stub is the bytes before the overlay — the same wizard, minus payload and
-    // signature. Written beside the runtime under the launch name, so `unins000.exe` keeps
-    // its D6 meaning in the child.
-    let stub_len = payload.as_ptr() as usize - data.as_ptr() as usize;
+    // The child is every byte we read, signature included: Smart App Control refuses an
+    // unsigned exe. `ROOT_ENV` stops it extracting again. The launch name keeps
+    // `unins000.exe` the uninstaller (D6).
     let name = exe.file_name().ok_or("the running exe has no file name")?;
     let child = root.join("runtime").join(name);
-    std::fs::write(&child, &data[..stub_len]).map_err(|e| format!("{}: {e}", child.display()))?;
+    std::fs::write(&child, data).map_err(|e| format!("{}: {e}", child.display()))?;
     let status = std::process::Command::new(&child)
         .args(std::env::args_os().skip(1))
         .env(ROOT_ENV, &root)
@@ -79,11 +78,25 @@ fn extract_and_run(exe: &Path, data: &[u8], payload: &[u8]) -> Result<ExitCode, 
     // %ProgramData% (the /LOG file lives elsewhere). Best effort — a locked file is not a
     // failed install.
     let _ = std::fs::remove_dir_all(&root);
+    drop_emptied(&root);
     // A crash status (NTSTATUS) is negative as an i32; clamped, it would read as success.
     Ok(match status.code().map(u8::try_from) {
         Some(Ok(code)) => ExitCode::from(code),
         _ => ExitCode::FAILURE,
     })
+}
+
+/// An uninstall that deleted the data too leaves the data dir holding nothing but the extract
+/// root's parent: remove both. A data dir with anything else in it keeps both.
+fn drop_emptied(root: &Path) {
+    let (Some(setup), Some(data)) = (root.parent(), root.parent().and_then(Path::parent)) else {
+        return;
+    };
+    let alone = std::fs::read_dir(data)
+        .is_ok_and(|mut dir| dir.all(|entry| entry.is_ok_and(|e| e.path() == setup)));
+    if alone && std::fs::remove_dir(setup).is_ok() {
+        let _ = std::fs::remove_dir(data);
+    }
 }
 
 /// Elevated: `%ProgramData%\punktfunk\setup\<pid>-<hex>`, protected before anything lands in
@@ -229,6 +242,25 @@ pub(crate) fn lock_dir(dir: &Path, sddl: &str, grants: &[&str]) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
+    /// The data dir goes with the extract only when the extract's parent was all it held.
+    #[test]
+    fn only_an_emptied_data_dir_goes_with_the_extract() {
+        let base = std::env::temp_dir().join(format!("pf-setup-emptied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (name, kept) in [("deleted", false), ("kept", true)] {
+            let data = base.join(name);
+            let root = data.join("setup").join("1-ab");
+            std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+            if kept {
+                std::fs::write(data.join("host.env"), "x").unwrap();
+            }
+            super::drop_emptied(&root);
+            assert_eq!(data.join("setup").exists(), kept);
+            assert_eq!(data.exists(), kept);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Elevated: an open folder is locked and emptied of files; one a process holds without
     /// share-delete is refused and stays locked with its marker, and the next run clears it; a
     /// healthy re-run walks nothing. Not elevated, the folder this test owns is refused untouched.

@@ -7,9 +7,10 @@
 //! +=up/right; keys are Windows VK (mapped from KEYCODE_* on the Kotlin side).
 
 use jni::errors::LogErrorAndDefault;
-use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObject, JString};
+use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JLongArray, JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::EnvUnowned;
+use punktfunk_core::client::SurfaceTouch;
 use punktfunk_core::input::scroll::ScrollEvent;
 use punktfunk_core::input::{InputEvent, InputKind};
 use punktfunk_core::quic::{
@@ -58,6 +59,24 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendPointer
 ) {
     jni_guard((), || {
         send_event(handle, InputKind::MouseMove, 0, dx, dy, 0);
+    })
+}
+
+/// `NativeBridge.nativeSendMouseCounts(handle, dx, dy, timeUs)`: a mouse's own counts (screen +y
+/// down), captured at `timeUs` on the event clock. A host with a mouse of its own reports them
+/// there, under its pointer settings.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendMouseCounts(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    dx: jint,
+    dy: jint,
+    time_us: jlong,
+) {
+    jni_guard((), || {
+        let flags = punktfunk_core::input::mouse_counts_flags(time_us as u64);
+        send_event(handle, InputKind::MouseMove, 0, dx, dy, flags);
     })
 }
 
@@ -194,7 +213,7 @@ fn touch_kind(kind: jint) -> InputKind {
 /// distinguishes fingers (reusable after up); coordinates are pixels on the client's touch
 /// surface, whose size rides in `flags` so the host can rescale into the output (identical
 /// packing to MouseMoveAbs). On up only the id matters. The host injects a real touch contact
-/// (libei touchscreen / wlroots / SendInput).
+/// where it can (`pf_inject::touch_supported`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendTouch(
     _env: EnvUnowned,
@@ -215,7 +234,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendTouch(
 
 /// `NativeBridge.nativeSendKey(handle, vk, down, mods)` — one key transition. `vk`: Windows
 /// Virtual-Key code (0 = unmapped → dropped). `down`: 1=press, 0=release. `mods`: VK modifier
-/// bitmask (0 for now — the host folds modifiers from the L/R modifier key events themselves).
+/// bitmask (Kotlin passes 0: the host folds modifiers from the L/R modifier key events itself).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendKey(
     _env: EnvUnowned,
@@ -286,12 +305,136 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostSupport
     })
 }
 
+/// `NativeBridge.nativeHostPresentsTouchpad(handle)` — the host presents touchpad frames as a
+/// touchpad of its own (`FEATURE_TOUCHPAD`), so a touch surface sends contacts, not mouse
+/// counts. `0` handle → false.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostPresentsTouchpad(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|h| h.client.host_presents_touchpad())
+    })
+}
+
+/// `NativeBridge.nativeHostTapsClick(handle)` — the host OS clicks on a tap on that touchpad
+/// (`FEATURE_TOUCHPAD_TAPS`), so a touchscreen makes no clicks of its own. `0` handle → false.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostTapsClick(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|h| h.client.host_taps_click())
+    })
+}
+
+/// Touches read per `nativeTouchpadSurface` call. More than any source's contact limit, so a
+/// longer run is still a gesture core keeps.
+const SURFACE_JNI_MAX_TOUCHES: usize = 16;
+
+/// How many touches to read for Kotlin's `count`: none unless positive, at most
+/// [`SURFACE_JNI_MAX_TOUCHES`].
+fn surface_count(count: jint) -> usize {
+    usize::try_from(count)
+        .unwrap_or(0)
+        .min(SURFACE_JNI_MAX_TOUCHES)
+}
+
+/// A surface side in tenths of a millimetre: floored at zero (unknown), capped at 16 bits.
+fn surface_dmm(dmm: jint) -> u16 {
+    dmm.clamp(0, jint::from(u16::MAX)) as u16
+}
+
+/// `nativeTouchpadSurface`'s answer: core refused the call (also a gone session, a short array or
+/// a JNI failure, which change nothing). `0` so the JNI default reads as a refusal.
+const SURFACE_REFUSED: jint = 0;
+/// Core took the update and the gesture is Kotlin's (kept).
+const SURFACE_KEPT: jint = 1;
+/// Core took the update and forwarded it.
+const SURFACE_FORWARDED: jint = 2;
+
+/// The status Kotlin reads for core's answer to one update.
+fn surface_status(answer: punktfunk_core::error::Result<bool>) -> jint {
+    match answer {
+        Ok(true) => SURFACE_FORWARDED,
+        Ok(false) => SURFACE_KEPT,
+        Err(_) => SURFACE_REFUSED,
+    }
+}
+
+/// `NativeBridge.nativeTouchpadSurface(handle, ids, xs, ys, count, maxContacts, button, keep,
+/// retractTaps, widthDmm, heightDmm, timeUs)` — every touch down on a touch surface now, as
+/// [`NativeClient::touchpad_surface`](punktfunk_core::client::NativeClient::touchpad_surface)
+/// takes it: the first `count` platform ids with x/y in 0..1 of the surface. Answers
+/// [`surface_status`]: refused, kept (the gesture is Kotlin's), or forwarded.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTouchpadSurface(
+    mut env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    ids: JLongArray,
+    xs: JFloatArray,
+    ys: JFloatArray,
+    count: jint,
+    max_contacts: jint,
+    button: jboolean,
+    keep: jboolean,
+    retract_taps: jboolean,
+    width_dmm: jint,
+    height_dmm: jint,
+    time_us: jlong,
+) -> jint {
+    env.with_env(|env| -> jni::errors::Result<jint> {
+        let n = surface_count(count);
+        let mut id = [0i64; SURFACE_JNI_MAX_TOUCHES];
+        let mut x = [0f32; SURFACE_JNI_MAX_TOUCHES];
+        let mut y = [0f32; SURFACE_JNI_MAX_TOUCHES];
+        if ids.get_region(env, 0, &mut id[..n]).is_err()
+            || xs.get_region(env, 0, &mut x[..n]).is_err()
+            || ys.get_region(env, 0, &mut y[..n]).is_err()
+        {
+            return Ok(SURFACE_REFUSED);
+        }
+        let Some(h) = SESSIONS.get(handle) else {
+            return Ok(SURFACE_REFUSED);
+        };
+        let touches: [SurfaceTouch; SURFACE_JNI_MAX_TOUCHES] =
+            std::array::from_fn(|i| SurfaceTouch {
+                id: id[i] as u64,
+                x: x[i],
+                y: y[i],
+            });
+        let answer = h.client.touchpad_surface(
+            &touches[..n],
+            max_contacts.clamp(0, jint::from(u8::MAX)) as u8,
+            button,
+            keep,
+            retract_taps,
+            surface_dmm(width_dmm),
+            surface_dmm(height_dmm),
+            u64::try_from(time_us).unwrap_or(0),
+        );
+        Ok(surface_status(answer))
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
 /// Floats per sample in the `nativeSendPen` flat array.
 const PEN_JNI_STRIDE: usize = 10;
 
-/// Sample ceiling per `nativeSendPen` call: over-cap runs are SPLIT into consecutive ≤8-sample
-/// `send_pen` batches (the send_pen contract — never truncated), so this only bounds the stack
-/// buffer. 64 samples ≈ >250 ms of 240 Hz history = a pathological UI-thread stall.
+/// Sample ceiling per `nativeSendPen` call: over-cap runs are SPLIT into consecutive `send_pen`
+/// batches of at most [`PEN_BATCH_MAX`] (the send_pen contract — never truncated), so this only
+/// bounds the stack buffer. 64 samples ≈ >250 ms of 240 Hz history = a pathological UI-thread
+/// stall.
 const PEN_JNI_MAX_SAMPLES: usize = PEN_BATCH_MAX * 8;
 
 /// How many samples to read for Kotlin's `count`: none unless positive, at most
@@ -431,15 +574,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendText(
 }
 
 // ---- Gamepad: Kotlin captures (KeyEvent/MotionEvent) → NativeClient::send_input ---------------
-// Multi-pad model: each physical controller is forwarded on its own wire pad index (0..15), carried
-// in the low byte of `flags` on every per-pad event — the Kotlin side (`GamepadRouter`) assigns a
-// stable lowest-free index per Android device and threads it here. Buttons carry the gamepad::BTN_*
-// bit in `code` and pressed/released in `x` (1/0); axes carry the gamepad::AXIS_* id in `code` and
-// the value in `x` (sticks i16 −32768..32767, +y = up; triggers 0..255). The host accumulates the
-// incremental events per pad into a matching virtual device. The core input task folds these into
-// the seq'd GamepadState snapshots (keyed on this same `flags` index) and owns the per-pad seq — so
-// the only thing this layer must get right is the index. Wire contract: input.rs::gamepad. A single
-// controller lands on index 0, so its wire is byte-identical to the old single-pad path.
+// Each controller rides its own wire pad index (0..15) in the low byte of `flags`, assigned by
+// Kotlin's `GamepadRouter`; toward `HOST_CAP_GAMEPAD_STATE` hosts core folds the events into
+// seq-stamped per-pad snapshots. Wire contract: `input::gamepad` in core.
 
 /// `NativeBridge.nativeSendGamepadButton(handle, bit, down, pad)` — one gamepad button transition on
 /// wire pad index `pad`. `bit`: a `gamepad::BTN_*` bit (e.g. BTN_A = 0x1000). `down`: 1=press,
@@ -525,10 +662,10 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeCyclePadMou
 
 /// `NativeBridge.nativeSendGamepadArrival(handle, pref, pad)` — declare the controller KIND presented
 /// on wire pad index `pad` so the host builds a matching virtual device (mixed types — pad 0 a
-/// DualSense, pad 1 an Xbox pad). `pref`: the `GamepadPref` wire byte (rides `code`). `pad`: wire pad
-/// index 0..15 (rides `flags`). Sent ONCE when a pad opens, BEFORE any of its input; the core re-sends
-/// it a few times against datagram loss, and an older host ignores the unknown tag (that pad then uses
-/// the session-default kind from the handshake — the pre-existing single-pad behaviour on pad 0).
+/// DualSense, pad 1 an Xbox pad). `pref`: the `GamepadPref` wire byte (rides `code`). `pad`: wire
+/// pad index 0..15 (rides `flags`). Sent ONCE when a pad opens, BEFORE any of its input; the core
+/// re-sends it against datagram loss, and an older host ignores the unknown tag (that pad then
+/// uses the session-default kind from the handshake).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendGamepadArrival(
     _env: EnvUnowned,
@@ -644,7 +781,7 @@ fn hid_report_len(len: jint, capacity: usize) -> usize {
 /// the rich-input plane (`RichInput::HidReport`, 0xCC). `buf` is a DIRECT ByteBuffer whose first
 /// `len` bytes are the report, id byte first (`0x42`/`0x45`/`0x47` state, `0x43` battery, …);
 /// `len` is bounded by [`hid_report_len`]. Called from the capture thread at the controller's
-/// own report rate (~250–500 Hz) — the direct-buffer read avoids a JNI array copy per report.
+/// own report rate (~250 Hz) — the direct-buffer read avoids a JNI array copy per report.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSendPadHidReport(
     mut env: EnvUnowned,
@@ -1014,6 +1151,51 @@ mod tests {
     }
 
     #[test]
+    fn surface_touches_read_nothing_unless_positive_and_stop_at_16() {
+        const CASES: &[(&str, jint, usize)] = &[
+            ("i32::MIN", jint::MIN, 0),
+            ("negative", -1, 0),
+            ("none down", 0, 0),
+            ("two fingers", 2, 2),
+            ("the ceiling", 16, 16),
+            ("one past the ceiling", 17, 16),
+            ("i32::MAX", jint::MAX, 16),
+        ];
+        for &(name, count, want) in CASES {
+            assert_eq!(surface_count(count), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_reads_apart_from_a_kept_gesture() {
+        use punktfunk_core::PunktfunkError;
+        assert_eq!(surface_status(Ok(true)), SURFACE_FORWARDED);
+        assert_eq!(surface_status(Ok(false)), SURFACE_KEPT);
+        let refused = Err(PunktfunkError::Unsupported("no touchpad"));
+        assert_eq!(surface_status(refused), SURFACE_REFUSED);
+        assert_eq!(
+            SURFACE_REFUSED,
+            jint::default(),
+            "a JNI failure reads as a refusal"
+        );
+    }
+
+    #[test]
+    fn a_surface_side_floors_at_unknown_and_caps_at_sixteen_bits() {
+        const CASES: &[(&str, jint, u16)] = &[
+            ("unknown", 0, 0),
+            ("negative is unknown", -5, 0),
+            ("a phone's width", 1480, 1480),
+            ("the 16-bit maximum", 65535, 65535),
+            ("past 16 bits caps", 65536, 65535),
+            ("i32::MAX caps", jint::MAX, 65535),
+        ];
+        for &(name, dmm, want) in CASES {
+            assert_eq!(surface_dmm(dmm), want, "{name}");
+        }
+    }
+
+    #[test]
     fn a_pen_sample_with_a_non_finite_coordinate_or_a_wrong_length_is_refused() {
         const REJECTS: &[(&str, &[(usize, f32)])] = &[
             ("NaN x", &[(X, f32::NAN)]),
@@ -1109,8 +1291,8 @@ mod tests {
         }
     }
 
-    /// Only a NaN `x`/`y` drops the sample. A NaN in a field with an "unknown" reads as that,
-    /// and so does an angle that is not finite; the rest read it as 0.
+    /// Only a non-finite `x`/`y` drops the sample. A NaN in a field with an "unknown" reads as
+    /// that, and so does an angle that is not finite; the rest read it as 0.
     #[test]
     fn a_nan_outside_the_coordinates_reads_as_unknown_or_zero() {
         const CASES: &[PenRow] = &[

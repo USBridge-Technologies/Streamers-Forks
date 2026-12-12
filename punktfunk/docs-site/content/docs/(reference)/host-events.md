@@ -23,7 +23,7 @@ run a command or call a webhook on an event, see [Events & hooks](/docs/automati
 | `access.granted` / `access.changed` | you pick a device's access when pairing / edit it later | device, `grants` bits, `expires_unix` (absent: no expiry) |
 | `access.expired` | a streaming device's access runs out | device |
 | `display.created` / `display.released` | a virtual display is created / kept displays are released | backend and mode / count |
-| `library.changed` | the game library changes | `source`: `manual` or the provider id |
+| `library.changed` | the game library changes | `source`: `manual`, the provider id, or `box` when a door's copy of the owner's library changes |
 | `downloads.changed` | a title's download starts, pauses or ends, or its files are removed | `app`, `title`, `state` (`queued`, `paused`, `done`, `failed`, `cancelled`, `removed`, …) |
 | `emulators.changed` | a managed emulator is installed or removed | emulator `id` |
 | `update.available` | a newer release is found, once per version | version, channel, install kind (`apt`, `windows-installer`, …) |
@@ -33,6 +33,7 @@ run a command or call a webhook on an event, see [Events & hooks](/docs/automati
 | `store.changed` | a plugin install or uninstall finished, or a catalog refreshed | nothing: re-read the store |
 | `settings.changed` | host settings changed in the console | the setting ids |
 | `host.started` / `host.stopping` | the host comes up / shuts down | version, whether GameStream is on |
+| `host.sleeping` | the machine is about to sleep, whatever asked for it | nothing; a hook can [hold the sleep](/docs/automation#before-the-host-sleeps) |
 
 Each event is one JSON object with a rising `seq`, a `ts_ms` timestamp and a `schema` version.
 Fields are only ever added, never renamed.
@@ -60,7 +61,19 @@ KWin without its window-list permission or on GNOME without the Punktfunk extens
 
 [Scripts](/docs/automation#commands) read `PF_EVENT_GAME_TITLE`, `PF_EVENT_GAME_APP` and, on
 `game.exited`, `PF_EVENT_REASON`: `exited` when the player quit, `terminated` when the host closed
-it.
+it. `PF_EVENT_GAME_PLANE` says where the game was started: `local` at the desk.
+
+## A game at the desk
+
+A game the host starts on its own screen for an app on the same machine
+([Play on this device](/docs/play-on-this-device)) has no session and no device. Its
+`game.launching`, `game.running`, `game.window` and `game.exited` carry `plane: "local"`,
+`client: "desk"` and the owner's `profile`, and no `fingerprint` or `preset`. No `client.*`,
+`session.*` or `stream.*` event fires for it.
+
+A hook written for streams sees these `game.*` events too. Filter on `plane` to tell them apart
+([Events & hooks](/docs/automation#hooks)): `local` for the desk, `native` for a Punktfunk stream.
+A hook that filters on a `fingerprint` never matches one.
 
 ## The event stream
 

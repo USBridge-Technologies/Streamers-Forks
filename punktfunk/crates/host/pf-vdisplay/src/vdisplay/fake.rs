@@ -37,12 +37,18 @@ pub(crate) enum Call {
     SetClientHdr(Option<pf_frame::HdrMeta>),
     SetHdr(bool),
     SetHwCursor(bool),
-    ApplyPosition(i32, i32),
+    PlaceHeads(Vec<(String, i32, i32)>),
+    DisableHead(String),
+    /// The heads `scale_heads` set, by name.
+    ScaleHeads(Vec<String>),
     TakeTopologyRestore,
     Undo(crate::topology_journal::Undo),
+    SleepHeads(Vec<String>),
+    WakeHeads(Vec<String>),
     SetFirstInGroup(bool),
     KeptDisplayAlive(u32),
     ResizeKept(Option<String>, Mode),
+    RejoinKept(Option<String>),
     /// The keepalive of the create that returned this node dropped.
     KeepaliveDropped(u32),
     /// The topology restore the create of this node prepared ran.
@@ -63,12 +69,21 @@ pub(crate) struct Script {
     pub(crate) restore: bool,
     /// A successful create journals this for `take_undo_seqs` (Linux, where the journal is).
     pub(crate) undo: Option<crate::topology_journal::Undo>,
+    /// What `idle_watch` answers: `None` is a desk whose compositor wakes its own heads.
+    pub(crate) idle_watch: Option<crate::backend::IdleWatch>,
     /// `undo` of exactly this fails; every other undo succeeds.
     pub(crate) fail_undo: Option<crate::topology_journal::Undo>,
     /// The next `undo` logs its call, then blocks until this gate's sender sends or drops.
     pub(crate) undo_gate: Option<std::sync::mpsc::Receiver<()>>,
-    /// `heads`.
+    /// `heads`. `place_heads` moves the heads it names.
     pub(crate) heads: Vec<crate::monitors::PhysicalMonitor>,
+    /// After each `place_heads`, every head it never named goes in a row right of the named
+    /// ones, at y 0, as niri places an output with no position.
+    pub(crate) auto_place: bool,
+    /// The heads `place_heads` named.
+    pub(crate) placed: Vec<String>,
+    /// `placing`.
+    pub(crate) placing: crate::Placing,
     /// `isolation_key`.
     pub(crate) isolation: Option<String>,
     /// `sole_instance`.
@@ -82,8 +97,12 @@ pub(crate) struct Script {
     /// A created output's `output_name`. With one, `session_cast_for` returns a cast on node
     /// 1001, 1002, … in order.
     pub(crate) output_name: Option<&'static str>,
+    /// A created output's `refresh_mhz`: the rate it runs, as its compositor reports it.
+    pub(crate) refresh_mhz: Option<u32>,
     /// `session_cast_for` fails after logging its call.
     pub(crate) cast_fails: bool,
+    /// `session_cast_for` defers its cast to the capture, as Hyprland and sway do.
+    pub(crate) defers_cast: bool,
     /// `last_identity_slot`.
     pub(crate) identity_slot: Option<u32>,
     /// The device this display serves, as `set_client_identity` names it to a pooled backend.
@@ -102,6 +121,8 @@ struct Shared {
     casts: u32,
     restore: Option<Box<dyn FnOnce() + Send>>,
     undo_seqs: Vec<u64>,
+    /// The glass of the last screen `create`, `resize_kept` or `rejoin_kept` was handed.
+    glass: Option<crate::Glass>,
 }
 
 /// The fakes [`crate::backend_by_id`] answers by name ([`FakeDisplay::serve_by_name`]).
@@ -140,16 +161,22 @@ impl FakeDisplay {
                     ownership: DisplayOwnership::Owned,
                     restore: false,
                     undo: None,
+                    idle_watch: None,
                     fail_undo: None,
                     undo_gate: None,
                     heads: Vec::new(),
+                    auto_place: false,
+                    placed: Vec::new(),
+                    placing: crate::Placing::Compositor,
                     isolation: None,
                     sole_instance: false,
                     alive: true,
                     can_resize: false,
                     resizes: false,
                     output_name: None,
+                    refresh_mhz: None,
                     cast_fails: false,
+                    defers_cast: false,
                     identity_slot: None,
                     client_fp: None,
                     join_live: false,
@@ -160,6 +187,7 @@ impl FakeDisplay {
                 casts: 0,
                 restore: None,
                 undo_seqs: Vec::new(),
+                glass: None,
             })),
         }
     }
@@ -194,6 +222,11 @@ impl FakeDisplay {
         self.shared().calls.push(call);
     }
 
+    /// The glass of the last screen it was handed, `None` before any.
+    pub(crate) fn glass(&self) -> Option<crate::Glass> {
+        self.shared().glass
+    }
+
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap()
     }
@@ -201,16 +234,42 @@ impl FakeDisplay {
     fn answer<T>(&self, read: impl FnOnce(&Script) -> T) -> T {
         read(&self.shared().script)
     }
+
+    /// The next session cast: node 1001, 1002, … in order, logging its close.
+    #[cfg(target_os = "linux")]
+    fn start_cast(&self) -> crate::SessionCastParts {
+        let node = {
+            let mut s = self.shared();
+            s.casts += 1;
+            1000 + s.casts
+        };
+        let closed = OnDrop(self.clone(), Call::CastClosed(node));
+        (node, None, Box::new(closed))
+    }
 }
 
 impl VirtualDisplay for FakeDisplay {
+    /// The own display of the compositor whose display goes by this fake's name. A fake named
+    /// after no compositor, as `fake` is, has no kind.
+    fn kind(&self) -> crate::DisplayKind {
+        punktfunk_core::CompositorPref::ALL
+            .iter()
+            .filter_map(|&p| crate::Compositor::from_pref(p))
+            .map(crate::DisplayKind::Own)
+            .find(|kind| kind.name() == self.name)
+            .unwrap_or_else(|| panic!("the fake `{}` stands for no compositor", self.name))
+    }
+
+    /// The name the test gave it, which may be no compositor's.
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
+        let mode = screen.mode();
         let mut s = self.shared();
         s.calls.push(Call::Create(mode));
+        s.glass = Some(screen.glass());
         if let Some(why) = s.script.fail_create {
             anyhow::bail!("{why}");
         }
@@ -231,6 +290,7 @@ impl VirtualDisplay for FakeDisplay {
             Box::new(OnDrop(self.clone(), Call::KeepaliveDropped(node))),
         );
         out.ownership = s.script.ownership;
+        out.refresh_mhz = s.script.refresh_mhz;
         #[cfg(target_os = "linux")]
         {
             out.output_name = s.script.output_name.map(str::to_string);
@@ -244,7 +304,7 @@ impl VirtualDisplay for FakeDisplay {
     }
 
     #[cfg(target_os = "linux")]
-    fn session_cast_for(&mut self, name: &str) -> Result<Option<crate::SessionCastParts>> {
+    fn session_cast_for(&mut self, name: &str) -> Result<Option<crate::SessionCast>> {
         let mut s = self.shared();
         s.calls.push(Call::SessionCastFor(name.to_string()));
         if s.script.cast_fails {
@@ -253,19 +313,22 @@ impl VirtualDisplay for FakeDisplay {
         if s.script.output_name.is_none() {
             return Ok(None);
         }
-        s.casts += 1;
-        let node = 1000 + s.casts;
-        let closed = OnDrop(self.clone(), Call::CastClosed(node));
-        Ok(Some((node, None, Box::new(closed))))
+        if s.script.defers_cast {
+            let fake = self.clone();
+            let start: crate::DeferredCast = Box::new(move || Ok(fake.start_cast()));
+            return Ok(Some(crate::SessionCast::Deferred(start)));
+        }
+        drop(s);
+        Ok(Some(crate::SessionCast::Live(self.start_cast())))
     }
 
     #[cfg(target_os = "linux")]
-    fn join_cast(&mut self, name: &str, node_id: u32) -> Result<Option<crate::SessionCastParts>> {
+    fn join_cast(&mut self, name: &str, node_id: u32) -> Result<Option<crate::SessionCast>> {
         self.log(Call::JoinCast(name.to_string(), node_id));
         let joins = self.answer(|s| s.join_live);
         Ok(joins.then(|| {
             let closed: Box<dyn Send> = Box::new(OnDrop(self.clone(), Call::CastClosed(node_id)));
-            (node_id, None, closed)
+            crate::SessionCast::Live((node_id, None, closed))
         }))
     }
 
@@ -321,8 +384,59 @@ impl VirtualDisplay for FakeDisplay {
         self.log(Call::SetHwCursor(on));
     }
 
-    fn apply_position(&mut self, x: i32, y: i32) {
-        self.log(Call::ApplyPosition(x, y));
+    fn placing(&self) -> crate::Placing {
+        self.answer(|s| s.placing)
+    }
+
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        let mut s = self.shared();
+        s.calls.push(Call::PlaceHeads(moves.to_vec()));
+        for (name, x, y) in moves {
+            for h in s.script.heads.iter_mut().filter(|h| h.connector == *name) {
+                (h.x, h.y) = (*x, *y);
+            }
+            s.script.placed.push(name.clone());
+        }
+        if s.script.auto_place {
+            let script = &mut s.script;
+            let placed =
+                |h: &crate::monitors::PhysicalMonitor| script.placed.contains(&h.connector);
+            let right = (script.heads.iter().filter(|h| placed(h)))
+                .map(|h| h.x + h.desktop_size().0)
+                .max();
+            let mut x = right.unwrap_or(0).max(0);
+            let auto: Vec<usize> = (0..script.heads.len())
+                .filter(|&i| !placed(&script.heads[i]))
+                .collect();
+            for i in auto {
+                let h = &mut script.heads[i];
+                (h.x, h.y) = (x, 0);
+                x += h.desktop_size().0;
+            }
+        }
+        Ok(())
+    }
+
+    fn disable_head(&mut self, name: &str) -> Result<()> {
+        let mut s = self.shared();
+        s.calls.push(Call::DisableHead(name.to_string()));
+        for h in s.script.heads.iter_mut().filter(|h| h.connector == name) {
+            h.enabled = false;
+        }
+        Ok(())
+    }
+
+    fn scale_heads(&mut self, scales: &[(String, f64)]) -> Result<()> {
+        let mut s = self.shared();
+        s.calls.push(Call::ScaleHeads(
+            scales.iter().map(|(n, _)| n.clone()).collect(),
+        ));
+        for (name, scale) in scales {
+            for h in s.script.heads.iter_mut().filter(|h| h.connector == *name) {
+                h.scale = *scale;
+            }
+        }
+        Ok(())
     }
 
     fn take_topology_restore(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -350,6 +464,20 @@ impl VirtualDisplay for FakeDisplay {
         Ok(())
     }
 
+    fn sleep_heads(&mut self, names: &[String]) -> Result<()> {
+        self.log(Call::SleepHeads(names.to_vec()));
+        Ok(())
+    }
+
+    fn wake_heads(&mut self, names: &[String]) -> Result<()> {
+        self.log(Call::WakeHeads(names.to_vec()));
+        Ok(())
+    }
+
+    fn idle_watch(&self) -> Option<crate::backend::IdleWatch> {
+        self.answer(|s| s.idle_watch)
+    }
+
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         Ok(self.answer(|s| s.heads.clone()))
     }
@@ -366,6 +494,10 @@ impl VirtualDisplay for FakeDisplay {
         self.answer(|s| s.identity_slot)
     }
 
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.answer(|s| s.client_fp)
+    }
+
     fn sole_instance(&self) -> bool {
         self.answer(|s| s.sole_instance)
     }
@@ -374,7 +506,7 @@ impl VirtualDisplay for FakeDisplay {
         crate::identity::may_reuse(identity_slot, self.answer(|s| s.client_fp))
     }
 
-    fn kept_display_alive(&mut self, node_id: u32) -> bool {
+    fn kept_display_alive(&mut self, node_id: u32, _output_name: Option<&str>) -> bool {
         self.log(Call::KeptDisplayAlive(node_id));
         self.answer(|s| s.alive)
     }
@@ -383,9 +515,15 @@ impl VirtualDisplay for FakeDisplay {
         self.answer(|s| s.can_resize)
     }
 
-    fn resize_kept(&mut self, seat: Option<&str>, mode: Mode) -> bool {
-        self.log(Call::ResizeKept(seat.map(str::to_string), mode));
+    fn resize_kept(&mut self, seat: Option<&str>, screen: &crate::Screen) -> bool {
+        self.log(Call::ResizeKept(seat.map(str::to_string), screen.mode()));
+        self.shared().glass = Some(screen.glass());
         self.answer(|s| s.resizes)
+    }
+
+    fn rejoin_kept(&mut self, seat: Option<&str>, screen: &crate::Screen) {
+        self.log(Call::RejoinKept(seat.map(str::to_string)));
+        self.shared().glass = Some(screen.glass());
     }
 }
 
@@ -437,6 +575,41 @@ pub(crate) fn in_child(module: &str, test: &str, env: &[(&str, &str)], body: fn(
         String::from_utf8_lossy(&child.stderr)
     );
     assert!(ran, "the child ran no test");
+}
+
+/// What [`logged`] writes into.
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run `body` under a subscriber that keeps every event, and return the text it logged.
+pub(crate) fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let writer = {
+        let sink = Arc::clone(&sink);
+        move || LogSink(Arc::clone(&sink))
+    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, body);
+    let text =
+        String::from_utf8_lossy(&sink.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    (out, text)
 }
 
 /// A fake `tool` for `test`'s [`in_child`]: `script` is its `sh` body. Returns its directory,
@@ -502,6 +675,7 @@ mod tests {
         width: 1920,
         height: 1080,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
 
     #[test]
@@ -509,7 +683,9 @@ mod tests {
         let fake = FakeDisplay::new("fake");
         fake.script(|s| s.restore = true);
         let mut vd = fake.boxed();
-        let out = vd.create(MODE).expect("scripted to succeed");
+        let kind = crate::DisplayKind::Own(crate::Compositor::Kwin);
+        let screen = crate::Screen::without_client(kind, MODE);
+        let out = vd.create(&screen).expect("scripted to succeed");
         assert_eq!(
             (vd.name(), out.node_id, out.ownership),
             ("fake", 1, DisplayOwnership::Owned)
@@ -519,7 +695,7 @@ mod tests {
         drop(out);
         fake.log(Call::Note("torn down".into()));
         fake.script(|s| s.fail_create = Some("no output for you"));
-        let err = vd.create(MODE).err().expect("scripted to fail");
+        let err = vd.create(&screen).err().expect("scripted to fail");
         assert_eq!(err.to_string(), "no output for you");
         assert_eq!(
             fake.take_calls(),
@@ -536,7 +712,8 @@ mod tests {
         assert!(fake.calls().is_empty(), "take_calls empties the log");
     }
 
-    /// A setter `SessionParams::apply` forgot would leave a session on another one's value.
+    /// A setter `SessionParams::apply` forgot would leave a session on another one's value, and a
+    /// further screen it did not record would count as another device.
     #[test]
     fn session_params_reach_every_setter_once() {
         let iso = crate::SessionIsolation {
@@ -548,8 +725,11 @@ mod tests {
         let params = crate::SessionParams {
             screen: None,
             topology: Some(crate::policy::Topology::Extend),
-            client_fp: Some([7; 32]),
+            client_fp: Some([0xa7; 32]),
+            screen_of: Some(([0xa8; 32], 3)),
             client_hdr: Some(pf_frame::HdrMeta::default()),
+            display_mm: Some((598, 336)),
+            monitor_mm: Some((708, 398)),
             hdr: true,
             hw_cursor: true,
             join_live: true,
@@ -558,11 +738,11 @@ mod tests {
             route: Some(crate::GamescopeRoute::Spawn),
             isolation: Some(iso.clone()),
         };
-        let fake = FakeDisplay::new("fake");
+        let fake = FakeDisplay::new("kwin");
         params.apply(&mut *fake.boxed());
         let calls = fake.take_calls();
         let want = [
-            Call::SetClientIdentity(Some([7; 32])),
+            Call::SetClientIdentity(Some([0xa7; 32])),
             Call::SetTopology(Some(crate::policy::Topology::Extend)),
             Call::SetJoinLive(true),
             Call::SetClientHdr(Some(pf_frame::HdrMeta::default())),
@@ -577,5 +757,10 @@ mod tests {
         for call in want {
             assert!(calls.contains(&call), "{call:?} missing from {calls:?}");
         }
+        let hex = |b: u8| crate::policy::fp_hex(Some([b; 32]));
+        assert_eq!(crate::identity::device_of(hex(0xa7)), hex(0xa8));
+        let screen = crate::identity::screen_of(hex(0xa7));
+        assert_eq!(screen, hex(0xa8).map(|d| (d, 3)));
+        assert_eq!(crate::identity::device_of(hex(0xa9)), hex(0xa9));
     }
 }

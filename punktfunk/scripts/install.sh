@@ -69,7 +69,11 @@ cat <<EOF
 
 EOF
 
-[ "$(uname -s)" = Linux ] || die "this installer is for Linux hosts — Windows: $DOCS/windows-host"
+case "$(uname -s)" in
+    Linux) ;;
+    Darwin) die "this installer is for Linux hosts — macOS: $DOCS/macos-host" ;;
+    *) die "this installer is for Linux hosts — Windows: $DOCS/windows-host" ;;
+esac
 
 case "$(uname -m)" in
     x86_64|amd64)   ARCH=x86_64 ;;
@@ -84,7 +88,7 @@ if [ -n "${PUNKTFUNK_SETUP_BIN:-}" ]; then
     exec "$PUNKTFUNK_SETUP_BIN" "$@"
 fi
 
-command -v curl >/dev/null 2>&1 || die "curl is required (install it with your package manager first)"
+command -v curl >/dev/null 2>&1 || die "This installer needs curl. Install it with your package manager first."
 
 TMP=$(mktemp -d) || die "could not create a temporary directory"
 trap 'rm -rf "$TMP"' EXIT INT TERM
@@ -114,6 +118,6 @@ fi
 
 chmod +x "$TMP/$NAME" || die "could not make the installer executable"
 
-# The trap cannot fire across exec, so the temporary directory outlives this shell. Hand the
-# installer a copy it owns and let the kernel reap the rest with the tmpdir on reboot.
+# The trap cannot fire across exec, so the temporary directory outlives this shell, and the
+# installer runs from it.
 exec "$TMP/$NAME" "$@"

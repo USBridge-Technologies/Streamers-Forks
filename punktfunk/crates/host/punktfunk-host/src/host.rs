@@ -98,13 +98,14 @@ pub struct AppState {
     pub streaming: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Deliberate end (compat-plane stand-in for native `QUIT_CODE`; RTSP has none).
     ///
-    /// Set by `/cancel`, management stop, and the launched game exiting. An ENet vanish
-    /// leaves it clear. Virtual-display linger and end-game policy both read it. Cleared
-    /// by `/launch`.
+    /// Set by [`AppState::quit_session`] and by a deliberate end of the stream's
+    /// [`Lifecycle`](crate::lifecycle::Lifecycle): `/cancel`, management stop, the launched
+    /// game exiting, among others. An ENet vanish leaves it clear. Virtual-display linger and
+    /// end-game policy both read it. Cleared by `/launch`.
     pub quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Audio thread running, and its keep-running flag.
     pub audio_streaming: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The media threads PLAY started. `/resume` and the next PLAY wait on them, so the old
+    /// The media threads PLAY started. `/resume` and the next `/launch` wait on them, so the old
     /// capturer-pool and lease teardown finish before a successor starts; the flags cannot
     /// say once `end_session` has lowered them.
     #[cfg(feature = "gamestream")]
@@ -121,8 +122,8 @@ pub struct AppState {
     /// summary. One session at a time on this plane, so the video thread clears them at
     /// stream start — without that, `session.ended` would report zeros nobody counted.
     pub counters: Arc<crate::session_status::SessionCounters>,
-    /// Persistent audio capturer. Reused when channel count matches (drained so no stale
-    /// audio is sent); dropped and reopened when a session negotiates a different count.
+    /// Persistent audio capturer. Reused while it still fits the session (drained so no stale
+    /// audio is sent); dropped and reopened otherwise ([`crate::audio::take_parked_capture`]).
     pub audio_cap: std::sync::Arc<std::sync::Mutex<Option<Box<dyn crate::audio::AudioCapturer>>>>,
     /// Shared streaming-stats recorder. The same `Arc` is handed to mgmt, GameStream, and
     /// native loops so one capture spans whichever path is streaming.
@@ -216,21 +217,21 @@ impl AppState {
 /// Native punktfunk/2 (QUIC on `native.port`) and the management API always run and
 /// share one [`crate::native_pairing`] handle. `gamestream` additionally brings up
 /// nvhttp pairing, RTSP, ENet control, and `_nvstream` mDNS. Those planes pair over
-/// plain HTTP and can reuse GCM nonces, so they are opt-in (`serve --gamestream`)
-/// and for a trusted LAN only.
+/// plain HTTP, so they are opt-in (the `gamestream` setting or `serve --gamestream`)
+/// and for a trusted LAN only. A macOS host's console and runner end when it returns.
 pub fn serve(
     mgmt: crate::mgmt::Options,
     native: crate::native::NativeServe,
     gamestream: bool,
 ) -> Result<()> {
-    // `serve --gamestream` against a native-only binary is an explicit ask this build
-    // cannot honor — refuse rather than quietly serve less than configured.
+    // GameStream asked for (setting or `--gamestream`) against a native-only binary is an ask
+    // this build can't honor — refuse rather than quietly serve less than configured.
     #[cfg(not(feature = "gamestream"))]
     if gamestream {
         anyhow::bail!(
-            "this punktfunk-host was built WITHOUT the 'gamestream' feature — stock-Moonlight \
-             compat is unavailable in this binary. Remove --gamestream / PUNKTFUNK_GAMESTREAM \
-             from the configuration, or install a standard (GameStream-featured) build."
+            "this punktfunk-host was built without the 'gamestream' feature, so Moonlight compat \
+             is unavailable. Turn the GameStream setting off (and drop --gamestream), or install \
+             a standard build"
         );
     }
     let host = Host::detect()?;
@@ -239,8 +240,6 @@ pub fn serve(
         crate::native_pairing::NativePairing::load_with(None, None, false)
             .context("native pairing store")?,
     );
-    // Native identity first. If GameStream writes `cert.pem` before a native pair
-    // exists, the console starts and serves the SAN-less RSA cert.
     let native_ident = crate::identity::load_or_adopt(&np).context("native host identity")?;
     #[cfg(feature = "gamestream")]
     let gs = crate::gamestream::GsState::new(
@@ -331,10 +330,8 @@ pub fn serve(
     }
     if gamestream {
         tracing::warn!(
-            "GameStream/Moonlight compat ENABLED (--gamestream): its pairing runs over plain HTTP and \
-             its legacy control encryption can reuse GCM nonces (security-review #5/#9) — an on-path \
-             LAN attacker could MITM pairing or recover input. Enable only on a TRUSTED network; prefer \
-             the native punktfunk/2 plane + clients for untrusted/WAN use."
+            "GameStream/Moonlight compat is on: its pairing runs over plain HTTP, so an on-path \
+             attacker can intercept a Moonlight pairing. Keep it to a trusted LAN"
         );
     }
     if let Some(bind) = native
@@ -343,12 +340,19 @@ pub fn serve(
     {
         tracing::warn!(
             %bind,
-            "WebTransport browser plane ENABLED (--webtransport): a second, externally-reachable \
-             transport whose certificate hash is published unauthenticated. A browser pairs over \
-             PAKE with its own device key, which is what proves it — the published hash does not."
+            "browser streaming is on: a second network-reachable listener whose certificate hash \
+             is published unauthenticated; PAKE pairing, not that hash, proves each browser"
         );
     }
-    let rt = tokio::runtime::Runtime::new().context("build tokio runtime")?;
+    // Input, QUIC datagrams and control messages cross these threads on their way to the
+    // session's own: they run a step above a game, as send does.
+    #[cfg(target_os = "linux")]
+    pf_inject::set_thread_boost(|| pf_frame::thread_qos::boost_thread_priority(false));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(pf_frame::thread_qos::raise_pool_thread)
+        .build()
+        .context("build tokio runtime")?;
     rt.block_on(async move {
         // rustls needs a process-wide crypto provider before any TLS config is built.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -374,6 +378,10 @@ pub fn serve(
                 crate::seats::events::fan_in("&kinds=game.*,library.changed");
             }
             tokio::spawn(crate::hooks::runner());
+            // The box sleeps once, so the host of the box announces it, never a seat's.
+            if !pf_paths::seat::role().is_seat_host() {
+                crate::sleep_watch::spawn();
+            }
         }
         // A Linux seat answers "Return to Gaming Mode" itself, so the box's login is never asked.
         #[cfg(target_os = "linux")]
@@ -410,7 +418,7 @@ pub fn serve(
             // `gamestream` is only true when the feature is compiled in; serve() bails otherwise.
             #[cfg(not(feature = "gamestream"))]
             {
-                unreachable!("serve() refuses --gamestream in a native-only build")
+                unreachable!("serve() refuses GameStream in a native-only build")
             }
             #[cfg(feature = "gamestream")]
             {
@@ -446,7 +454,7 @@ pub fn serve(
             tracing::info!(
                 port = native.port,
                 "secure host: native punktfunk/2 (QUIC) + management API \
-                 (GameStream OFF — pass --gamestream for stock-Moonlight compat)"
+                 (GameStream off — the GameStream setting turns on stock-Moonlight compat)"
             );
             tokio::try_join!(
                 crate::mgmt::run(
@@ -471,6 +479,8 @@ pub fn serve(
             .map(|_| ())
         };
         crate::events::emit(crate::events::EventKind::HostStopping);
+        #[cfg(target_os = "macos")]
+        crate::hostsys::companions::stop();
         served
     })
 }
@@ -542,8 +552,10 @@ fn load_or_create_uniqueid() -> Result<String> {
     Ok(id)
 }
 
-/// Best-effort primary LAN IP: a UDP `connect` toward a public address, then read the
-/// local address the OS would route through. No packets are sent.
+/// Best-effort primary LAN IP: the local address of the default route.
+///
+/// A UDP `connect` is a route lookup and sends nothing. Its target, 192.0.2.1 (RFC 5737), is on
+/// no LAN and belongs to no server, so the lookup lands on the default route.
 ///
 /// Returns `None` — never loopback — when the machine has no LAN address yet. The
 /// route probe fails on a cold boot before DHCP; then the first non-loopback
@@ -551,7 +563,7 @@ fn load_or_create_uniqueid() -> Result<String> {
 pub(crate) fn primary_local_ip() -> Option<IpAddr> {
     let routed = UdpSocket::bind("0.0.0.0:0")
         .and_then(|sock| {
-            sock.connect("8.8.8.8:80")?;
+            sock.connect("192.0.2.1:80")?;
             sock.local_addr()
         })
         .ok()

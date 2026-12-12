@@ -5,7 +5,7 @@
 //!
 //! | file | what | absent ⇒ |
 //! |------|------|----------|
-//! | `mgmt-endpoint` | bound port (`pf_paths::published_mgmt_port`) | 47990, like the tray |
+//! | `mgmt-endpoint` | bound port (`pf_paths::published_mgmt_port_in`) | `mgmt::DEFAULT_PORT` |
 //! | `native-cert.pem` (else `cert.pem`) | the leaf — **the pin** | [`EXIT_UNREACHABLE`] |
 //! | `mgmt-token` | operator bearer | [`EXIT_UNREACHABLE`] |
 //!
@@ -65,6 +65,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A proxied answer's ceiling: library art is the largest thing a seat host serves.
 pub const RAW_BODY_LIMIT: u64 = 64 << 20;
+/// A seat host's answer starts within this, a tail's too: only a tail's body is untimed.
+const SEAT_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// All of `body`, refused past `limit` bytes.
 pub fn read_capped(body: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -75,6 +77,13 @@ pub fn read_capped(body: impl std::io::Read, limit: u64) -> std::io::Result<Vec<
         return Err(std::io::Error::other(format!("body over {limit} bytes")));
     }
     Ok(bytes)
+}
+
+/// A JSON or error answer, decoded, at most 10 MiB. Past that, or unreadable, it is empty.
+fn body_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
+    pf_update_check::body::read_capped(resp, 10 << 20)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
 }
 
 pub struct Client {
@@ -102,18 +111,19 @@ impl Client {
     /// (`unsafe` since edition 2024).
     pub fn connect_in(dir: &Path, global_timeout: Option<Duration>) -> Result<Client> {
         let port = pf_paths::published_mgmt_port_in(dir).unwrap_or(crate::mgmt::DEFAULT_PORT);
-        Self::build(load_pin(dir)?, load_token(dir)?, port, global_timeout)
+        Self::build(load_pin(dir)?, load_token(dir)?, port, global_timeout, None)
     }
 
     /// A seat host's API on `port`, pinned to its own certificate (`pin`, from the ledger); the
-    /// token is the seat's, in `seat_dir`.
+    /// token is the seat's, in `seat_dir`. Each answer starts within [`SEAT_HEAD_TIMEOUT`].
     pub fn seat(
         pin: [u8; 32],
         seat_dir: &Path,
         port: u16,
         global_timeout: Option<Duration>,
     ) -> Result<Client> {
-        Self::build(pin, load_token(seat_dir)?, port, global_timeout)
+        let head = Some(SEAT_HEAD_TIMEOUT);
+        Self::build(pin, load_token(seat_dir)?, port, global_timeout, head)
     }
 
     fn build(
@@ -121,10 +131,11 @@ impl Client {
         token: String,
         port: u16,
         global_timeout: Option<Duration>,
+        head_timeout: Option<Duration>,
     ) -> Result<Client> {
         let observed = Arc::new(Mutex::new(None));
         Ok(Client {
-            agent: agent(pin, observed.clone(), global_timeout),
+            agent: agent(pin, observed.clone(), global_timeout, head_timeout),
             // Always loopback: mgmt honours LOOPBACK peers only, so any other
             // address would be refused anyway.
             base: format!("https://127.0.0.1:{port}"),
@@ -162,8 +173,8 @@ impl Client {
         self.finish(sent, path)
     }
 
-    /// Whole-object replace. `PUT /display/settings` is the only such route;
-    /// `ctl display preset` reads stored policy first or unnamed axes default.
+    /// Whole-object replace. Its one caller, `ctl display preset`, reads stored policy
+    /// first or unnamed axes default.
     pub fn put(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         let sent = self
             .agent
@@ -184,40 +195,22 @@ impl Client {
         self.finish(sent, path)
     }
 
-    /// One request passed through as bytes, for the console's proxy to a seat host. The answer
-    /// keeps its status and content type, so a refusal reads as the seat host's own.
-    /// `method` `path` with the body left for the caller to read, as it arrives. `device` is a
-    /// paired device this caller vouches for: the host answers as it would that device. `person`
-    /// is the profile this caller found that device is the person of.
+    /// One call passed through as bytes, with the body left for the caller to read as it
+    /// arrives. The answer keeps its status and content type, so a seat host's refusal reads as
+    /// its own. The request carries what the call vouches for and nothing else
+    /// ([`crate::mgmt::owner::Forwarded::request`]).
     pub fn send(
         &self,
-        method: &str,
-        path: &str,
-        content_type: Option<&str>,
-        device: Option<&str>,
-        person: Option<&str>,
-        body: Vec<u8>,
+        call: crate::mgmt::owner::Forwarded,
     ) -> Result<(u16, Option<String>, Box<dyn std::io::Read + Send>)> {
-        let mut req = ureq::http::Request::builder()
-            .method(method)
-            .uri(self.url(path))
-            .header("Authorization", &self.bearer);
-        if let Some(ct) = content_type {
-            req = req.header("Content-Type", ct);
-        }
-        if let Some(fp) = device {
-            req = req.header(crate::mgmt::auth::VOUCH_HEADER, fp);
-        }
-        if let Some(id) = person {
-            req = req.header(crate::mgmt::person::VOUCH_HEADER, id);
-        }
-        let req = req
-            .body(body)
+        let path = format!("/api/v1/{}", call.target);
+        let req = call
+            .request(self.url(&path), &self.bearer)
             .map_err(|e| Failure::usage(format!("{path}: {e}")))?;
         let resp = self
             .agent
             .run(req)
-            .map_err(|e| self.transport_failure(e, path))?;
+            .map_err(|e| self.transport_failure(e, &path))?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -242,7 +235,7 @@ impl Client {
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let mut resp = resp;
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            let body = body_text(&mut resp);
             return Err(Failure::api(http_error(status, &body, path)));
         }
         Ok(Box::new(resp.into_body().into_reader()))
@@ -259,7 +252,7 @@ impl Client {
     ) -> Result<serde_json::Value> {
         let mut resp = sent.map_err(|e| self.transport_failure(e, path))?;
         let status = resp.status().as_u16();
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        let body = body_text(&mut resp);
         if !(200..300).contains(&status) {
             return Err(Failure::api(http_error(status, &body, path)));
         }
@@ -339,6 +332,171 @@ fn load_pin(dir: &Path) -> Result<[u8; 32]> {
     Ok(punktfunk_core::tls::cert_fingerprint(der.as_ref()))
 }
 
+/// The SHA-256 of each host certificate in `dir` that parses: `native-cert.pem`, then
+/// `cert.pem`. The console serves one of the two, and which one can change at first start.
+pub fn host_pins(dir: &Path) -> Vec<[u8; 32]> {
+    use rustls::pki_types::pem::PemObject;
+    ["native-cert.pem", "cert.pem"]
+        .iter()
+        .filter_map(|name| {
+            let pem = std::fs::read(dir.join(name)).ok()?;
+            let der = rustls::pki_types::CertificateDer::from_pem_slice(&pem).ok()?;
+            Some(punktfunk_core::tls::cert_fingerprint(der.as_ref()))
+        })
+        .collect()
+}
+
+/// Loopback: the console answers at once or not at all.
+const PROBE_CONNECT: Duration = Duration::from_secs(2);
+const PROBE_IO: Duration = Duration::from_secs(5);
+/// The echo's head and body each fit in this.
+const ECHO_LIMIT: usize = 4 << 10;
+
+/// A connection to `addr` from a port this socket bound itself, with no reuse option set. An
+/// explicit bind without one owns its port; a port that `connect` picks can be shared with
+/// another socket's `connect` on Linux and Windows.
+fn probe_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let local: std::net::SocketAddr = match addr {
+        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+    };
+    socket.bind(&local.into())?;
+    socket.connect_timeout(&addr.into(), PROBE_CONNECT)?;
+    Ok(socket.into())
+}
+
+/// Whether the console at `addr` is the one this host runs, before `ctl console-url` hands it a
+/// ticket. It must present one of `pins`, then answer `GET /_auth/peer` over that pinned
+/// connection with this connection's own address and port: a relay's answer names its own
+/// socket. Nothing accepting the connection is [`EXIT_UNREACHABLE`]; every later failure is
+/// [`EXIT_PIN`].
+pub fn console_presents(addr: std::net::SocketAddr, pins: &[[u8; 32]]) -> Result<()> {
+    let refused = |why: &str| {
+        Failure::new(
+            EXIT_PIN,
+            format!("verify the console at {addr}: {why}, no ticket sent"),
+        )
+    };
+    let mut sock = probe_socket(addr)
+        .map_err(|e| Failure::unreachable(format!("reach the console at {addr}: {e}")))?;
+    let local = sock.local_addr().map_err(|e| refused(&e.to_string()))?;
+    sock.set_read_timeout(Some(PROBE_IO))
+        .and_then(|()| sock.set_write_timeout(Some(PROBE_IO)))
+        .map_err(|e| refused(&e.to_string()))?;
+    let tls = punktfunk_core::tls::pinned_builder(punktfunk_core::tls::PinVerify::new(None))
+        .map_err(|e| refused(&e.to_string()))?
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls), name).map_err(|e| refused(&e.to_string()))?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock)
+            .map_err(|e| refused(&e.to_string()))?;
+    }
+    let seen = conn
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|leaf| punktfunk_core::tls::cert_fingerprint(leaf.as_ref()))
+        .ok_or_else(|| refused("no certificate"))?;
+    if !pins.contains(&seen) {
+        let why = format!("certificate {} is not this host's", hex::encode(seen));
+        return Err(refused(&why));
+    }
+    let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+    let ask = format!("GET /_auth/peer HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    std::io::Write::write_all(&mut stream, ask.as_bytes()).map_err(|e| refused(&e.to_string()))?;
+    let body = read_answer(&mut std::io::BufReader::new(stream)).map_err(|e| refused(&e))?;
+    #[derive(serde::Deserialize)]
+    struct Echo {
+        address: String,
+        port: u16,
+    }
+    let echo: Echo = serde_json::from_slice(&body).map_err(|e| refused(&e.to_string()))?;
+    let ip: std::net::IpAddr = echo.address.parse().map_err(|_| refused("no address"))?;
+    if (ip.to_canonical(), echo.port) != (local.ip().to_canonical(), local.port()) {
+        return Err(refused("it answers through another socket"));
+    }
+    Ok(())
+}
+
+/// The body of a `200` answer, framed by `Content-Length` or chunked. The head, chunk-size and
+/// trailer lines share one [`ECHO_LIMIT`]; the body has its own. Nothing is read past the body,
+/// so a peer that closes without `close_notify` still passes.
+fn read_answer(r: &mut impl std::io::BufRead) -> std::result::Result<Vec<u8>, String> {
+    let mut left = ECHO_LIMIT;
+    let mut next = |r: &mut _| -> std::result::Result<String, String> {
+        let (text, used) = read_line(r, left)?;
+        left -= used;
+        Ok(text)
+    };
+    let status = next(r)?;
+    if status.split(' ').nth(1) != Some("200") {
+        return Err(format!("it answered {status:?}"));
+    }
+    let (mut length, mut chunked) = (None, false);
+    loop {
+        let header = next(r)?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':').ok_or("a malformed header")?;
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => length = Some(value.parse::<usize>().map_err(|_| "a bad length")?),
+            "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => chunked = true,
+            "transfer-encoding" => return Err(format!("transfer encoding {value}")),
+            _ => {}
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let size = next(r)?;
+            let size = size.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size, 16).map_err(|_| "a bad chunk size")?;
+            if size == 0 {
+                while !next(r)?.is_empty() {}
+                return Ok(body);
+            }
+            if size > ECHO_LIMIT - body.len() {
+                return Err("a body past 4 KiB".into());
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            std::io::Read::read_exact(r, &mut body[start..]).map_err(|e| e.to_string())?;
+            if !read_line(r, 2)?.0.is_empty() {
+                return Err("a chunk longer than its size".into());
+            }
+        }
+    }
+    match length {
+        Some(n) if n <= ECHO_LIMIT => {
+            body.resize(n, 0);
+            std::io::Read::read_exact(r, &mut body).map_err(|e| e.to_string())?;
+            Ok(body)
+        }
+        Some(_) => Err("a body past 4 KiB".into()),
+        None => Err("no content length".into()),
+    }
+}
+
+/// One line of at most `cap` bytes, without its line end, and the bytes it took.
+fn read_line(
+    r: &mut impl std::io::BufRead,
+    cap: usize,
+) -> std::result::Result<(String, usize), String> {
+    let mut bytes = Vec::new();
+    let mut capped = std::io::Read::take(&mut *r, cap as u64);
+    std::io::BufRead::read_until(&mut capped, b'\n', &mut bytes).map_err(|e| e.to_string())?;
+    if !bytes.ends_with(b"\n") {
+        return Err("an answer line past its limit, or cut short".into());
+    }
+    let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
+    Ok((text, bytes.len()))
+}
+
 /// Persisted operator token. Never generates one — see the module docs.
 fn load_token(dir: &Path) -> Result<String> {
     crate::mgmt_token::read_persisted(dir).ok_or_else(|| {
@@ -356,6 +514,7 @@ fn agent(
     pin: [u8; 32],
     observed: Arc<Mutex<Option<[u8; 32]>>>,
     global_timeout: Option<Duration>,
+    head_timeout: Option<Duration>,
 ) -> ureq::Agent {
     let tls = punktfunk_core::tls::pinned_builder(punktfunk_core::tls::PinVerify::with_observed(
         Some(pin),
@@ -370,6 +529,8 @@ fn agent(
         ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(global_timeout)
+            .timeout_send_request(head_timeout)
+            .timeout_recv_response(head_timeout)
             // 4xx/5xx as responses so the `ApiError` body reaches the operator
             // instead of flattening into "status 400".
             .http_status_as_error(false)
@@ -399,8 +560,7 @@ mod tests {
         let ours = crate::identity::ephemeral().unwrap();
         let squatter = crate::identity::ephemeral().unwrap();
         let server =
-            crate::https::server_config_optional_client(&squatter.cert_pem, &squatter.key_pem)
-                .unwrap();
+            crate::https::server_config_optional_client(squatter.certs().unwrap()).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -511,5 +671,218 @@ mod tests {
         assert_eq!(seen.len(), all.len());
         // None is 0 — a failure that exits 0 is worse than a wrong code.
         assert!(all.iter().all(|c| *c != 0));
+    }
+
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    /// A console on loopback for one connection, serving `id`'s P-256 pair alone. It reads the
+    /// request head, writes what `answer` makes of the peer's address, and closes without
+    /// `close_notify`. The thread returns the plaintext it read.
+    fn console(
+        id: &crate::identity::NativeIdentity,
+        answer: impl FnOnce(SocketAddr) -> String + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        punktfunk_core::tls::install_default_provider();
+        let cert = CertificateDer::from_pem_slice(id.cert_pem.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(id.key_pem.as_bytes()).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut sock, peer) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return head,
+                }
+            }
+            let _ = std::io::Write::write_all(&mut stream, answer(peer).as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+            head
+        });
+        (at, served)
+    }
+
+    /// The console's answer to `/_auth/peer`, `address` spelled as given.
+    fn echo(address: &str, port: u16) -> String {
+        let body = format!(r#"{{"address":"{address}","port":{port}}}"#);
+        let len = body.len();
+        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n{body}")
+    }
+
+    fn ours() -> (crate::identity::NativeIdentity, [u8; 32]) {
+        use rustls::pki_types::pem::PemObject;
+        let id = crate::identity::ephemeral().unwrap();
+        let der =
+            rustls::pki_types::CertificateDer::from_pem_slice(id.cert_pem.as_bytes()).unwrap();
+        let pin = punktfunk_core::tls::cert_fingerprint(der.as_ref());
+        (id, pin)
+    }
+
+    /// The console that answers with this connection's own address passes: either spelling of
+    /// an IPv4 peer, chunked or not, with no `close_notify`.
+    #[test]
+    fn the_console_s_own_echo_passes() {
+        let (id, pin) = ours();
+        for spell in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            let (at, served) = console(&id, move |peer| echo(spell, peer.port()));
+            console_presents(at, &[[0; 32], pin]).unwrap();
+            let head = String::from_utf8(served.join().unwrap()).unwrap();
+            assert!(head.starts_with("GET /_auth/peer HTTP/1.1\r\n"), "{head}");
+        }
+        let chunked = |peer: SocketAddr| {
+            let body = format!(r#"{{"address":"127.0.0.1","port":{}}}"#, peer.port());
+            let (a, b) = body.split_at(10);
+            let (n, m) = (a.len(), b.len());
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{n:x}\r\n{a}\r\n{m:x};x=1\r\n{b}\r\n0\r\n\r\n"
+            )
+        };
+        let (at, _) = console(&id, chunked);
+        console_presents(at, &[pin]).unwrap();
+    }
+
+    /// Another certificate is refused after the handshake, before one byte of the request.
+    #[test]
+    fn a_foreign_certificate_hears_nothing() {
+        let (_, pin) = ours();
+        let squatter = crate::identity::ephemeral().unwrap();
+        let (at, served) = console(&squatter, |peer| echo("127.0.0.1", peer.port()));
+        let err = console_presents(at, &[pin]).unwrap_err();
+        assert_eq!(err.code, EXIT_PIN, "{}", err.message);
+        assert!(err.message.contains("not this host's"), "{}", err.message);
+        assert!(
+            served.join().unwrap().is_empty(),
+            "the squatter read the request"
+        );
+    }
+
+    /// A relay to the real console passes the pinned handshake through, and the console names
+    /// the relay's own socket: refused.
+    #[test]
+    fn a_relay_to_the_console_is_refused() {
+        let (id, pin) = ours();
+        let (console_at, _) = console(&id, |peer| echo(&peer.ip().to_string(), peer.port()));
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = relay.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (inbound, _) = relay.accept().unwrap();
+            let outbound = TcpStream::connect(console_at).unwrap();
+            let (mut from, mut to) = (inbound.try_clone().unwrap(), outbound.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            let (mut from, mut to) = (outbound, inbound);
+            let _ = std::io::copy(&mut from, &mut to);
+        });
+        let err = console_presents(at, &[pin]).unwrap_err();
+        assert_eq!(err.code, EXIT_PIN, "{}", err.message);
+        assert!(err.message.contains("another socket"), "{}", err.message);
+    }
+
+    /// Exit 3 only when nothing accepted the connection; any answer that is not a framed echo
+    /// of this connection is exit 4.
+    #[test]
+    fn nothing_listening_is_3_and_a_bad_answer_is_4() {
+        let (id, pin) = ours();
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert_eq!(
+            console_presents(free, &[pin]).unwrap_err().code,
+            EXIT_UNREACHABLE
+        );
+
+        let hangs_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = hangs_up.local_addr().unwrap();
+        std::thread::spawn(move || drop(hangs_up.accept()));
+        assert_eq!(console_presents(at, &[pin]).unwrap_err().code, EXIT_PIN);
+
+        let big = "x".repeat(ECHO_LIMIT + 1);
+        type Answer = Box<dyn FnOnce(SocketAddr) -> String + Send>;
+        let refused: [Answer; 5] = [
+            Box::new(|p| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n{}",
+                    p.port()
+                )
+            }),
+            Box::new(|p| echo("127.0.0.1", p.port()).replace("content-length", "x-length")),
+            Box::new(move |_| {
+                let n = big.len();
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{n:x}\r\n{big}\r\n0\r\n\r\n")
+            }),
+            Box::new(|p| echo("127.0.0.1", p.port()).replacen("200 OK", "404 Not Found", 1)),
+            Box::new(|p| echo("127.0.0.1", p.port().wrapping_add(1))),
+        ];
+        for (n, answer) in refused.into_iter().enumerate() {
+            let (at, _) = console(&id, answer);
+            let err = console_presents(at, &[pin]).unwrap_err();
+            assert_eq!(err.code, EXIT_PIN, "answer {n}: {}", err.message);
+        }
+    }
+
+    /// A plain `connect` may take a port that another socket's `connect` picked, never the
+    /// probe's: the walk holds every ephemeral port. The control proves the walk can land.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "holds every ephemeral port; run alone in the Linux container, `ulimit -n` past it"]
+    fn a_connect_walk_never_lands_on_the_probe_port() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = first.local_addr().unwrap();
+        let probe = probe_socket(to).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        assert!(
+            !walk_lands_on(port),
+            "a plain connect took the probe's port {port}"
+        );
+        drop(probe);
+        let plain = TcpStream::connect(to).unwrap();
+        let port = plain.local_addr().unwrap().port();
+        assert!(
+            walk_lands_on(port),
+            "the walk never took the plain port {port}"
+        );
+    }
+
+    /// A probe socket held for five minutes, its port printed as `PROBE_PORT=<n>`, for a walk run
+    /// as another Windows account to aim at. `PLAIN_PORT` is a plain connect's, the control.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "holds a probe port for a walk run by hand as another account"]
+    fn hold_a_probe_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let probe = probe_socket(to).unwrap();
+        let plain = TcpStream::connect(to).unwrap();
+        println!("PROBE_PORT={}", probe.local_addr().unwrap().port());
+        println!("PLAIN_PORT={}", plain.local_addr().unwrap().port());
+        std::thread::sleep(Duration::from_secs(300));
+    }
+
+    /// Plain connects from 127.0.0.1 to a listener on 127.0.0.2, each held open, until one
+    /// takes `port` or no port is left.
+    #[cfg(target_os = "linux")]
+    fn walk_lands_on(port: u16) -> bool {
+        let target = TcpListener::bind("127.0.0.2:0").unwrap();
+        let to = target.local_addr().unwrap();
+        std::thread::spawn(move || target.incoming().for_each(drop));
+        let mut held = Vec::new();
+        for _ in 0..70_000 {
+            match TcpStream::connect(to) {
+                Ok(s) if s.local_addr().unwrap().port() == port => return true,
+                Ok(s) => held.push(s),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return false,
+                Err(e) => panic!("the walk stopped after {} connects: {e}", held.len()),
+            }
+        }
+        false
     }
 }

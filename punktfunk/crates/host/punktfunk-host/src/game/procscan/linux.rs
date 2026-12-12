@@ -42,8 +42,8 @@ impl Scanner {
     }
 
     /// Processes matching any of `spec`'s signals, started at or after `min_start` (seconds since
-    /// boot; `None` disables that filter). Signals are a union: appid, env marker, exact exe, or
-    /// install dir each independently qualify.
+    /// boot; `None` disables that filter). Signals are a union: appid, env marker, exact exe,
+    /// install dir, or process name each independently qualify.
     pub fn find(&self, spec: &DetectSpec, min_start: Option<f64>) -> Vec<ProcRef> {
         if spec.is_empty() {
             return Vec::new();
@@ -112,6 +112,17 @@ impl Scanner {
     pub fn resolve(&self, pid: u32) -> Option<ProcRef> {
         let start = self.start_ticks(&self.root.join(pid.to_string()))?;
         Some(ProcRef { pid, start })
+    }
+
+    /// `pid`, pinned, when it is this uid's and started no earlier than `stamp` (seconds since
+    /// boot) less [`START_SLACK_SECS`]: a process someone else names is trusted only that far.
+    pub fn launched_since(&self, pid: u32, stamp: f64) -> Option<ProcRef> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = self.root.join(pid.to_string());
+        let owned = std::fs::metadata(&dir).is_ok_and(|m| self.uid.is_none_or(|u| m.uid() == u));
+        let start = self.start_ticks(&dir).filter(|_| owned)?;
+        let started = start as f64 / self.ticks_per_sec;
+        (started + START_SLACK_SECS >= stamp).then_some(ProcRef { pid, start })
     }
 
     /// Diagnostics only ([`super::names`]). Gone processes yield `?`.
@@ -512,8 +523,8 @@ mod tests {
 
     #[test]
     fn steam_install_script_evaluator_is_not_the_game() {
-        // Balatro's real launch on .21: the evaluator reaper carries the appid and outlives the
-        // shim window, so adopting it ended the session 3 s before Steam created the game.
+        // The install-script evaluator's reaper carries the appid and can outlive the shim
+        // window; adopting it would end the session before Steam creates the game.
         let td = fake_proc_root(
             1000.0,
             &[
@@ -638,6 +649,29 @@ mod tests {
         assert!(s.alive(&[gone]).is_empty());
     }
 
+    /// A reported pid counts from the launch on, within the slack, and never a zombie or a gone one.
+    #[test]
+    fn a_reported_pid_must_postdate_the_launch() {
+        let procs = [
+            FakeProc::new(80, 90_000),
+            FakeProc::new(81, 89_950),
+            FakeProc::new(82, 50_000),
+            FakeProc::new(83, 95_000).zombie(),
+        ];
+        let td = fake_proc_root(1000.0, &procs);
+        let s = scanner(td.path());
+        let at = |pid, start| Some(ProcRef { pid, start });
+        assert_eq!(s.launched_since(80, 900.0), at(80, 90_000));
+        assert_eq!(
+            s.launched_since(81, 900.0),
+            at(81, 89_950),
+            "inside the slack"
+        );
+        assert_eq!(s.launched_since(82, 900.0), None, "older than the launch");
+        assert_eq!(s.launched_since(83, 900.0), None, "a zombie");
+        assert_eq!(s.launched_since(84, 900.0), None, "gone");
+    }
+
     /// Spawn a real process to cover kernel `/proc` fields, the uid filter, and uptime matching.
     /// Fixture tests cannot prove those values agree with the running kernel. Wait on `/proc/<pid>`.
     #[test]
@@ -705,7 +739,7 @@ mod tests {
     }
 
     /// A killed child nobody has waited on keeps its `/proc` entry as a zombie. It must read
-    /// as gone everywhere: a registry that counted it adopted a corpse on every relaunch (#1065).
+    /// as gone everywhere: a registry that counted it would adopt a corpse on every relaunch.
     #[test]
     fn a_zombie_is_gone() {
         let td = fake_proc_root(

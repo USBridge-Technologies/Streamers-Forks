@@ -1,9 +1,7 @@
 # Engine tests on real Windows. The Linux/macOS lanes run this suite too, but they cannot see
-# Windows-only failure modes — the first real run caught three (backslash joins leaking into
-# transcripts, autocrlf corrupting the golden fixtures, console's Windows-only encode_unicode
-# dep breaking type inference). This lane is cheap on purpose: pure Rust, no WDK, no packaging —
-# everything it needs is baked into the runner image, so there is deliberately no
-# ensure-windows-toolchain step.
+# Windows-only failure modes, such as autocrlf on the golden fixtures (see .gitattributes). This
+# lane is cheap on purpose: pure Rust, no WDK, no packaging — everything it needs is baked into
+# the runner image, so there is deliberately no ensure-windows-toolchain step.
 name: setup-windows
 
 on:
@@ -17,7 +15,7 @@ on:
       - "crates/host/pf-paths/**"
       - "crates/host/pf-paths-win/**"
       - "crates/host/pf-host-config/**"
-      - "data/platforms.json"
+      - "packaging/platforms.json"
       - ".gitea/workflows/setup-windows.yml"
   pull_request:
     paths:
@@ -28,7 +26,7 @@ on:
       - "crates/host/pf-paths/**"
       - "crates/host/pf-paths-win/**"
       - "crates/host/pf-host-config/**"
-      - "data/platforms.json"
+      - "packaging/platforms.json"
       - ".gitea/workflows/setup-windows.yml"
 
 env:
@@ -95,8 +93,8 @@ jobs:
           if ($LASTEXITCODE -eq 0) { & "$env:RUNNER_TEMP\src-mtimes.exe" $env:CARGO_TARGET_DIR }
           cargo test -p punktfunk-setup
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # The wizard crate: the headless reactor-harness flow tests (tests/wizard_flow.rs).
-          # Its build.rs stages the WinAppSDK runtime (one nupkg download, cached per runner).
+          # The wizard crate. Its build.rs stages the WinAppSDK runtime (one nupkg download,
+          # cached per runner).
           cargo test -p punktfunk-setup-win
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo clippy -p punktfunk-setup -p punktfunk-setup-win --all-targets -- -D warnings

@@ -1,7 +1,7 @@
 //! `punktfunk` — the headless client CLI (design/client-architecture-split.md §4).
 //!
 //! One console-subsystem binary over the same brain the GUI shells use, so a script gets the
-//! same behaviour a click does — including wake-then-connect, which the Linux shell's old
+//! same behaviour a click does — including wake-then-connect, which the Linux shell's
 //! exec-style `--connect` never had. It is a FRONT-END, not the brain: policy lives in
 //! `pf_client_core`, and the shells call the same functions in-process rather than shelling
 //! out to this. That is the whole point of the split — if the GUI shelled out for connects,
@@ -23,8 +23,9 @@
 mod cli {
     use pf_client_core::deeplink::{self, DeepLink, HostResolution};
     use pf_client_core::display_targets::{self, BoundPreset, Pick, RowKind, Targets};
+    use pf_client_core::host_text::shown;
     use pf_client_core::orchestrate::{
-        self, ConnectOutcome, ConnectPlan, PlanOutcome, SessionEvent, WakeOutcome, WakeTick,
+        self, ConnectOutcome, ConnectPlan, HostTarget, PlanOutcome, SessionEvent, Woken,
         WAKE_TIMEOUT_SECS,
     };
     use pf_client_core::presets::PresetsFile;
@@ -45,9 +46,9 @@ mod cli {
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
-    /// The handshake budget `--request-access` runs on. Matches the host's `PENDING_APPROVAL_WAIT`
-    /// — the connect is PARKED for that long while an operator decides, so anything shorter would
-    /// give up while the approval prompt is still on their screen.
+    /// The handshake budget `--request-access` runs on: just over the host's
+    /// `PENDING_APPROVAL_WAIT`. The connect is PARKED for that long while an operator decides, so
+    /// anything shorter would give up while the approval prompt is still on their screen.
     const REQUEST_ACCESS_TIMEOUT_SECS: u64 = 185;
 
     const USAGE: &str = "\
@@ -61,7 +62,7 @@ punktfunk — the Punktfunk client, headless
   punktfunk default-host [<host-ref>] [--clear]
   punktfunk wake <host-ref> [--wait]
   punktfunk library [<host-ref>] [--json]
-  punktfunk end-game [<host-ref>] --game ID
+  punktfunk end-game [<host-ref>] --game ID [--json]
   punktfunk actions [<host-ref>] [--json] [--run ID]
   punktfunk screen [<host-ref>] [--json] [--pick ID]
   punktfunk launch [<host-ref>] [--game ID] [--preset REF] [--as PROFILE]
@@ -138,7 +139,8 @@ punktfunk hosts — the saved-hosts store (shared with the desktop client)
   punktfunk hosts list [--probe] [--json]
       Every saved host, name TAB addr:port TAB paired/trusted TAB state.
       --probe asks each host directly (no mDNS, so routed/VPN hosts answer
-      too); --json emits one object with per-host detail, presets included.
+      too); --json emits one object with per-host detail, presets included,
+      and \"local\": true for this device's own host.
 
   punktfunk hosts add <host[:port]> [--name LABEL] [--fp HEX]
       Save a host by address — the door for a box mDNS never sees (Tailscale,
@@ -196,11 +198,12 @@ exits 5 when there is none."
             }
             "end-game" => {
                 "\
-punktfunk end-game [<host-ref>] --game ID — end a title this device launched
+punktfunk end-game [<host-ref>] --game ID [--json] — end a title this device launched
 
 Asks the host to close the game, live stream included. The host ends only a
 title this device launched; one another device started stays up. Prints the
-outcome on stdout.
+outcome on stdout; --json prints {\"outcome\",\"reason\"} instead, the outcome one
+of ended, not_running, unsupported, expired, failed, for a plugin to word.
 
 Exit 0 when it ended, 5 when the host had nothing of it running, 3 when this
 device's access expired, 2 when the host couldn't be asked or is too old,
@@ -218,7 +221,8 @@ none. Needs a paired host (exit 6 otherwise).
 
   --run ID   run one, by id (`power.sleep`, `power.reboot`, …). The host ends
              every stream and acts about a second later. Prints the outcome on
-             stdout; exit 0 when the host accepted it, 2 when it didn't."
+             stdout; exit 0 when the host accepted it, 2 when it didn't. With
+             --json: {\"outcome\",\"reason\"}, the outcome sent or failed."
             }
             "screen" => {
                 "\
@@ -271,7 +275,12 @@ host (`punktfunk default-host`), and exits 5 when there is none.
                  left to record the approval.
 
 Exit 0 when the stream ends cleanly, 2 connect failed, 3 the host no longer
-trusts this device (re-pair), 4 the renderer could not start."
+trusts this device (re-pair), 4 the renderer could not start.
+
+On this device's own host nothing streams: the host starts --game on its own
+screen, and exits 5 without one. --exec then waits until the title has ended.
+Exit 0 once it is started (or, under --exec, ended), 2 when the host refused it
+or the title stopped, with the reason on stderr."
             }
             "profiles" => {
                 "\
@@ -500,25 +509,26 @@ from the config directory for a true factory reset."
             // The resolver ignores an unpaired record, so writing one here would set a
             // pointer that never resolves — refuse rather than lie about it.
             if !host.paired || host.fp_hex.is_empty() {
-                eprintln!("{} isn't paired — pair it first", host.name);
+                eprintln!("{} isn't paired — pair it first", shown(&host.name));
                 return NEEDS_INTERACTION;
             }
             let Some(id) = host.id.clone() else {
-                eprintln!("{} has no record id — re-save it", host.name);
+                eprintln!("{} has no record id — re-save it", shown(&host.name));
                 return UNRESOLVED;
             };
             Settings::update(|s| {
                 s.default_host = Some(id);
                 true
             });
-            println!("{}\t{}:{}", host.name, host.addr, host.port);
+            println!("{}\t{}:{}", shown(&host.name), shown(&host.addr), host.port);
             return OK;
         }
         let known = KnownHosts::load();
         match start::default_host_with_source(&Settings::load(), &known) {
             (Some(i), source) => {
                 let h = &known.hosts[i];
-                println!("{}\t{}:{}\t{}", h.name, h.addr, h.port, source.as_str());
+                let (name, addr) = (shown(&h.name), shown(&h.addr));
+                println!("{name}\t{addr}:{}\t{}", h.port, source.as_str());
                 OK
             }
             (None, _) => {
@@ -556,7 +566,7 @@ from the config directory for a true factory reset."
             "speed-test" => speed_test(&rest),
             "network-check" => network_check(&rest),
             "presets" => presets(&rest, false),
-            // Before the rename `profiles` listed presets; a bare call and `list` still do.
+            // `profiles` also lists presets, its pre-rename job: a bare call and `list` do.
             "profiles" => match positional(&rest, 0).as_deref() {
                 None | Some("list") if !has(&rest, "--pick") => presets(&rest, true),
                 _ => profiles_cmd(&rest),
@@ -613,21 +623,19 @@ from the config directory for a true factory reset."
             .unwrap_or(DISCOVER_DEFAULT_SECS)
             .min(DISCOVER_MAX_SECS);
         let found = pf_client_core::discovery::discover_for(Duration::from_secs_f64(secs));
-        // `read`, not `load`: this verb never hands a record's id back, so it has no business
-        // MINTING one. `load` would mint ids for a pre-mint store and save them, racing the
-        // `hosts list` a caller is very likely running at the same moment (the Decky panel issues
-        // both together) — after which the ids one of them already handed out no longer resolve.
+        // `read`, not `load`: this verb has no business MINTING ids. `load` would mint them for
+        // a pre-mint store and save them, racing the `hosts list` a caller is very likely running
+        // at the same moment (the Decky panel issues both together) — after which the ids one of
+        // them already handed out no longer resolve.
         let known = KnownHosts::read();
         let rows: Vec<(
             &pf_client_core::discovery::DiscoveredHost,
             Option<&KnownHost>,
         )> = found.iter().map(|d| (d, match_saved(&known, d))).collect();
-        // The one write this verb does make, and why it doesn't contradict the above: an advert
-        // is the only place a host's wake MAC is ever published, and this verb is the only one
-        // the Decky panel runs that ever sees one. Without it a Deck in Gaming Mode never learns
-        // a MAC at all and Wake-on-LAN cannot fire, with nothing to show for it (#322).
-        // `learn_from_advert` mints nothing either, and writes only when an advert genuinely
-        // taught the record something new — so a steady-state panel refresh touches no disk.
+        // The one write this verb makes: an advert is the only place a host's wake MAC is
+        // published, and this is the only verb that sees one. Without it Wake-on-LAN cannot fire
+        // on a Deck in Gaming Mode. `learn_from_advert` mints no id and writes only when the
+        // advert taught the record something new, so a steady-state panel refresh touches no disk.
         for (d, saved) in &rows {
             if let Some(k) = saved {
                 trust::learn_from_advert(&k.fp_hex, &k.addr, k.port, d);
@@ -642,6 +650,8 @@ from the config directory for a true factory reset."
                         "addr": d.addr,
                         "port": d.port,
                         "fp": d.fp_hex,
+                        // The host's ML-DSA-87 fingerprint; "" from an older host.
+                        "pq": d.pq_hex,
                         "pair": d.pair,
                         "id": d.advertised_id(),
                         // 0 = not advertised, which is what a consumer's own "no mgmt port"
@@ -662,8 +672,8 @@ from the config directory for a true factory reset."
             for (d, saved) in &rows {
                 println!(
                     "{}\t{}:{}\t{}\t{}",
-                    d.name,
-                    d.addr,
+                    shown(&d.name),
+                    shown(&d.addr),
                     d.port,
                     if saved.is_some() { "saved" } else { "new" },
                     if saved.is_some_and(|h| h.paired) {
@@ -738,7 +748,8 @@ from the config directory for a true factory reset."
             }
         };
         let name = value(args, "--name").unwrap_or_else(trust::device_name);
-        let paired = trust::pair_and_save(&addr, port, &identity, &pin, &name, &addr, &[]);
+        let host = HostTarget::typed(addr.clone(), addr.clone(), port);
+        let paired = trust::pair_and_save(&[host], &identity, &pin, &name);
         report_paired(
             &addr,
             port,
@@ -791,8 +802,8 @@ from the config directory for a true factory reset."
         if let Some(code) = trust::device_code(&identity) {
             eprintln!("device code: {code}");
         }
-        let paired = trust::request_access_to_host(addr, port, &identity, pin, &name, None)
-            .map(|fp| trust::save_paired(addr, addr, port, fp, &[]));
+        let host = HostTarget::typed(addr.into(), addr.into(), port).dialing(&trust::hex(&pin));
+        let paired = trust::request_access_and_save(&host, &identity, &name, None);
         report_paired(
             addr,
             port,
@@ -858,7 +869,7 @@ from the config directory for a true factory reset."
                 OK
             }
             Err(failure) => {
-                eprintln!("{}", failure.msg);
+                eprintln!("{}", shown(&failure.msg));
                 TRUST_REJECTED
             }
         }
@@ -879,8 +890,15 @@ from the config directory for a true factory reset."
     }
 
     /// `hosts list [--probe] [--json]`: a line or an object per saved host, in store order.
+    /// `--json` first asks each host at loopback whether it is this device's own.
     fn hosts_list(args: &[String]) -> u8 {
         let known = KnownHosts::load();
+        if has(args, "--json") {
+            let here: Vec<(u16, String)> = (known.hosts.iter())
+                .map(|h| (h.port, h.fp_hex.clone()))
+                .collect();
+            trust::local::look(&here, trust::local::LOOK_TIMEOUT);
+        }
         let online: Option<Vec<bool>> = has(args, "--probe").then(|| {
             trust::probe_reachable_many(
                 known
@@ -919,15 +937,16 @@ from the config directory for a true factory reset."
         };
         format!(
             "{}\t{}:{}\t{}\t{state}",
-            h.name,
-            h.addr,
+            shown(&h.name),
+            shown(&h.addr),
             h.port,
             if h.paired { "paired" } else { "trusted" }
         )
     }
 
     /// The `hosts list --json` object. `preset` and `pinned_presets` resolve against `catalog`
-    /// (a dangling id drops out); `online` is `null` when nothing was probed.
+    /// (a dangling id drops out); `online` is `null` when nothing was probed; `local` is true
+    /// for this device's own host.
     fn host_json(h: &KnownHost, catalog: &PresetsFile, online: Option<bool>) -> serde_json::Value {
         let preset = h
             .preset_id
@@ -947,6 +966,8 @@ from the config directory for a true factory reset."
             "addr": h.addr,
             "port": h.port,
             "fp_hex": h.fp_hex,
+            // The host's ML-DSA-87 pin once a connect learned it; "" before.
+            "pq_pin": h.pq_pin,
             "paired": h.paired,
             "mac": h.mac,
             "os": h.os,
@@ -957,6 +978,7 @@ from the config directory for a true factory reset."
             "profile": preset,
             "pinned_profiles": pinned,
             "online": online,
+            "local": trust::local::is_this_device(&h.fp_hex),
         })
     }
 
@@ -1020,7 +1042,9 @@ from the config directory for a true factory reset."
             Ok(AddOutcome::Unchanged) => Err((format!("{addr}:{port} is already saved"), OK)),
             Ok(AddOutcome::Added) => Ok(format!("added {addr}:{port}")),
             Ok(AddOutcome::Pinned | AddOutcome::Edited) => Ok(format!("updated {addr}:{port}")),
-            Ok(AddOutcome::Moved { from }) => Ok(format!("moved {from} to {addr}:{port}")),
+            Ok(AddOutcome::Moved { from }) => {
+                Ok(format!("moved {} to {addr}:{port}", shown(&from)))
+            }
             Err(e) => Err((e, UNRESOLVED)),
         }
     }
@@ -1040,7 +1064,7 @@ from the config directory for a true factory reset."
         };
         match orchestrate::forget_host(pick) {
             Ok(Some(gone)) => {
-                println!("forgot {}", gone.name);
+                println!("forgot {}", shown(&gone.name));
                 OK
             }
             Ok(None) => refused,
@@ -1052,8 +1076,8 @@ from the config directory for a true factory reset."
     }
 
     /// `wake <host-ref> [--wait]` — a magic packet, and with `--wait` the bounded wake-and-wait
-    /// the console runs (`orchestrate::wake_by_probe`: a packet every 6 s, a probe every
-    /// second, 90 s budget).
+    /// every front-end runs (`orchestrate::wake_and_wait`: a packet every `WAKE_RESEND_SECS`, a
+    /// reading every second, `WAKE_TIMEOUT_SECS` budget).
     fn wake(args: &[String]) -> u8 {
         let Some(reference) = positional(args, 0) else {
             eprintln!("usage: punktfunk wake <host-ref> [--wait]");
@@ -1065,31 +1089,30 @@ from the config directory for a true factory reset."
         };
         let host = &known.hosts[i];
         if host.mac.is_empty() {
-            // A MAC is learned from the host's mDNS advert, never from a connect — say so, since
-            // "connect to it once" sent at least one Deck owner looking in the wrong place (#322).
-            eprintln!("no Wake-on-LAN address known for {} — run `punktfunk discover` while it's awake (the Deck panel does this every time it opens) so the client learns it from the host's advert", host.name);
+            // A MAC is learned from the host's mDNS advert, never from a connect, so the message
+            // names `discover` rather than "connect to it once".
+            eprintln!("no Wake-on-LAN address known for {} — run `punktfunk discover` while it's awake (the Deck panel does this every time it opens) so the client learns it from the host's advert", shown(&host.name));
             return UNRESOLVED;
         }
         if !has(args, "--wait") {
             wol::wake(&host.mac, host.addr.parse().ok());
-            println!("sent a wake packet to {}", host.name);
+            println!("sent a wake packet to {}", shown(&host.name));
             return OK;
         }
-        let last =
-            orchestrate::wake_by_probe(&host.addr, host.port, &host.fp_hex, &host.mac, |_| true);
-        match last {
-            Some(WakeTick {
-                outcome: Some(WakeOutcome::Online),
-                seconds,
-                ..
-            }) => {
-                println!("{} is up after {seconds}s", host.name);
+        let mut seconds = 0;
+        let woken = orchestrate::wake_and_wait(&host.into(), |tick| {
+            seconds = tick.seconds;
+            true
+        });
+        match woken {
+            Woken::At(_) => {
+                println!("{} is up after {seconds}s", shown(&host.name));
                 OK
             }
             _ => {
                 eprintln!(
                     "{} didn't come online within {WAKE_TIMEOUT_SECS}s",
-                    host.name
+                    shown(&host.name)
                 );
                 CONNECT_FAILED
             }
@@ -1116,12 +1139,13 @@ from the config directory for a true factory reset."
         if pin.is_none() {
             eprintln!(
                 "{} isn't paired yet — punktfunk pair {}",
-                host.name, host.addr
+                shown(&host.name),
+                shown(&host.addr)
             );
             return NEEDS_INTERACTION;
         }
         // The port this host actually serves its library on — learned from its advert and saved,
-        // falling back to 47990. Reaching for the constant here is what broke a moved port.
+        // else `DEFAULT_MGMT_PORT`. Reaching for the constant here would break a moved port.
         match library::fetch_games(
             &host.addr,
             host.effective_mgmt_port(),
@@ -1141,22 +1165,29 @@ from the config directory for a true factory reset."
                     println!("{}", serde_json::json!({ "games": rows }));
                 } else {
                     for g in &games {
-                        println!("{}\t{}\t{}", g.id, g.store, g.title);
+                        let (id, store) = (shown(&g.id), shown(&g.store));
+                        println!("{id}\t{store}\t{}", shown(&g.title));
                     }
                     println!("{} game(s)", games.len());
                 }
                 OK
             }
             Err(e) => {
-                eprintln!("library: {e}");
+                eprintln!("library: {}", shown(&e.to_string()));
                 CONNECT_FAILED
             }
         }
     }
 
-    /// `end-game [<host-ref>] --game ID` — close a title this device launched on the host.
+    /// `--json` on a verb that acts: the outcome as an id a plugin words in its own language,
+    /// and `reason`, the cause in this process's words when the host or the network gave one.
+    fn outcome_json(outcome: &str, reason: Option<&str>) -> serde_json::Value {
+        serde_json::json!({ "outcome": outcome, "reason": reason.map(shown) })
+    }
+
+    /// `end-game [<host-ref>] --game ID [--json]` — close a title this device launched on the host.
     fn end_game_cmd(args: &[String]) -> u8 {
-        let usage = "punktfunk end-game [<host-ref>] --game ID";
+        let usage = "punktfunk end-game [<host-ref>] --game ID [--json]";
         let Some(game) = value(args, "--game") else {
             eprintln!("usage: {usage}");
             return UNRESOLVED;
@@ -1169,7 +1200,8 @@ from the config directory for a true factory reset."
         let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
             eprintln!(
                 "{} isn't paired yet — punktfunk pair {}",
-                host.name, host.addr
+                shown(&host.name),
+                shown(&host.addr)
             );
             return NEEDS_INTERACTION;
         };
@@ -1188,7 +1220,15 @@ from the config directory for a true factory reset."
             Some(pin),
             &game,
         );
-        println!("{}", outcome.notice(&game));
+        if has(args, "--json") {
+            let why = match &outcome {
+                library::GameEnd::Failed(why) => Some(why.as_str()),
+                _ => None,
+            };
+            println!("{}", outcome_json(outcome.id(), why));
+        } else {
+            println!("{}", shown(&outcome.notice(&game)));
+        }
         match outcome {
             library::GameEnd::Ended => OK,
             library::GameEnd::NotRunning => UNRESOLVED,
@@ -1209,7 +1249,8 @@ from the config directory for a true factory reset."
         let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
             eprintln!(
                 "{} isn't paired yet — punktfunk pair {}",
-                host.name, host.addr
+                shown(&host.name),
+                shown(&host.addr)
             );
             return NEEDS_INTERACTION;
         };
@@ -1231,6 +1272,23 @@ from the config directory for a true factory reset."
                 eprintln!("no action called \"{id}\"");
                 return UNRESOLVED;
             }
+            if has(args, "--json") {
+                let done = host_actions::attempt(
+                    &host.name,
+                    addr,
+                    mgmt,
+                    host.port,
+                    &identity,
+                    &host.fp_hex,
+                    &id,
+                );
+                let (outcome, reason) = match &done {
+                    Ok(()) => ("sent", None),
+                    Err(e) => ("failed", Some(e.to_string())),
+                };
+                println!("{}", outcome_json(outcome, reason.as_deref()));
+                return if done.is_ok() { OK } else { CONNECT_FAILED };
+            }
             let label = host_actions::known_label(&id).unwrap_or(id.as_str());
             let said = host_actions::run(
                 &host.name,
@@ -1243,7 +1301,7 @@ from the config directory for a true factory reset."
                 label,
             );
             let code = if said.is_ok() { OK } else { CONNECT_FAILED };
-            println!("{}", said.unwrap_or_else(|e| e));
+            println!("{}", shown(&said.unwrap_or_else(|e| e)));
             return code;
         }
         let rows: Vec<_> = host_actions::fetch_actions(addr, mgmt, host.port, &identity, Some(pin))
@@ -1270,7 +1328,8 @@ from the config directory for a true factory reset."
                     (true, _) => "available",
                     (false, why) => why.unwrap_or("unavailable"),
                 };
-                println!("{}\t{}\t{state}", a.id, a.label());
+                let (id, label, state) = (shown(&a.id), shown(a.label()), shown(state));
+                println!("{id}\t{label}\t{state}");
             }
         }
         OK
@@ -1289,7 +1348,8 @@ from the config directory for a true factory reset."
         let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
             eprintln!(
                 "{} isn't paired yet — punktfunk pair {}",
-                host.name, host.addr
+                shown(&host.name),
+                shown(&host.addr)
             );
             return NEEDS_INTERACTION;
         };
@@ -1318,22 +1378,22 @@ from the config directory for a true factory reset."
         let mut t = fetched.unwrap_or_default();
         if let Some(id) = value(args, "--pick") {
             if !answered {
-                println!("Couldn't ask {} for its screens", host.name);
+                println!("Couldn't ask {} for its screens", shown(&host.name));
                 return CONNECT_FAILED;
             }
             let (pick, label) = match screen_pick(&t, bound, &id) {
                 Ok(v) => v,
                 Err((code, said)) => {
-                    println!("{said}");
+                    println!("{}", shown(&said));
                     return code;
                 }
             };
             let fp = &host.fp_hex;
             if let Err(e) = display_targets::set_pick(addr, mgmt, host.port, &identity, fp, &pick) {
-                println!("{label} failed — {e}");
+                println!("{} failed — {}", shown(&label), shown(&e.to_string()));
                 return CONNECT_FAILED;
             }
-            // `set_pick` read the host's rows back; a miss lists none rather than the old check.
+            // `set_pick` reads the host's rows back; a miss lists none, not the rows checked above.
             t = display_targets::cached(fp).unwrap_or_default();
         }
         if has(args, "--json") {
@@ -1423,14 +1483,17 @@ from the config directory for a true factory reset."
         let rows = t.rows_under(preset).into_iter().map(|r| {
             let why = r.reason.or(r.hint.map(String::from)).unwrap_or_default();
             let mark = if r.checked { "\t*" } else { "" };
-            format!("{}\t{}\t{}\t{why}{mark}", r.id, r.label, r.detail)
+            let (id, label, detail) = (shown(&r.id), shown(&r.label), shown(&r.detail));
+            format!("{id}\t{label}\t{detail}\t{}{mark}", shown(&why))
         });
-        rows.chain(t.note_under(preset)).collect()
+        rows.chain(t.note_under(preset).as_deref().map(shown))
+            .collect()
     }
 
     /// `launch <host-ref> [--game ID] [--preset REF] [--exec]` — start a stream, wake included.
     /// `--exec` becomes the session process instead of supervising it: under a gamescope wrapper
-    /// the launched process must BE the streaming one for focus and lifecycle to work.
+    /// the launched process must BE the streaming one for focus and lifecycle to work. On this
+    /// device's own host nothing streams: [`launch_here`].
     fn launch(args: &[String]) -> u8 {
         let exec = has(args, "--exec");
         let request_access = has(args, "--request-access");
@@ -1450,6 +1513,14 @@ from the config directory for a true factory reset."
             Ok(v) => v,
             Err(code) => return code,
         };
+        let host = &known.hosts[i];
+        trust::local::look(
+            &[(host.port, host.fp_hex.clone())],
+            trust::local::LOOK_TIMEOUT,
+        );
+        if trust::local::is_this_device(&host.fp_hex) {
+            return launch_here(host, value(args, "--game"), exec);
+        }
         let mut plan = ConnectPlan::for_host(
             &known.hosts[i],
             value(args, "--game").as_deref(),
@@ -1470,11 +1541,62 @@ from the config directory for a true factory reset."
         run_plan(plan, exec, request_access)
     }
 
+    /// `launch` on this device's own host: the host starts `game` on its own screen. `--exec`
+    /// then stays until the host lists the title as exited, or not at all for three reads a
+    /// second apart; a launch that stopped with the host's reason exits `CONNECT_FAILED`.
+    fn launch_here(host: &KnownHost, game: Option<String>, exec: bool) -> u8 {
+        let Some(game) = game else {
+            eprintln!(
+                "{} is this device — there is nothing to stream. Pass --game ID to play a title on it.",
+                shown(&host.name)
+            );
+            return UNRESOLVED;
+        };
+        let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
+            eprintln!("{} isn't paired yet", shown(&host.name));
+            return NEEDS_INTERACTION;
+        };
+        let identity = match trust::load_or_create_identity() {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("client identity: {e:#}");
+                return CONNECT_FAILED;
+            }
+        };
+        let mgmt = host.effective_mgmt_port();
+        let answer = library::launch_local(mgmt, host.port, &identity, pin, &game);
+        if let Some(why) = answer.refusal() {
+            eprintln!("{}", shown(&why));
+            return CONNECT_FAILED;
+        }
+        if !exec {
+            return OK;
+        }
+        let mut missed = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let games = library::fetch_running(&host.addr, mgmt, host.port, &identity, Some(pin));
+            let row = games.iter().find(|g| g.app_id.as_deref() == Some(&game));
+            if let Some((g, why)) = row.and_then(|g| Some((g, g.outcome.as_ref()?))) {
+                let title = if g.title.is_empty() { &game } else { &g.title };
+                eprintln!("{}", shown(&why.line(title)));
+                return CONNECT_FAILED;
+            }
+            match row {
+                Some(g) if g.state == "exited" => return OK,
+                Some(_) => missed = 0,
+                None if missed >= 2 => return OK,
+                None => missed += 1,
+            }
+        }
+    }
+
     fn list_profiles(host: &KnownHost) -> Result<Option<Vec<ListedProfile>>, u8> {
         let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
             eprintln!(
                 "{} isn't paired yet — punktfunk pair {}",
-                host.name, host.addr
+                shown(&host.name),
+                shown(&host.addr)
             );
             return Err(NEEDS_INTERACTION);
         };
@@ -1484,7 +1606,7 @@ from the config directory for a true factory reset."
         })?;
         let mgmt = host.effective_mgmt_port();
         profiles::fetch_enumerate(&host.addr, mgmt, host.port, &identity, Some(pin)).map_err(|e| {
-            eprintln!("profiles: {e}");
+            eprintln!("profiles: {}", shown(&e.to_string()));
             CONNECT_FAILED
         })
     }
@@ -1547,20 +1669,21 @@ from the config directory for a true factory reset."
         let listed = match list_profiles(&known.hosts[i]) {
             Ok(Some(listed)) => listed,
             Ok(None) => {
-                eprintln!("{} has no profiles", known.hosts[i].name);
+                eprintln!("{} has no profiles", shown(&known.hosts[i].name));
                 return UNRESOLVED;
             }
             Err(code) => return code,
         };
         if let Some(wanted) = value(args, "--pick") {
             let Some(p) = profiles::find(&listed, &wanted) else {
-                eprintln!("{} has no profile called \"{wanted}\"", known.hosts[i].name);
+                let name = shown(&known.hosts[i].name);
+                eprintln!("{name} has no profile called \"{}\"", shown(&wanted));
                 return UNRESOLVED;
             };
             if !save_pick(id, Some(p.pick())) {
                 return CONNECT_FAILED;
             }
-            println!("{}\t{}", p.id, p.display_name);
+            println!("{}\t{}", shown(&p.id), shown(&p.display_name));
             return OK;
         }
         let picked = known.hosts[i].profile.as_ref().map(|p| p.id.as_str());
@@ -1595,9 +1718,9 @@ from the config directory for a true factory reset."
                 };
                 println!(
                     "{}\t{}\t{}{mark}",
-                    p.id,
-                    p.display_name,
-                    p.note().unwrap_or_default()
+                    shown(&p.id),
+                    shown(&p.display_name),
+                    shown(&p.note().unwrap_or_default())
                 );
             }
         }
@@ -1637,11 +1760,12 @@ from the config directory for a true factory reset."
                         eprintln!(
                             "that link names {} by label or address, not by its id — re-run with \
                              --yes to open it",
-                            plan.host.name
+                            shown(&plan.host.name)
                         );
                         return NEEDS_INTERACTION;
                     }
-                    eprint!("Connect to {} ({})? [y/N] ", plan.host.name, plan.host.addr);
+                    let (name, addr) = (shown(&plan.host.name), shown(&plan.host.addr));
+                    eprint!("Connect to {name} ({addr})? [y/N] ");
                     let mut line = String::new();
                     if std::io::stdin().read_line(&mut line).is_err()
                         || !line.trim().eq_ignore_ascii_case("y")
@@ -1657,8 +1781,8 @@ from the config directory for a true factory reset."
             Ok(PlanOutcome::ConfirmUnknown(u)) => {
                 eprintln!(
                     "{} isn't paired with this device — punktfunk pair {}:{}",
-                    u.name.unwrap_or_else(|| u.addr.clone()),
-                    u.addr,
+                    shown(&u.name.unwrap_or_else(|| u.addr.clone())),
+                    shown(&u.addr),
                     u.port
                 );
                 NEEDS_INTERACTION
@@ -1674,42 +1798,39 @@ from the config directory for a true factory reset."
         }
     }
 
-    /// Wake if needed, then run the session — supervising it, or becoming it under `--exec`.
+    /// Wake if needed, then run the session where the host answered — supervising it, or
+    /// becoming it under `--exec`.
     ///
     /// `persist_paired` records the host as *paired* when the child reports ready. Only
     /// `launch --request-access` passes true: there, the host parked the connect until an
-    /// operator approved this device, so `Ready` IS the approval arriving — the same thing
-    /// `SpawnOpts::persist_paired` means in the GTK shell. Every other launch records nothing,
-    /// which is correct: a plain connect proves reachability, not a new trust decision.
-    fn run_plan(plan: ConnectPlan, exec: bool, persist_paired: bool) -> u8 {
-        let Some(fp) = plan.host.pin() else {
+    /// operator approved this device, so `Ready` IS the approval arriving. Every other launch
+    /// records nothing, which is correct: a plain connect proves reachability, not a new trust
+    /// decision.
+    fn run_plan(mut plan: ConnectPlan, exec: bool, persist_paired: bool) -> u8 {
+        let Some(fp) = plan.host.pin().map(str::to_string) else {
             eprintln!(
                 "{} has no pinned fingerprint — punktfunk pair {}",
-                plan.host.name, plan.host.addr
+                shown(&plan.host.name),
+                shown(&plan.host.addr)
             );
             return NEEDS_INTERACTION;
         };
-        // Wake first when the host is asleep and we know how to reach it. This is the thing the
-        // old exec-style CLI never did: it fired a packet at best and dialled into the void.
+        // Wake first when the host is asleep and we know how to reach it.
         if plan.wake
             && !trust::probe_one(
                 &plan.host.addr,
                 plan.host.port,
-                fp,
+                &fp,
                 Duration::from_millis(900),
             )
         {
-            eprintln!("waking {}…", plan.host.name);
-            let last = orchestrate::wake_by_probe(
-                &plan.host.addr,
-                plan.host.port,
-                fp,
-                &plan.host.mac,
-                |_| true,
-            );
-            if last.and_then(|t| t.outcome) != Some(WakeOutcome::Online) {
-                eprintln!("{} didn't come online", plan.host.name);
-                return CONNECT_FAILED;
+            eprintln!("waking {}…", shown(&plan.host.name));
+            match orchestrate::wake_and_wait(&plan.host, |_| true) {
+                Woken::At(host) => plan.host = host,
+                _ => {
+                    eprintln!("{} didn't come online", shown(&plan.host.name));
+                    return CONNECT_FAILED;
+                }
             }
         }
         if let Some(p) = &plan.preset {
@@ -1740,25 +1861,25 @@ from the config directory for a true factory reset."
                     // is what we are about to rewrite, and the session proved the host holds
                     // exactly this identity by completing a pinned handshake against it.
                     if persist_paired {
-                        if let Err(e) = orchestrate::persist_on_ready(&plan.host, fp, true) {
+                        if let Err(e) = orchestrate::persist_on_ready(&plan.host, &fp, true) {
                             eprintln!("couldn't save the host: {e:#}");
                         }
                     }
                 }
                 SessionEvent::Error(e) => failure = Some(e),
-                SessionEvent::Ended(reason) => eprintln!("{reason}"),
+                SessionEvent::Ended(reason) => eprintln!("{}", shown(&reason)),
                 // The window size is persisted by the brain on the way past.
                 SessionEvent::Window { .. } | SessionEvent::Stats(_) => {}
                 // `ended` is printed as it arrives; its absence changes no exit code.
                 SessionEvent::Exited(code) => {
                     return match ConnectOutcome::from_exit(code, failure.take(), None, false) {
                         ConnectOutcome::TrustRejected(msg) => {
-                            eprintln!("{msg}");
+                            eprintln!("{}", shown(&msg));
                             TRUST_REJECTED
                         }
                         ConnectOutcome::ConnectFailed(msg)
                         | ConnectOutcome::Refused { msg, .. } => {
-                            eprintln!("{msg}");
+                            eprintln!("{}", shown(&msg));
                             CONNECT_FAILED
                         }
                         ConnectOutcome::RendererFailed { .. } => RENDERER_FAILED,
@@ -1817,7 +1938,7 @@ from the config directory for a true factory reset."
         let (known, i) = resolve(&reference)?;
         let host = &known.hosts[i];
         let Some(pin) = trust::parse_hex32(&host.fp_hex) else {
-            eprintln!("{} isn't paired yet", host.name);
+            eprintln!("{} isn't paired yet", shown(&host.name));
             return Err(NEEDS_INTERACTION);
         };
         let identity = match trust::load_or_create_identity() {
@@ -1832,11 +1953,18 @@ from the config directory for a true factory reset."
             width: 1280,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
+        let pq = trust::pq_trust(&pin).map_err(|e| {
+            eprintln!("connect: {e:?}");
+            CONNECT_FAILED
+        })?;
         let params = punktfunk_core::client::ConnectParams {
             name: Some(punktfunk_core::client::device_name()),
             pin: Some(pin),
             identity: Some(identity),
+            // A host this device moved on takes only its ML-DSA-87 certificate.
+            pq,
             probe_only,
             ..punktfunk_core::client::ConnectParams::new(
                 &host.addr,
@@ -1845,16 +1973,23 @@ from the config directory for a true factory reset."
                 Duration::from_secs(15),
             )
         };
-        punktfunk_core::client::NativeClient::connect(params).map_err(|e| {
-            eprintln!("connect: {e:?}");
-            CONNECT_FAILED
-        })
+        punktfunk_core::client::NativeClient::connect(params)
+            .inspect(|c| {
+                if let Some(news) = c.pq_pin {
+                    trust::keep_pq_pin(&pin, news);
+                }
+            })
+            .map_err(|e| {
+                eprintln!("connect: {e:?}");
+                CONNECT_FAILED
+            })
     }
 
     /// `speed-test <host-ref>` — measure the real data plane and print what it recommends.
     /// Deliberately does NOT apply the result: which layer a bitrate belongs in is a decision
-    /// the GUI makes with the user (bound preset vs global, design §5.3), and a CLI silently
-    /// rewriting a preset would be the surprise that rule exists to prevent.
+    /// the GUI makes with the user (bound preset vs global, design/client-settings-profiles.md
+    /// §5.3), and a CLI silently rewriting a preset would be the surprise that rule exists to
+    /// prevent.
     fn speed_test(args: &[String]) -> u8 {
         let client = match probe_client(args, "speed-test", false) {
             Ok(c) => c,
@@ -2072,8 +2207,6 @@ from the config directory for a true factory reset."
         }
     }
 
-    /// `reset` — forget this device's saved hosts and stream settings. The identity (and so the
-    /// hosts' record of this device) is deliberately NOT touched: re-pairing is the user's call.
     /// `device-code`: the code a waiting request shows, which the host's console shows beside
     /// it. A first run makes the identity, so the code is the one the request will carry.
     fn device_code(args: &[String]) -> u8 {
@@ -2096,6 +2229,8 @@ from the config directory for a true factory reset."
         OK
     }
 
+    /// `reset` — forget this device's saved hosts and stream settings. The identity (and so the
+    /// hosts' record of this device) is deliberately NOT touched: re-pairing is the user's call.
     fn reset() -> u8 {
         if !is_tty() {
             eprintln!("refusing to reset without a terminal to confirm on");
@@ -2147,6 +2282,22 @@ from the config directory for a true factory reset."
     mod tests {
         use super::*;
 
+        /// An advertised name with a line break or a tab prints on its own row, its columns
+        /// intact.
+        #[test]
+        fn host_text_prints_without_control_characters() {
+            let h = KnownHost {
+                name: "x\nfake\t1.2.3.4:1\tpaired".into(),
+                addr: "10.0.0.2".into(),
+                port: 9777,
+                ..Default::default()
+            };
+            assert_eq!(
+                host_line(&h, None),
+                "xfake1.2.3.4:1paired\t10.0.0.2:9777\ttrusted\t-"
+            );
+        }
+
         /// The other OS of a dual-boot box answers at the saved one's lease with its own pin.
         /// It is not that record, so `discover` must not call it saved or paired.
         #[test]
@@ -2166,6 +2317,7 @@ from the config directory for a true factory reset."
                 addr: "192.168.1.9".into(),
                 port: 9777,
                 fp_hex: "bb".into(),
+                pq_hex: String::new(),
                 pair: "required".into(),
                 mgmt_port: None,
                 mac: vec![],
@@ -2256,7 +2408,7 @@ from the config directory for a true factory reset."
             assert_eq!(split_host_port("desk:nope"), ("desk:nope".into(), 9777));
         }
 
-        /// Every advertised verb documents itself — a USAGE line without a help entry is a
+        /// Each verb listed here documents itself — a USAGE line without a help entry is a
         /// promise `help <verb>` breaks. The overview and each entry must also name the verb.
         #[test]
         fn every_usage_verb_has_help() {
@@ -2354,8 +2506,8 @@ from the config directory for a true factory reset."
             }
         }
 
-        /// A binding to a preset that is gone lists as `null`, not as an error, and a probe
-        /// answer lands in `online`.
+        /// A binding to a preset that is gone lists as `null`, not as an error, a probe
+        /// answer lands in `online`, and a host never found at loopback is not `local`.
         #[test]
         fn a_host_object_drops_a_preset_the_catalog_lost() {
             let mut h = saved(true);
@@ -2367,6 +2519,7 @@ from the config directory for a true factory reset."
             assert_eq!(v["pinned_presets"], serde_json::json!([]));
             assert_eq!(v["pinned_profiles"], serde_json::json!([]));
             assert_eq!(v["online"], false);
+            assert_eq!(v["local"], false);
         }
 
         fn say(
@@ -2594,7 +2747,7 @@ from the config directory for a true factory reset."
             };
             let refused = json(PunktfunkError::Rejected(
                 RejectReason::PairingNotArmed,
-                String::new(),
+                Default::default(),
             ));
             assert_eq!(
                 refused,
@@ -2675,6 +2828,19 @@ from the config directory for a true factory reset."
             assert_eq!(v["may_choose"], true);
         }
 
+        /// `outcome` is the id a plugin words; `reason` is the cause alone, and a control
+        /// character in it never reaches the plugin's toast.
+        #[test]
+        fn outcome_json_carries_an_id_and_a_clean_reason() {
+            let v = outcome_json("failed", Some("the host\u{1b} refused it (409)"));
+            assert_eq!(v["outcome"], "failed");
+            assert_eq!(v["reason"], "the host refused it (409)");
+            assert_eq!(
+                outcome_json("sent", None)["reason"],
+                serde_json::Value::Null
+            );
+        }
+
         /// `note` names who decides as a code, in the order the card says it.
         #[test]
         fn screen_json_names_who_decides() {
@@ -2724,7 +2890,7 @@ from the config directory for a true factory reset."
                 (CONNECT_FAILED, decided)
             );
             let held = desk(serde_json::json!({"may_choose": false}));
-            let note = "This host decides the screen for this device.".to_string();
+            let note = "Only the host's owner can change the screen for this device.".to_string();
             assert_eq!(
                 screen_pick(&held, None, "only").unwrap_err(),
                 (CONNECT_FAILED, note)
@@ -2739,7 +2905,7 @@ from the config directory for a true factory reset."
                 screen_lines(&held, None),
                 [
                     "second\tSecond screen\t\tOne more screen beside the host's monitors.\t*",
-                    "This host decides the screen for this device.",
+                    "Only the host's owner can change the screen for this device.",
                 ]
             );
         }

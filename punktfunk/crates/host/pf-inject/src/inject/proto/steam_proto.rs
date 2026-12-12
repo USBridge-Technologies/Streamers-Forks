@@ -34,9 +34,11 @@ pub const ID_LOAD_DEFAULT_SETTINGS: u8 = 0x8E;
 pub const ID_GET_DEVICE_INFO: u8 = 0xA1;
 pub const ID_GET_STRING_ATTRIBUTE: u8 = 0xAE;
 pub const ATTRIB_STR_UNIT_SERIAL: u8 = 0x01;
-/// Host rumble: `steam_haptic_rumble` `[0xEB, 9, …]`. Classic SC pad pulses use `0x8F`.
+/// Host rumble: `steam_haptic_rumble` `[0xEB, 9, …]`. Trackpad pulses use `0x8F`.
 pub const ID_TRIGGER_RUMBLE_CMD: u8 = 0xEB;
 pub const ID_TRIGGER_HAPTIC_PULSE: u8 = 0x8F;
+/// A Deck's tick, click or tone on one trackpad (SDL `MsgTriggerHaptic`).
+pub const ID_TRIGGER_HAPTIC_CMD: u8 = 0xEA;
 pub const ID_TURN_OFF_CONTROLLER: u8 = 0x9F;
 pub const ID_PLAY_AUDIO: u8 = 0xB6;
 pub const ID_SET_AUDIO_MAPPING: u8 = 0xC1;
@@ -124,7 +126,8 @@ pub mod btn {
     pub const RJOY_TOUCH: u64 = 1 << 47;
     // byte 14
     pub const QAM: u64 = 1 << 50; // BTN_BASE
-    /// Held ~450 ms with no hidraw client toggles `gamepad_mode` (byte 9 bit 6).
+    /// Held ~450 ms with no hidraw client toggles `gamepad_mode` (byte 9 bit 6; hid-steam
+    /// 6.12 to 7.4).
     pub const STEAM_MENU_RIGHT: u64 = MENU;
 }
 
@@ -243,13 +246,16 @@ impl SteamState {
         set(&mut b, on(gs::BTN_PADDLE3), btn::R5);
         set(&mut b, on(gs::BTN_PADDLE4), btn::L5);
         set(&mut b, on(gs::BTN_MISC1), btn::QAM);
+        set(&mut b, on(gs::BTN_LS_TOUCH), btn::LJOY_TOUCH);
+        set(&mut b, on(gs::BTN_RS_TOUCH), btn::RJOY_TOUCH);
         s.buttons = b;
         s
     }
 
-    /// Fold a Deck button/stick frame over `prev`. Trackpads, motion and pad clicks arrive on
-    /// the rich plane and survive it. Clicks are their own fields, not `buttons`: the serializer
-    /// ORs them with the frame's `RPAD_CLICK`, so keeping them cannot strand wire BTN_TOUCHPAD.
+    /// Fold a Deck button/stick frame over `prev`. Trackpads with their pressure, motion and pad
+    /// clicks arrive on the rich plane and survive it. Clicks are their own fields, not `buttons`:
+    /// the serializer ORs them with the frame's `RPAD_CLICK`, so keeping them cannot strand wire
+    /// BTN_TOUCHPAD.
     pub fn merge_frame(prev: &SteamState, f: &GamepadFrame) -> SteamState {
         let mut s = SteamState::from_gamepad(
             f.buttons,
@@ -264,6 +270,8 @@ impl SteamState {
         s.rpad_y = prev.rpad_y;
         s.lpad_x = prev.lpad_x;
         s.lpad_y = prev.lpad_y;
+        s.lpad_pressure = prev.lpad_pressure;
+        s.rpad_pressure = prev.rpad_pressure;
         s.gyro = prev.gyro;
         s.accel = prev.accel;
         s.buttons |= prev.buttons & (btn::RPAD_TOUCH | btn::LPAD_TOUCH);
@@ -276,6 +284,7 @@ impl SteamState {
     /// analogue); left pad is [`RichInput::TouchpadEx`]. Wire Y is screen
     /// convention (+down); Deck raw is stick convention (+up, centre origin)
     /// so Y is negated here. Leaving it through inverts both trackpads.
+    /// Pressure is the pad's raw force reading: Steam makes a Deck pad click from it.
     pub fn apply_rich(&mut self, rich: RichInput) {
         /// Screen +down → Deck +up. Saturating: `-32768` has no i16 negation.
         fn flip_y(y: i16) -> i16 {
@@ -300,6 +309,7 @@ impl SteamState {
                 click,
                 x,
                 y,
+                pressure,
                 ..
             } => {
                 // surface 1 = left pad; 0 (single) and 2 = right. Y flipped to +up.
@@ -309,11 +319,13 @@ impl SteamState {
                     self.lpad_click = click;
                     self.lpad_x = x;
                     self.lpad_y = flip_y(y);
+                    self.lpad_pressure = pressure;
                 } else {
                     self.press(btn::RPAD_TOUCH, touch);
                     self.rpad_click = click;
                     self.rpad_x = x;
                     self.rpad_y = flip_y(y);
+                    self.rpad_pressure = pressure;
                 }
             }
             // A raw report is never typed state: [`ScState`] mirrors it, the Deck has none.
@@ -660,17 +672,17 @@ pub fn sc_hold_trackpads(set: &mut [u8]) {
     }
 }
 
-/// Wire u8 `0..=255` → Deck u16 `0..=32767`. `v * 128` tops out at 32640
-/// (full pull never reaches the declared max). Inverse `>> 7` still
-/// round-trips: `32767 >> 7 == 255`.
+/// Wire u8 `0..=255` → Deck u16 `0..=32767`. Full pull reaches the declared max; `v * 128`
+/// would stop at 32640. Inverse `>> 7` round-trips: `32767 >> 7 == 255`.
 fn trigger_u16(v: u8) -> u16 {
     ((v as u32 * 32767) / 255) as u16
 }
 
 /// `steam_get_serial` GET_REPORT. Feature reports are report-id 0 with a
 /// leading byte the kernel strips (`steam_recv_report` copies `buf+1`), so
-/// the wire is `[0x00, 0xAE, len, 0x01, ascii…]`. Kernel checks
-/// `reply[0]==0xAE`, `1<=reply[1]<=21`, `reply[2]==0x01`; else `"XXXXXXXXXX"`.
+/// the wire is `[0x00, 0xAE, len, 0x01, ascii…]`. Kernel 6.12–7.2 checks
+/// `reply[0]==0xAE`, `1<=reply[1]<=22`, `reply[2]==0x01` (else `"XXXXXXXXXX"`)
+/// and keeps `len-1` characters.
 pub fn serial_reply(serial: &str) -> [u8; STEAM_REPORT_LEN] {
     let mut buf = [0u8; STEAM_REPORT_LEN];
     let bytes = serial.as_bytes();
@@ -691,15 +703,33 @@ pub fn serial_reply(serial: &str) -> [u8; STEAM_REPORT_LEN] {
 pub struct SteamFeedback {
     /// `(low, high)` = left/strong, right/weak, for the 0xCA plane. Deck `0xEB` only.
     pub rumble: Option<(u16, u16)>,
-    /// Feature SETs for the physical pad, report id first ([`sc_forwards_to_pad`]). Classic
-    /// Steam Controller only: its haptics are `0x8F` pulses, which only the pad can play.
+    /// Feature SETs for the physical pad, report id first: a classic Steam Controller's
+    /// ([`sc_forwards_to_pad`]), or a Deck's trackpad haptics. Only the pad can play them.
     pub raw: Vec<Vec<u8>>,
 }
 
 impl SteamFeedback {
+    /// Newest wins past 32: these are level-styled commands or one-shot pulses.
+    fn push_raw(&mut self, frame: Vec<u8>) {
+        if self.raw.len() >= 32 {
+            self.raw.remove(0);
+        }
+        self.raw.push(frame);
+    }
+
+    /// Fold a later service pass in: its rumble level wins, its frames queue behind.
+    pub fn merge(&mut self, later: SteamFeedback) {
+        if later.rumble.is_some() {
+            self.rumble = later.rumble;
+        }
+        for frame in later.raw {
+            self.push_raw(frame);
+        }
+    }
+
     /// Queue a classic Steam Controller's feature SET (`[cmd, len, payload…]`) for the physical
     /// pad, if it is one that goes there, cut to its payload: the wire carries 64 bytes, id
-    /// included. Newest wins past 32: these are level-styled commands.
+    /// included.
     pub fn forward_sc_set(&mut self, set: &[u8]) {
         let Some(&cmd) = set.first() else { return };
         if !sc_forwards_to_pad(cmd) {
@@ -714,31 +744,42 @@ impl SteamFeedback {
         framed.push(0);
         framed.extend_from_slice(set);
         sc_hold_trackpads(&mut framed[1..]);
-        if self.raw.len() >= 32 {
-            self.raw.remove(0);
-        }
-        self.raw.push(framed);
+        self.push_raw(framed);
     }
 }
 
-/// FEATURE `SET_REPORT` `[0x00, cmd, len, …]`. `0xEB` (`steam_haptic_rumble`)
-/// is `[…, 0, intensity(2), left_speed(2), right_speed(2), gains(2)]`;
-/// surfaced as `(low, high)` on the 0xCA plane.
+/// [`SteamFeedback::raw`] frames as feature reports for pad `pad`'s client.
+pub fn feature_reports(pad: u8, raw: Vec<Vec<u8>>) -> Vec<punktfunk_core::quic::HidOutput> {
+    raw.into_iter()
+        .map(|data| punktfunk_core::quic::HidOutput::HidRaw {
+            pad,
+            kind: punktfunk_core::quic::HID_RAW_FEATURE,
+            data,
+        })
+        .collect()
+}
+
+/// A Deck's FEATURE `SET_REPORT` `[0x00, cmd, len, …]`. `0xEB` (`steam_haptic_rumble`) is
+/// `[…, 0, intensity(2), left_speed(2), right_speed(2), gains(2)]`, surfaced as `(low, high)` on
+/// the 0xCA plane. Trackpad haptics (`0x8F`, `0xEA`) go to the client's Deck whole, cut to
+/// their length. Every other command stays on the virtual pad.
 pub fn parse_steam_output(data: &[u8]) -> SteamFeedback {
     let mut fb = SteamFeedback::default();
-    // data[0] is report-id 0 (still present); command id is data[1].
-    if data.len() >= 10 && data[1] == ID_TRIGGER_RUMBLE_CMD {
-        let le = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
-        let left = le(6); // left_speed → low/strong
-        let right = le(8); // right_speed → high/weak
-        fb.rumble = Some((left, right));
-    } else if let [_, cmd, ..] = data {
-        // The only record of a haptic command this host does not turn into rumble.
-        tracing::debug!(
+    match data {
+        [_, ID_TRIGGER_RUMBLE_CMD, ..] if data.len() >= 10 => {
+            let le = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+            fb.rumble = Some((le(6), le(8))); // left_speed → low, right_speed → high
+        }
+        [_, ID_TRIGGER_HAPTIC_PULSE | ID_TRIGGER_HAPTIC_CMD, len, ..] => {
+            let end = data.len().min(3 + usize::from(*len));
+            fb.push_raw(data[..end].to_vec());
+        }
+        [_, cmd, ..] => tracing::debug!(
             cmd = format_args!("{cmd:#04x}"),
             len = data.len(),
             "steam pad feature write not forwarded"
-        );
+        ),
+        _ => {}
     }
     fb
 }
@@ -930,6 +971,16 @@ mod tests {
         );
     }
 
+    /// Stick touch lands where Steam reads it: report byte 13, bit 6 left, bit 7 right.
+    #[test]
+    fn stick_touch_sets_report_byte_13() {
+        let mut r = [0u8; STEAM_REPORT_LEN];
+        for (wire, bit) in [(gs::BTN_LS_TOUCH, 0x40), (gs::BTN_RS_TOUCH, 0x80)] {
+            serialize_deck_state(&mut r, &SteamState::from_gamepad(wire, 0, 0, 0, 0, 0, 0), 1);
+            assert_eq!(r[13], bit, "wire {wire:#x}");
+        }
+    }
+
     /// Paddle bits → four grips + QAM. `TouchpadEx` x passes through; y
     /// flips screen +down → Deck +up.
     #[test]
@@ -1017,6 +1068,29 @@ mod tests {
         serialize_deck_state(&mut r, &merged, 0);
         let serialized = u64::from_le_bytes(r[8..16].try_into().unwrap());
         assert_ne!(serialized & btn::LPAD_CLICK, 0);
+    }
+
+    /// A Deck pad's raw force reaches report bytes 56..60 and survives a button frame. Steam
+    /// clicks the pad from it.
+    #[test]
+    fn pad_pressure_survives_a_button_frame() {
+        let mut held = SteamState::neutral();
+        for (surface, pressure) in [(1, 3000), (2, 12000)] {
+            held.apply_rich(RichInput::TouchpadEx {
+                pad: 0,
+                surface,
+                finger: 0,
+                touch: true,
+                click: false,
+                x: 0,
+                y: 0,
+                pressure,
+            });
+        }
+        let st = SteamState::merge_frame(&held, &GamepadFrame::default());
+        let r = DeckEncoder::default().encode(&st);
+        assert_eq!(&r[56..58], &3000u16.to_le_bytes());
+        assert_eq!(&r[58..60], &12000u16.to_le_bytes());
     }
 
     /// The SC's low button bits are the Deck's: each shared wire button lands on the same bit
@@ -1147,6 +1221,29 @@ mod tests {
         let mut d = vec![0u8; 12];
         d[1] = ID_SET_SETTINGS_VALUES; // a settings write — no rumble
         assert_eq!(parse_steam_output(&d).rumble, None);
+    }
+
+    /// Trackpad haptics go to the client's Deck cut to their length; settings stay here, and a
+    /// later pass keeps an earlier rumble level.
+    #[test]
+    fn a_decks_trackpad_haptics_go_back_whole() {
+        // [report-id 0, 0x8F, len 8, pad, duration(2), interval(2), count(2), gain]
+        let mut pulse = vec![0u8; 64];
+        pulse[1..11].copy_from_slice(&[ID_TRIGGER_HAPTIC_PULSE, 8, 1, 0x90, 1, 0, 0, 1, 0, 0]);
+        let fb = parse_steam_output(&pulse);
+        assert_eq!((fb.rumble, fb.raw), (None, vec![pulse[..11].to_vec()]));
+
+        let click = [0, ID_TRIGGER_HAPTIC_CMD, 2, 0x02, 2]; // right pad, click
+        assert_eq!(parse_steam_output(&click).raw, [click.to_vec()]);
+        let settings = [0, ID_SET_SETTINGS_VALUES, 3, 0x30, 0x18, 0];
+        assert!(parse_steam_output(&settings).raw.is_empty());
+
+        let mut rumble = vec![0u8; 12];
+        rumble[1] = ID_TRIGGER_RUMBLE_CMD;
+        rumble[6] = 1;
+        let mut fb = parse_steam_output(&rumble);
+        fb.merge(parse_steam_output(&click));
+        assert_eq!((fb.rumble, fb.raw.len()), (Some((1, 0)), 1));
     }
 
     fn raw_report(first: &[u8]) -> RichInput {

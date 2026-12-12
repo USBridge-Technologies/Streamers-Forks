@@ -5,10 +5,9 @@
 //! harness (`design/installer-v2-windows.md`).
 //!
 //! Every path in a step is a literal string, never a `PathBuf::join` — goldens
-//! must render byte-identically on every OS. Phase order is load-bearing:
-//! stop → files → registry → network → coexistence → drivers →
-//! service → web → plugin runner → restore → shortcut → tray. `<staging>` and `<temp>`
-//! are placeholders the executor substitutes; dry-run renders them verbatim.
+//! must render byte-identically on every OS. Phase order is load-bearing: see
+//! `host_install`. `<staging>` and `<temp>` are placeholders the executor substitutes;
+//! dry-run renders them verbatim.
 
 use pf_l10n::tools as t;
 use serde::{Deserialize, Serialize};
@@ -26,8 +25,20 @@ pub const DEFAULT_HOST_DIR: &str = r"C:\Program Files\punktfunk";
 /// Rendered, not resolved: the executor expands the per-user profile path.
 pub const DEFAULT_CLIENT_DIR: &str = r"%LocalAppData%\Programs\Punktfunk";
 
-/// Client ARP key. Keep Inno's `_is1`: winget ProductCode tracks this exact name.
+/// Client ARP key: Inno's `<AppId>_is1`, the key an Inno-installed client already holds.
 pub const CLIENT_ARP_KEY: &str = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{52464E61-68A1-4621-B6B3-5B8BBB823D1A}_is1";
+
+/// What a host reinstall picks up: identity, pairings, passwords, settings, plugins and logs.
+/// An elevated wizard's own extract sits in here too, and the executor's sweep steps around it.
+pub const HOST_DATA_DIR: &str = r"%ProgramData%\punktfunk";
+
+/// What a client reinstall picks up: identity, saved hosts and settings first, then logs and
+/// the library cache. Not all of `%LocalAppData%\punktfunk`: the host's tray logs there.
+pub const CLIENT_DATA_DIRS: [&str; 3] = [
+    r"%AppData%\punktfunk",
+    r"%LocalAppData%\punktfunk\logs",
+    r"%LocalAppData%\punktfunk\cache",
+];
 
 /// The host's OS floor. pf-vdisplay is built against IddCx 1.10, which first shipped in
 /// Windows 11 22H2: below this the driver package installs and the device never starts.
@@ -80,7 +91,7 @@ pub enum WinAction {
     RemoveFiles {
         dir: String,
     },
-    /// Delete specific files; absent is fine (the client's shortcuts, the WP3.2 Inno leftovers).
+    /// Delete specific files; absent is fine (the client's shortcuts, Inno's leftover data).
     /// Paths may carry the `<start menu>` placeholders — the executor substitutes them.
     DeleteFiles {
         paths: Vec<String>,
@@ -131,7 +142,7 @@ pub enum WinAction {
         app_dir: String,
         fresh_password: bool,
     },
-    /// Restart backoff needs task XML (inexpressible in flags); the executor writes it.
+    /// Restart-on-failure needs task XML (inexpressible in flags); the executor writes it.
     /// `start_now` only on a fresh registration.
     RegisterScriptingTask {
         app_dir: String,
@@ -142,7 +153,7 @@ pub enum WinAction {
         exe: String,
     },
     /// Best-effort: a missing runtime downloads `windowsappruntimeinstall --quiet`.
-    /// Failure warns and points at the docs; it never aborts.
+    /// Failure warns and names the installer URL; it never aborts.
     EnsureAppRuntime {
         arch: String,
     },
@@ -280,7 +291,7 @@ fn host_install(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
         vec![WinAction::DeployFiles { dest: app.clone() }],
     );
 
-    // WP3.2: the first upgrade over an Inno install. Our unins000.exe already replaced
+    // The first upgrade over an Inno install. Our unins000.exe already replaced
     // Inno's in the files phase; its data files go, and the ARP entry below is rewritten in
     // place under the same key — never Inno's uninstaller (D6).
     if upgrade && facts.inno_uninstaller {
@@ -318,7 +329,7 @@ fn host_install(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
     plan.push(t::setup_phase_conflicts(), coexist_steps(facts, choices));
 
     // Lenient, as the title promises: a driver leg that fails must not strand the box between
-    // the stopped old host and the service/uninstaller legs below.
+    // the stopped old host and the service legs below.
     let mut drivers = vec![];
     if choices.install_driver {
         drivers.push(run_lenient(&[
@@ -573,7 +584,7 @@ fn coexist_steps(facts: &WinFacts, choices: &WinChoices) -> Vec<WinAction> {
     ]
 }
 
-/// `[UninstallRun]` order, verbatim. Each position is load-bearing.
+/// Each position in this order is load-bearing.
 fn host_uninstall(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
     let app = facts
         .installed
@@ -583,6 +594,21 @@ fn host_uninstall(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
         .trim_end_matches('\\')
         .to_string();
     let host_exe = format!("{app}\\punktfunk-host.exe");
+    let app_files = WinAction::RemoveFiles { dir: app.clone() };
+    // The accounts seats were made on go while the host exe is there to name them. The data
+    // goes last: by then nothing of the host runs to hold a file in it.
+    let tail = if choices.delete_data {
+        vec![
+            run_lenient(&[&host_exe, "seats", "delete-accounts"]),
+            app_files,
+            WinAction::RemoveFiles {
+                dir: HOST_DATA_DIR.into(),
+            },
+            note(Level::Ok, t::setup_win_kept_after_data()),
+        ]
+    } else {
+        vec![app_files, note(Level::Ok, t::setup_win_kept_on_purpose())]
+    };
     let mut plan = WinPlan::default();
     plan.push(
         t::setup_phase_uninstall(format!("{DOCS}/uninstall")),
@@ -688,9 +714,10 @@ fn host_uninstall(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
             WinAction::DeleteFiles {
                 paths: vec![HOST_LINK.into()],
             },
-            WinAction::RemoveFiles { dir: app.clone() },
-            note(Level::Ok, t::setup_win_kept_on_purpose()),
-        ],
+        ]
+        .into_iter()
+        .chain(tail)
+        .collect(),
     );
     plan
 }
@@ -711,8 +738,9 @@ fn client_install(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
         t::setup_win_phase_files(&app),
         vec![
             WinAction::DeployFiles { dest: app.clone() },
-            // The firewall service (LOCAL SERVICE) reads the exe to name it in its prompt; a
-            // profile dir denies it that. Lenient: a refused grant costs only the name.
+            // The firewall service runs as LOCAL SERVICE, which a profile dir locks out; this
+            // grant is meant to let it read the exe it names in its prompt. Lenient: a refused
+            // grant costs only the name.
             run_lenient(&["icacls", &app, "/grant", "*S-1-5-19:(OI)(CI)RX", "/Q"]),
         ],
     );
@@ -815,6 +843,12 @@ fn client_install(facts: &WinFacts, choices: &WinChoices) -> WinPlan {
 
 fn client_uninstall(choices: &WinChoices) -> WinPlan {
     let app = app_dir(choices, Artifact::Client);
+    let data = CLIENT_DATA_DIRS
+        .iter()
+        .filter(|_| choices.delete_data)
+        .map(|dir| WinAction::RemoveFiles {
+            dir: (*dir).to_string(),
+        });
     let mut plan = WinPlan::default();
     plan.push(
         t::setup_win_phase_uninstall_client(format!("{DOCS}/uninstall")),
@@ -823,9 +857,8 @@ fn client_uninstall(choices: &WinChoices) -> WinPlan {
             .map(|exe| run_lenient(&["taskkill", "/F", "/IM", exe]))
             .chain([
                 run_lenient(&["reg", "delete", r"HKCU\Software\Classes\punktfunk", "/f"]),
-                // Inno tracked its `[Icons]` and swept them for free; the engine lays them
-                // down itself, so it owes the same sweep — a link left behind points at a
-                // deleted exe.
+                // The engine lays the links down itself, so it owes the sweep: a link left
+                // behind points at a deleted exe.
                 WinAction::DeleteFiles {
                     paths: CLIENT_LINKS.iter().map(|l| (*l).to_string()).collect(),
                 },
@@ -838,6 +871,7 @@ fn client_uninstall(choices: &WinChoices) -> WinPlan {
                 },
                 WinAction::RemoveFiles { dir: app },
             ])
+            .chain(data)
             .collect(),
     );
     plan
@@ -861,6 +895,49 @@ mod tests {
         build(&f, &choices, Artifact::Client, false)
             .steps()
             .any(|s| matches!(s, WinAction::Shortcut { link, .. } if link == CLIENT_LINKS[1]))
+    }
+
+    fn removed(artifact: Artifact, delete_data: bool) -> Vec<String> {
+        let f = facts("x64");
+        let mut choices = WinChoices::derive(&f, artifact);
+        choices.delete_data = delete_data;
+        build(&f, &choices, artifact, true)
+            .steps()
+            .filter_map(|s| match s {
+                WinAction::RemoveFiles { dir } => Some(dir.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An uninstall deletes the data only on the wizard's word, and after the app folder.
+    #[test]
+    fn an_uninstall_keeps_the_data_unless_asked() {
+        assert!(!removed(Artifact::Host, false).contains(&HOST_DATA_DIR.to_string()));
+        assert_eq!(removed(Artifact::Host, true).last().unwrap(), HOST_DATA_DIR);
+        assert_eq!(removed(Artifact::Client, false), [DEFAULT_CLIENT_DIR]);
+        assert_eq!(removed(Artifact::Client, true)[1..], CLIENT_DATA_DIRS);
+    }
+
+    /// The seat accounts go only with the data, and while the host exe is still on disk.
+    #[test]
+    fn deleting_the_data_deletes_the_seat_accounts_before_the_app_folder() {
+        let steps = |delete_data| {
+            let f = facts("x64");
+            let mut choices = WinChoices::derive(&f, Artifact::Host);
+            choices.delete_data = delete_data;
+            let plan = build(&f, &choices, Artifact::Host, true);
+            let at = |want: &dyn Fn(&WinAction) -> bool| plan.steps().position(want);
+            (
+                at(
+                    &|s| matches!(s, WinAction::RunLenient(argv) if argv[1..] == ["seats", "delete-accounts"]),
+                ),
+                at(&|s| matches!(s, WinAction::RemoveFiles { dir } if dir == DEFAULT_HOST_DIR)),
+            )
+        };
+        assert_eq!(steps(false).0, None);
+        let (accounts, app) = steps(true);
+        assert!(accounts.is_some() && accounts < app);
     }
 
     /// The ARM64 session has no console, so its install offers no shortcut to one.

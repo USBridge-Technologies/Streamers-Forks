@@ -21,6 +21,7 @@ use crate::uinput_abi::{
 use anyhow::Result;
 use punktfunk_core::input::{gamepad, GamepadFrame, MAX_PADS};
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 const ABS_X: u16 = 0x00;
@@ -341,10 +342,11 @@ pub struct VirtualPad {
 
 impl VirtualPad {
     /// A host that can write `/dev/uinput` opens it itself; on a seat that can't, the supervisor
-    /// builds the device and this holds its relay ([`crate::pad_broker::brokered`]).
+    /// builds the device and this holds its relay ([`crate::pad_broker::brokered`]). Either fd
+    /// wakes the input thread when a game's FF request arrives ([`crate::pad_wake`]).
     pub fn create(index: usize, identity: PadIdentity) -> Result<VirtualPad> {
         let dev = if crate::pad_broker::brokered(std::path::Path::new("/dev/uinput")) {
-            let relay = crate::pad_broker::request(identity.kind, index as u8)?;
+            let relay = crate::pad_broker::request(identity.kind, index as u8, false)?;
             tracing::info!(
                 index,
                 pad = identity.log,
@@ -360,6 +362,7 @@ impl VirtualPad {
             );
             dev
         };
+        crate::pad_wake::watch(dev.as_fd());
         Ok(VirtualPad {
             dev,
             ff: FfState::new(),
@@ -731,9 +734,8 @@ mod ff_state_tests {
         );
     }
 
-    /// Playback window from the uploaded fields. Separate from `mix` because the `EV_FF`
-    /// handler that calls [`Effect::window`] needs a live uinput fd; a mix-only test would
-    /// pass with the delay ignored.
+    /// Playback window from the uploaded fields. Separate from `mix`: [`FfState::apply`] is
+    /// what calls [`Effect::window`], and a mix-only test would pass with the delay ignored.
     #[test]
     fn window_offsets_the_whole_playback_by_replay_delay() {
         let at = Instant::now();

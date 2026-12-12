@@ -7,7 +7,8 @@
 // loss, and NEVER engaged by mere app activation (the click that activates the window may
 // be a title-bar drag or a resize — warping the cursor there is exactly the intrusiveness
 // this design removes). While released, nothing is forwarded to the host and the local
-// cursor is free.
+// cursor is free. Captured in the capture model toward a touchpad host, the trackpad's fingers
+// also reach the host's touchpad as contacts (TouchpadContacts.swift).
 //
 // StreamViewIOS.swift is the twin for the touch platforms, a UIViewControllerRepresentable.
 
@@ -21,7 +22,7 @@ import os
 
 /// Same diagnostic switch as InputCapture: PUNKTFUNK_INPUT_DEBUG=1 logs when the macOS
 /// NSEvent mouse monitor (relative motion + buttons) is installed/removed, so the user can
-/// confirm the new motion path is actually live for a session.
+/// confirm the motion path is actually live for a session.
 private let streamInputLog = ClientLog(category: "input")
 private let streamInputDebug =
     ProcessInfo.processInfo.environment["PUNKTFUNK_INPUT_DEBUG"] == "1"
@@ -171,12 +172,29 @@ public struct StreamView: NSViewRepresentable {
     }
 }
 
+/// A screen as a session's mode follows it: its display, its panel and top rate, and its
+/// Native. The panel tells two screens apart, since a shown or hidden menu bar moves Native.
+private struct FollowedScreen {
+    let display: CGDirectDisplayID?
+    let panel: (width: Int, height: Int, hz: Int)
+    let native: (width: Int, height: Int, hz: Int)
+
+    @MainActor
+    init(_ screen: NSScreen) {
+        display = screen.displayID
+        let size = screen.panelPixelSize
+        panel = (size.width, size.height, screen.maximumFramesPerSecond)
+        native = NativeDisplay.mode(on: screen)
+    }
+}
+
 public final class StreamLayerView: NSView {
     private let displayLayer = AVSampleBufferDisplayLayer()
     /// Capture→on-glass for the A/V sync loop while the stage-2 presenter runs. Read at start().
     var endToEndMeter: LatencyMeter?
     /// The shared presenter stack: stage-2 (CAMetalLayer sublayer + display link) with the
-    /// stage-1 StreamPump → displayLayer path as the Metal-unavailable / DEBUG fallback.
+    /// stage-1 StreamPump → displayLayer path as the Metal-unavailable fallback (or
+    /// `PUNKTFUNK_PRESENTER=stage1`).
     private let presenter = SessionPresenter()
     public private(set) var connection: PunktfunkConnection?
     /// The session's further screens, while its connection shows them.
@@ -195,6 +213,11 @@ public final class StreamLayerView: NSView {
     private var screenValuesStale = true
     /// The view's screen in panel pixels per point (`NSScreen.panelScale`). Main-thread only.
     private var panelScale: Double = 1
+    /// The screen the session's mode was last taken from, when its display was first seen gone
+    /// (`systemUptime`), and the ask a screen change queued. Main-thread only.
+    private var followed: FollowedScreen?
+    private var screenLostAt: TimeInterval?
+    private var screenModeWork: DispatchWorkItem?
     /// Whether the window is fullscreen, as last told to the presenter. Main-thread only.
     private var directPossible: Bool?
     private let cursorCapture = CursorCapture()
@@ -202,7 +225,7 @@ public final class StreamLayerView: NSView {
     private var appObservers: [NSObjectProtocol] = []
     private var windowObservers: [NSObjectProtocol] = []
     /// Local NSEvent monitor carrying relative mouse MOTION + BUTTONS to the host while
-    /// captured (GCMouse's own delivery proved unreliable on macOS — see InputCapture).
+    /// captured (GCMouse can stay silent on macOS — see InputCapture).
     /// Installed on engage, removed on release; nil while not captured.
     private var mouseEventMonitor: Any?
     /// The window's `acceptsMouseMovedEvents` value before client-side-cursor capture raised
@@ -229,6 +252,15 @@ public final class StreamLayerView: NSView {
     private var desktopMouse = false
     /// Wire buttons whose press reached the host; only their releases follow. Main-thread only.
     private var pressedButtons = Set<UInt32>()
+    /// The view's touch types before the trackpad's fingers became the host touchpad's contacts
+    /// (captured, capture model, touchpad host); nil while they are not. Main-thread only.
+    private var touchTypesBeforeContacts: NSTouch.TouchTypeMask?
+    /// A wire id per finger down (`NSTouch.identity`), the last id given, the pad in tenths of a
+    /// millimetre, and what the trackpad sends beside its contacts. Main-thread only.
+    private var trackpadIDs: [NSObject: UInt64] = [:]
+    private var lastTrackpadID: UInt64 = 0
+    private var trackpadDmm: (width: UInt16, height: UInt16) = (0, 0)
+    private var trackpadGate = TrackpadContactGate()
     /// Cursor channel (M2): the host forwards shape/state and WE draw the pointer. Active
     /// when the Welcome carried `HOST_CAP_CURSOR` (only sessions that advertised the client
     /// cap get it). Shapes cache by serial; state is latest-wins. Main-thread only.
@@ -248,10 +280,9 @@ public final class StreamLayerView: NSView {
     private var hostCursors: [UInt32: HostCursorShape] = [:]
     /// The last shape actually worn. State (`0xD0`, a per-frame datagram) announces a new serial the
     /// moment the host QUEUES its bitmap on the reliable control stream, so the client routinely
-    /// knows a serial before it holds the pixels — and the shape ring drops the NEWEST under burst
-    /// (`CURSOR_SHAPE_QUEUE`), which the host never re-sends because it only sends on a serial
-    /// CHANGE. Both leave `hostCursors[serial]` empty; wearing the previous pointer through that
-    /// gap degrades it to a briefly-stale shape instead of blinking the pointer out of existence.
+    /// knows a serial before it holds the pixels, and `hostCursors[serial]` is empty. Wearing the
+    /// previous pointer through that gap degrades it to a briefly-stale shape instead of
+    /// blinking the pointer out of existence.
     private var lastWornShape: HostCursorShape?
     private var cursorState: PunktfunkConnection.CursorStateEvent?
     /// Last `CursorRenderMode.clientDraws` told to the host (the §8 mid-stream render flip);
@@ -269,7 +300,7 @@ public final class StreamLayerView: NSView {
     /// A keyboard shortcut fired; the session runs it. Main thread.
     public var onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)?
 
-    /// Resize overlay signals (design/midstream-resolution-resize.md client UX): `onResizeTarget`
+    /// Resize overlay signals: `onResizeTarget`
     /// (main thread, via the follower) fires the instant the window starts steering toward a new
     /// size; `onDecodedSize` (PUMP thread) fires when a new-mode IDR's dims land. The owner drives
     /// the blur+spinner from these — set before `start()`.
@@ -331,6 +362,15 @@ public final class StreamLayerView: NSView {
             default: break
             }
         })
+        // The session's scroll inversion changed, and with it whether core takes trackpad contacts.
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: .punktfunkTouchpadChanged, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, self.captured, let conn = self.connection,
+                  note.object as AnyObject === conn else { return }
+            self.setTrackpadContacts(TrackpadContactGate.engages(
+                hostPresentsTouchpad: conn.hostPresentsTouchpad, desktopMouse: self.desktopMouse))
+        })
         // The quick-action ring is SwiftUI ABOVE this layer, so a grabbed pointer can never click
         // one of its buttons — release for as long as it is up, and take capture back when it
         // closes. Without the second half a glance at the ring would cost the game its pointer
@@ -386,14 +426,15 @@ public final class StreamLayerView: NSView {
         ) { [weak self] _ in
             self?.attemptPendingCapture()
         })
-        // A move between screens can change the link's available refresh range; re-layout so
-        // the stream-rate hint is re-applied to the display link that follows this view.
+        // A move between screens can change the link's refresh range: re-layout re-applies the
+        // stream-rate hint to the display link, and a Native session takes the new screen's mode.
         windowObservers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
         ) { [weak self] _ in
             self?.screenValuesStale = true
             self?.layoutPresenter()
             MainActor.assumeIsolated { self?.presenter.screenChanged() }
+            self?.noteScreen()
         })
         // The same screen with a new mode, or a housing that came or went with it.
         windowObservers.append(NotificationCenter.default.addObserver(
@@ -402,7 +443,28 @@ public final class StreamLayerView: NSView {
         ) { [weak self] _ in
             self?.screenValuesStale = true
             self?.layoutPresenter()
+            self?.noteScreen()
         })
+        // Another Space, a window on top, the display asleep: the picture is not showing.
+        windowObservers.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.pushWindowVisible()
+        })
+        // The app hears it is losing focus before a switch to another Space starts, and that
+        // the window is covered only after it ended. A synced present issued in between
+        // waits a second for a display that no longer shows it.
+        windowObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.pushWindowVisible(appActive: false)
+        })
+        windowObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.pushWindowVisible(appActive: true)
+        })
+        pushWindowVisible()
         attemptPendingCapture()
     }
 
@@ -466,12 +528,16 @@ public final class StreamLayerView: NSView {
     /// (±1 per notch → ×120, v120); a precise surface reports distance in points — DIP on
     /// the wire — and keeps its own `phase`/`momentumPhase` lifecycle. Signs pass through
     /// as-is, preserving the user's local natural-scrolling preference; the connection's
-    /// outbound seam applies the Punktfunk inversion setting on top.
+    /// outbound seam applies the Punktfunk inversion setting on top. While the trackpad's
+    /// contacts reach the host's touchpad, the host makes their scroll (`TrackpadContactGate`).
     public override func scrollWheel(with event: NSEvent) {
         guard captured, let inputCapture else {
             super.scrollWheel(with: event)
             return
         }
+        if touchTypesBeforeContacts != nil, trackpadGate.dropsScroll(
+            precise: event.hasPreciseScrollingDeltas,
+            phase: event.phase, momentumPhase: event.momentumPhase) { return }
         guard let (source, phase) = Self.scrollWireShape(
             precise: event.hasPreciseScrollingDeltas,
             phase: event.phase, momentumPhase: event.momentumPhase) else { return }
@@ -540,8 +606,8 @@ public final class StreamLayerView: NSView {
     }
     /// Modifier keys (shift/control/option/command) arrive ONLY as flagsChanged on macOS,
     /// never keyDown/keyUp — the changed key is `event.keyCode`; InputCapture resolves the
-    /// down-vs-up direction from the flags (diffing the device-dependent flag bits alone
-    /// proved unreliable — some keyboards omit them, which silently dropped Control).
+    /// down-vs-up direction from the flags (diffing the device-dependent flag bits alone is
+    /// unreliable — some keyboards omit them, which would drop Control).
     public override func flagsChanged(with event: NSEvent) {
         if captured, let inputCapture {
             inputCapture.handleFlagsChanged(
@@ -609,6 +675,8 @@ public final class StreamLayerView: NSView {
         // already armed, so the monitor only ever sees genuine post-engage input.
         installMouseMonitor()
         captured = true
+        setTrackpadContacts(TrackpadContactGate.engages(
+            hostPresentsTouchpad: connection.hostPresentsTouchpad, desktopMouse: desktopMouse))
         window?.makeFirstResponder(self)
         window?.invalidateCursorRects(for: self) // desktop model: hide-over-view engages
         notifyCaptureChange(true)
@@ -617,6 +685,7 @@ public final class StreamLayerView: NSView {
 
     private func releaseCapture() {
         guard captured else { return }
+        setTrackpadContacts(false)
         removeMouseMonitor()
         cursorCapture.release()
         inputCapture?.setForwarding(false)
@@ -638,17 +707,10 @@ public final class StreamLayerView: NSView {
     /// globally via `CursorCapture` (the pointer can't leave the view there).
     override public func resetCursorRects() {
         if captured && desktopMouse {
-            // Cursor channel active: wear the HOST's pointer shape (it is no longer in the
-            // video); a HIDDEN host pointer (or nothing seen yet at all) = invisible. Without the
-            // channel, M1 behavior: invisible local cursor, the composited host cursor is the
-            // visible one.
-            //
-            // A visible pointer whose announced serial has no bitmap yet falls back to the last
-            // worn shape (see `lastWornShape`) rather than to `invisibleCursor`. That case is
-            // routine, not degenerate — state outruns its bitmap on every single shape change —
-            // and treating it as "hide the pointer" made the pointer VANISH over anything whose
-            // shape arrived late or got dropped, with no recovery until the next change. Only
-            // `st.visible == false` may hide the pointer; a missing bitmap may not.
+            // Cursor channel active: wear the HOST's pointer shape; a hidden host pointer or none
+            // seen yet is invisible. Without the channel: invisible local cursor, the composited
+            // host cursor is the visible one. A missing bitmap wears `lastWornShape` (state outruns
+            // its bitmap on every shape change); only `st.visible == false` hides the pointer.
             if cursorChannelActive, let st = cursorState, st.visible,
                let shape = hostCursors[st.serial] ?? lastWornShape {
                 lastWornShape = shape
@@ -762,13 +824,10 @@ public final class StreamLayerView: NSView {
         if prev?.visible != ev.visible || prev?.serial != ev.serial {
             window?.invalidateCursorRects(for: self)
         }
-        // M3 host-driven auto-flip is DISABLED: `relative_hint` is derived from host cursor
-        // VISIBILITY, and Windows hides the pointer for ordinary desktop activity (clicking,
-        // typing) — not just when a game grabs it. Acting on those transients flipped
-        // desktop→capture→desktop, which warped the cursor to view-centre and flushed held
-        // buttons (a spurious button-up ~200 ms into every press → broke window drags). Until
-        // the host exposes a real pointer-LOCK signal (ClipCursor/raw-input, not visibility),
-        // the mouse model is user-driven only (⌃⌥⇧M). The hint still rides the wire, unused.
+        // No host-driven mouse-model flip (M3): `relative_hint` comes from host cursor
+        // VISIBILITY, which Windows drops for ordinary typing and clicking, and a flip re-engages
+        // capture, releasing held buttons. Until the host exposes a pointer-LOCK signal, only
+        // ⌃⌥⇧M flips the model; the hint still rides the wire, unused.
     }
 
     /// Decode a forwarded straight-alpha RGBA shape into a CGImage + hotspot. The on-screen SIZE is
@@ -841,15 +900,16 @@ public final class StreamLayerView: NSView {
     /// no `acceptsMouseMovedEvents`, tracking area or responder chain, and with the cursor
     /// frozen mid-view every such event belongs here. All four motion types are covered, so
     /// motion keeps flowing through a button-held drag. Relative motion is the mouse's own
-    /// counts, see `rawMotion(of:)`. Events are returned: the cursor is frozen, so they are
-    /// inert locally.
+    /// counts, see `rawMotion(of:)`, held back while the trackpad's contacts reach the host's
+    /// touchpad. Events are returned: the cursor is frozen, so they are inert locally.
     ///
     /// Coalescing is off while installed. AppKit otherwise merges the moves that queue behind
     /// a busy main thread, and the host gets fewer, larger steps than the mouse reported.
     ///
     /// In the desktop mouse model the cursor is free, so bare `.mouseMoved` events exist only
     /// while `window.acceptsMouseMovedEvents` is true: raised here, restored on removal. A
-    /// press there reaches the host only on the video.
+    /// press there reaches the host only on the video. AppKit keeps a drag on the window it
+    /// began in, so every drag lands here and goes to the screen whose window is under it.
     private func installMouseMonitor() {
         guard mouseEventMonitor == nil else { return }
         if desktopMouse {
@@ -869,10 +929,14 @@ public final class StreamLayerView: NSView {
                     // Desktop mouse model: forward the ABSOLUTE position (mapped through the
                     // aspect-fit letterbox into host pixels), the same path the iPad pointer
                     // fallback uses. Events in the letterbox bars are dropped (nil host point).
-                    if let p = self.hostPoint(from: event) {
+                    if event.type != .mouseMoved, let s = self.furtherPoint(of: event) {
+                        ic.sendMouseAbs(
+                            x: s.x, y: s.y, surfaceWidth: s.width, surfaceHeight: s.height,
+                            screen: s.screen)
+                    } else if let p = self.hostPoint(from: event) {
                         ic.sendMouseAbs(x: p.x, y: p.y, surfaceWidth: p.w, surfaceHeight: p.h)
                     }
-                } else {
+                } else if !self.trackpadGate.forwarding {
                     let counts = Self.rawMotion(of: event)
                     ic.sendMotion(dx: counts.dx, dy: counts.dy)
                 }
@@ -912,6 +976,86 @@ public final class StreamLayerView: NSView {
             window?.acceptsMouseMovedEvents = saved
             savedAcceptsMouseMoved = nil
         }
+    }
+
+    /// Opts the view into the trackpad's touches (`allowedTouchTypes` gains `.indirect`), or back
+    /// out. Out lifts every finger still on the host's pad, unless the pad is gone (core lifted
+    /// it). AppKit latches a touch sequence to the view under the pointer, parked mid-view.
+    private func setTrackpadContacts(_ on: Bool) {
+        if on, touchTypesBeforeContacts == nil {
+            touchTypesBeforeContacts = allowedTouchTypes
+            allowedTouchTypes.insert(.indirect)
+        } else if !on, let before = touchTypesBeforeContacts {
+            allowedTouchTypes = before
+            touchTypesBeforeContacts = nil
+            if !trackpadIDs.isEmpty, connection?.hostPresentsTouchpad == true {
+                sendTrackpad([], at: ProcessInfo.processInfo.systemUptime)
+            }
+            trackpadIDs.removeAll()
+            trackpadGate = TrackpadContactGate()
+        }
+    }
+
+    public override func touchesBegan(with event: NSEvent) { forwardTrackpad(event) }
+    public override func touchesMoved(with event: NSEvent) { forwardTrackpad(event) }
+    public override func touchesEnded(with event: NSEvent) { forwardTrackpad(event) }
+    public override func touchesCancelled(with event: NSEvent) { forwardTrackpad(event) }
+
+    /// Every finger on a trackpad now → the host touchpad's contacts. A resting thumb is not one,
+    /// nor a touch from a device not shaped like a trackpad; an event with neither, after none,
+    /// sends nothing. Past two fingers core hands the gesture back, and macOS's gestures and the
+    /// motion and scroll paths carry it until every finger lifts. Clicks stay mouse buttons.
+    private func forwardTrackpad(_ event: NSEvent) {
+        guard touchTypesBeforeContacts != nil else { return }
+        let hadFingers = !trackpadIDs.isEmpty
+        var ids: [NSObject: UInt64] = [:]
+        var contacts: [PunktfunkSurfaceTouch] = []
+        for touch in event.touches(matching: .touching, in: self)
+        where TouchpadContacts.isTrackpad(touch.deviceSize) {
+            guard let key = touch.identity as? NSObject else { continue }
+            let id: UInt64
+            if let known = trackpadIDs[key] {
+                id = known
+            } else {
+                lastTrackpadID &+= 1
+                id = lastTrackpadID
+            }
+            ids[key] = id
+            contacts.append(TouchpadContacts.touch(id: id, normalized: touch.normalizedPosition))
+            let ppi = TouchpadContacts.trackpadPointsPerInch
+            trackpadDmm = (
+                TouchpadContacts.dmm(touch.deviceSize.width, pointsPerInch: ppi),
+                TouchpadContacts.dmm(touch.deviceSize.height, pointsPerInch: ppi))
+        }
+        trackpadIDs = ids
+        guard hadFingers || !contacts.isEmpty else { return }
+        sendTrackpad(contacts, at: event.timestamp)
+    }
+
+    /// The Mac clicks on its own taps, so core takes every tap back from the host. A refused call
+    /// opts the view out: the motion and scroll paths carry the trackpad until capture or the
+    /// inversion decides.
+    private func sendTrackpad(_ contacts: [PunktfunkSurfaceTouch], at time: TimeInterval) {
+        let answer = connection?.touchpadSurface(
+            contacts, maxContacts: 2, keep: false, retractTaps: true,
+            widthDmm: trackpadDmm.width, heightDmm: trackpadDmm.height,
+            timeUs: TouchpadContacts.micros(time))
+        trackpadGate.noteSurface(answer, fingers: contacts.count)
+        if trackpadGate.refused {
+            trackpadIDs.removeAll() // core takes nothing now, a lift included
+            setTrackpadContacts(false)
+        }
+    }
+
+    /// `event` over one of the further screens' windows, as a pixel of that screen's picture.
+    /// nil over any other window, and with no further screens.
+    private func furtherPoint(of event: NSEvent)
+        -> (screen: UInt8, x: Int32, y: Int32, width: UInt32, height: UInt32)?
+    {
+        guard let screenWindows else { return nil }
+        let onScreen = event.window.map { $0.convertPoint(toScreen: event.locationInWindow) }
+            ?? event.locationInWindow
+        return screenWindows.picturePoint(atScreen: onScreen)
     }
 
     /// One host-pixel point on the negotiated output, with the surface dimensions the host
@@ -1068,13 +1212,10 @@ public final class StreamLayerView: NSView {
             reconcileCursorRender() // initial render mode (a capture-model start composites)
         }
 
-        // Presenter choice + lifecycle live in SessionPresenter (shared with iOS/tvOS): stage-2
-        // (explicit VTDecompressionSession decode + a CAMetalLayer/display-link present) by
-        // default, the stage-1 pump as the Metal-missing / DEBUG fallback. The link comes from
-        // NSView.displayLink so it tracks the display this view is on.
-        // Intercept the pump's coded-dims callback: re-fit the metal sublayer to the real content
-        // aspect (main thread) BEFORE forwarding to the owner's overlay END-signal. Fires only on a
-        // size CHANGE (first frame + each resolved resize), so this is rare, not per-frame.
+        // Presenter choice + lifecycle live in SessionPresenter (shared with iOS/tvOS); its link
+        // comes from NSView.displayLink, so it tracks this view's display. The coded-dims callback
+        // re-fits the metal sublayer to the real content aspect (main thread) BEFORE forwarding to
+        // the owner's overlay END-signal; it fires only on a size CHANGE, not per frame.
         let overlayDecodedSize = onDecodedSize
         presenter.start(
             connection: connection,
@@ -1097,7 +1238,9 @@ public final class StreamLayerView: NSView {
             renderScale: connection.settings.renderScale,
             maxDimension: RenderScale.maxDimension(codec: connection.settings.codec))
         follower.onResizeTarget = onResizeTarget // resize overlay START signal (instant, on the follower)
+        follower.sizeMM = { [weak self] w, h in self?.pictureSizeMM(mode: (w, h)) ?? PictureMM() }
         matchFollower = follower
+        followed = NSScreen.main.map { FollowedScreen($0) } // where the connect read Native
         layoutPresenter()
         if connection.showsScreens { startScreenWindows(connection) }
         requestAutoCapture() // entering a session is the deliberate "capture me" moment
@@ -1132,6 +1275,13 @@ public final class StreamLayerView: NSView {
         presenter.setDirectPossible(possible)
     }
 
+    /// Tell the presenter whether the window is in front: it shows on a screen and its app is
+    /// the active one. With no window it is not.
+    private func pushWindowVisible(appActive: Bool = NSApp.isActive) {
+        let shows = window?.occlusionState.contains(.visible) ?? false
+        presenter.setWindowVisible(shows && appActive)
+    }
+
     /// Aspect-fit the stage-2 metal sublayer to the view; refresh contentsScale on a
     /// retina↔non-retina move (see SessionPresenter.layout). Also feeds the Match-window follower
     /// the view's size in panel pixels, so a resize / retina move follows, and the presenter
@@ -1160,6 +1310,58 @@ public final class StreamLayerView: NSView {
         if captured, desktopMouse, cursorChannelActive {
             window?.invalidateCursorRects(for: self)
         }
+    }
+
+    /// The window's screen or its mode changed: queue `followScreen`, or drop a queued one when
+    /// the window is back on what the session follows. A display that went away may only be
+    /// changing its mode, so nothing is asked until `NativeDisplay.lossHold` after it left.
+    /// Otherwise 1 s, which also keeps two asks past the 500 ms the host refuses a second in.
+    private func noteScreen() {
+        screenModeWork?.cancel()
+        screenModeWork = nil
+        guard let followed, let screen = window?.screen else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if NSScreen.screens.contains(where: { $0.displayID == followed.display }) {
+            screenLostAt = nil
+        } else if screenLostAt == nil {
+            screenLostAt = now
+        }
+        guard FollowedScreen(screen).panel != followed.panel else { return }
+        let held = screenLostAt.map { $0 + NativeDisplay.lossHold - now } ?? 0
+        let work = DispatchWorkItem { [weak self] in self?.followScreen() }
+        screenModeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(1, held), execute: work)
+    }
+
+    /// The size a picture of `mode` has on this window's screen, over the window as it is now,
+    /// with that screen as its monitor. `(0, 0)` is unknown.
+    private func pictureSizeMM(mode: (width: UInt32, height: UInt32)) -> PictureMM {
+        guard let window, let screen = window.screen, let connection else { return PictureMM() }
+        return screen.pictureSizeMM(
+            mode: mode, fit: VideoFit(name: connection.settings.videoFit),
+            fullscreen: window.styleMask.contains(.fullScreen), window: window)
+    }
+
+    /// A session that runs its old screen's Native takes the new screen's, at that screen's
+    /// exact rate (`EffectiveSettings.followedMode`), with the size its picture has there.
+    /// Match window follows the window itself, and an All monitors session lays its other
+    /// screens out from this mode: neither follows.
+    private func followScreen() {
+        guard let connection, let from = followed, let screen = window?.screen,
+              !connection.settings.matchWindow, !connection.showsScreens else { return }
+        let to = FollowedScreen(screen)
+        followed = to
+        screenLostAt = nil
+        let settings = connection.settings
+        let live = connection.currentMode()
+        guard let mode = settings.followedMode(
+            from: from.native, to: to.native, live: (live.width, live.height, live.refreshHz))
+        else { return }
+        connection.requestMode(
+            width: mode.width, height: mode.height, refreshHz: mode.hz,
+            view: settings.streamView(native: to.native, mode: mode),
+            exactMilliHz: settings.streamRefreshMilliHz(nativeMilliHz: screen.refreshMilliHz),
+            sizeMM: pictureSizeMM(mode: (mode.width, mode.height)))
     }
 
     /// A variable-refresh screen reports a range of valid frame intervals; a fixed screen's
@@ -1213,11 +1415,12 @@ public final class StreamLayerView: NSView {
         screenWindows = nil
         presenter.stop()
         matchFollower = nil
+        screenModeWork?.cancel()
+        (screenModeWork, followed, screenLostAt) = (nil, nil, nil)
         lastDecodedContentSize = nil // the next session re-derives it from its first frame
         connection = nil
-        // Cursor-channel state is per-session: without this reset a next session against a
-        // host WITHOUT the cap would wear this session's stale shapes (`cursorChannelActive`
-        // stayed latched true across sessions).
+        // Cursor-channel state is per-session: a next session against a host WITHOUT the cap
+        // must not wear this session's shapes or inherit `cursorChannelActive`.
         cursorChannelActive = false
         cursorState = nil
         hostCursors.removeAll()

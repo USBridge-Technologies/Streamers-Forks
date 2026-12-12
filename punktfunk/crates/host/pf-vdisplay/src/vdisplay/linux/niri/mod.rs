@@ -5,18 +5,18 @@
 //! (`design/niri-support.md`). [`ipc::probe`] tells it from stock niri without side effects, and
 //! stock niri gets [`NoVirtualOutputs`], which names biri.
 //!
-//! Outputs are `PF-<slot>` for a device with a slot, else `PF-<pid>-<n>` from Hyprland's counter
-//! ([`crate::hyprland::head_name`]). Every one is journaled for the next host; a counter-named
-//! leftover of a dead host is also recognisable by its pid, and [`reclaim_leftovers_once`]
-//! removes it.
+//! Outputs are `PF-<slot>`, `PF-0` for a device with no slot, or `PF-<pid>-<n>` from Hyprland's
+//! counter while that name is taken ([`head_name`]). Every one is journaled for the next host; a
+//! counter-named leftover of a dead host is also recognisable by its pid, and
+//! [`reclaim_leftovers_once`] removes it.
 
 pub(crate) mod cast;
 pub(crate) mod desktop;
 mod events;
 pub(crate) mod ipc;
 
-use super::{Mode, SessionCastParts, VirtualDisplay, VirtualOutput};
-use crate::hyprland::{head_name, is_managed_output};
+use super::{SessionCast, VirtualDisplay, VirtualOutput};
+use crate::output_name::{head_name, is_managed_output};
 use crate::topology_journal::{self as journal, Undo};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -46,8 +46,8 @@ impl std::error::Error for NoVirtualOutputs {}
 impl NoVirtualOutputs {
     /// The sentence the client shows.
     pub fn user_message(&self) -> &'static str {
-        "The host's niri can't create a display for this stream. Its owner can install biri; the \
-         web console shows how."
+        "The host's niri desktop can't create a virtual display for this stream. The host's owner \
+         can install biri to fix it. The web console shows how."
     }
 }
 
@@ -99,6 +99,9 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
                     .unwrap_or(1.0),
                 primary: focused.as_deref() == Some(o.name.as_str()),
                 enabled: logical.is_some(),
+                extent: (logical.as_ref())
+                    .filter(|l| l.width > 0 && l.height > 0)
+                    .map(|l| (l.width as i32, l.height as i32)),
                 managed: is_managed_output(&o.name),
                 connector: o.name,
             }
@@ -121,6 +124,7 @@ pub(crate) fn stream_existing_output(
         // Not a portal: niri honours the cursor mode it was asked for.
         cursor_mode: None,
         keepalive,
+        deferred: None,
     })
 }
 
@@ -167,21 +171,22 @@ fn reclaim_leftovers_once() {
     });
 }
 
-/// Poll until `name` reports a mode, then return it as `(width, height, millihertz)`.
-fn wait_for_mode(name: &str) -> Result<(u32, u32, u32)> {
+/// Poll until `name` reports a mode at `mhz`, then return it as `(width, height,
+/// millihertz)`. At the deadline a listed output is streamed at the mode it has.
+fn wait_for_mode(name: &str, mhz: u32) -> Result<(u32, u32, u32)> {
     let deadline = Instant::now() + MODE_WAIT;
     loop {
         let found = ipc::outputs()?
             .into_iter()
             .find(|o| o.name == name)
             .and_then(|o| o.mode().map(|m| (m.width, m.height, m.refresh_rate)));
-        if let Some(mode) = found {
-            return Ok(mode);
+        match found {
+            Some(mode) if mode.2 == mhz || Instant::now() >= deadline => return Ok(mode),
+            None if Instant::now() >= deadline => {
+                bail!("niri created {name} but it reported no mode within {MODE_WAIT:?}")
+            }
+            _ => thread::sleep(Duration::from_millis(25)),
         }
-        if Instant::now() >= deadline {
-            bail!("niri created {name} but it reported no mode within {MODE_WAIT:?}");
-        }
-        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -251,7 +256,7 @@ pub struct NiriDisplay {
     /// create that never reached the pool left.
     pending_undo: Vec<u64>,
     /// The output the last `create` or recast used: the next `create` carries its workspace
-    /// over, and `apply_position` places it.
+    /// over.
     prev_output: Option<String>,
 }
 
@@ -277,14 +282,32 @@ impl NiriDisplay {
     }
 }
 
+/// The scale niri shows `name` at. `None` when niri lists no such output, or lists it off.
+fn shown_scale(name: &str) -> Option<f64> {
+    let outputs = ipc::outputs().unwrap_or_default();
+    let ours = outputs.into_iter().find(|o| o.name == name);
+    ours.and_then(|o| o.logical).map(|l| l.scale)
+}
+
 impl VirtualDisplay for NiriDisplay {
-    fn name(&self) -> &'static str {
-        "niri"
+    fn kind(&self) -> crate::DisplayKind {
+        crate::DisplayKind::Own(crate::Compositor::Niri)
     }
 
     /// Every head niri lists: what the journal reads back after an `EnableHeads` undo.
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         list_monitors()
+    }
+
+    fn disable_head(&mut self, name: &str) -> Result<()> {
+        desktop::disable_head(name)
+    }
+
+    fn scale_heads(&mut self, scales: &[(String, f64)]) -> Result<()> {
+        for (name, scale) in scales {
+            desktop::apply_scale(name, *scale);
+        }
+        Ok(())
     }
 
     /// The pointer is always niri's own, painted into the frames: direct capture has no cursor
@@ -301,6 +324,10 @@ impl VirtualDisplay for NiriDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
     }
 
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
@@ -332,9 +359,9 @@ impl VirtualDisplay for NiriDisplay {
     }
 
     /// A second cast of the owner's output; the owner's keeps running.
-    fn join_cast(&mut self, name: &str, _node_id: u32) -> Result<Option<SessionCastParts>> {
+    fn join_cast(&mut self, name: &str, _node_id: u32) -> Result<Option<SessionCast>> {
         let (node_id, keepalive) = cast::start(name, false)?;
-        Ok(Some((node_id, None, keepalive)))
+        Ok(Some(SessionCast::Live((node_id, None, keepalive))))
     }
 
     /// A keep-alive reconnect recasts the kept output by name, for the device that owns it.
@@ -346,30 +373,31 @@ impl VirtualDisplay for NiriDisplay {
         self.handoff_cast = enabled;
     }
 
-    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCastParts>> {
+    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCast>> {
         if let Some(pending) = self.pending_cast.take() {
             if pending.name == name {
-                return Ok(Some((pending.node_id, None, pending.keepalive)));
+                let parts = (pending.node_id, None, pending.keepalive);
+                return Ok(Some(SessionCast::Live(parts)));
             }
         }
         let (node_id, keepalive) = cast::start(name, false)?;
         // A recast output is the workspace source for the next `create`, as on Hyprland.
         self.prev_output = Some(name.to_string());
-        Ok(Some((node_id, None, keepalive)))
+        Ok(Some(SessionCast::Live((node_id, None, keepalive))))
     }
 
-    /// Where the console's arrangement puts this output, in niri's logical space.
-    fn apply_position(&mut self, x: i32, y: i32) {
-        let Some(name) = self.prev_output.as_deref() else {
-            return;
-        };
-        let at = json!({ "Position": { "position": { "Specific": { "x": x, "y": y } } } });
-        if let Err(e) = ipc::output_action(name, at) {
-            tracing::warn!(output = %name, x, y, error = %format!("{e:#}"), "niri: output not positioned");
+    /// One output at a time, in niri's logical space: niri moves an output that would overlap.
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        for (name, x, y) in moves {
+            let at = json!({ "Position": { "position": { "Specific": { "x": x, "y": y } } } });
+            ipc::output_action(name, at)
+                .with_context(|| format!("move output {name} to {x},{y}"))?;
         }
+        Ok(())
     }
 
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
+        let mode = screen.mode();
         probe()?;
         reclaim_leftovers_once();
         self.last_slot = crate::identity::resolve_slot(
@@ -382,7 +410,7 @@ impl VirtualDisplay for NiriDisplay {
         self.pending_cast = None;
         let name = head_name(self.last_slot, listed);
         let seq = journal::push(
-            "niri",
+            crate::Compositor::Niri.id(),
             Undo::RemoveOutput {
                 name: name.clone(),
                 instance: ipc::instance(),
@@ -400,7 +428,7 @@ impl VirtualDisplay for NiriDisplay {
             // niri named it otherwise: the journal and the guard follow the name it lists.
             journal::done(output.seq);
             output.seq = journal::push(
-                "niri",
+                crate::Compositor::Niri.id(),
                 Undo::RemoveOutput {
                     name: made.clone(),
                     instance: ipc::instance(),
@@ -409,7 +437,20 @@ impl VirtualDisplay for NiriDisplay {
             output.name = made.clone();
         }
         let name = made;
-        let (width, height, mhz) = wait_for_mode(&name)?;
+        // The create takes whole hertz and niri keeps an output's last custom mode by name,
+        // so every create states its mode again, to the millihertz.
+        let exact = desktop::custom_mode_action(mode.width, mode.height, mode.millihz());
+        let asked = match ipc::output_action(&name, exact) {
+            Ok(()) => mode.millihz(),
+            Err(e) => {
+                tracing::warn!(
+                    output = %name, error = %format!("{e:#}"),
+                    "niri: exact mode not applied — the output keeps whole hertz"
+                );
+                mode.refresh_hz.saturating_mul(1000)
+            }
+        };
+        let (width, height, mhz) = wait_for_mode(&name, asked)?;
         if (width, height) != (mode.width, mode.height) {
             tracing::warn!(
                 output = %name, want = %format!("{}x{}", mode.width, mode.height),
@@ -417,10 +458,8 @@ impl VirtualDisplay for NiriDisplay {
                 "niri: the virtual output came up at another size — streaming what it has"
             );
         }
-        if let Some(scale) = crate::policy::prefs()
-            .get()
-            .scale_for(crate::policy::fp_hex(self.client_fp).as_deref())
-        {
+        let live = crate::screen::Live::new((width, height), shown_scale(&name));
+        if let Some(scale) = screen.scale(&live) {
             desktop::apply_scale(&name, scale);
         }
         focus_output(&name);
@@ -452,6 +491,7 @@ impl VirtualDisplay for NiriDisplay {
         };
         let mut out =
             VirtualOutput::owned(node_id, Some((width, height, mode.refresh_hz)), keepalive);
+        out.refresh_mhz = Some(mhz);
         // Extend topology: input and direct capture find the output by its `wl_output` name.
         out.output_name = Some(name);
         Ok(out)

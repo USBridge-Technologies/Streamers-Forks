@@ -48,7 +48,7 @@ restart*.
 | Display refresh multiple (Linux, Windows) | `PUNKTFUNK_VDISPLAY_HZ_MULT` | 0–4 × | `0` | next session |
 | Extra resolutions (Windows) | `PUNKTFUNK_VDISPLAY_RESOLUTIONS` | comma list | `3840x2160`, `3440x1440`, `2560x1600`, `2560x1440`, `2560x1080`, `1920x1200`, `1920x1080`, `1680x1050`, `1600x900`, `1440x900`, `1366x768`, `1280x800`, `1280x720` | next session |
 | Cursor capture (Linux) | `PUNKTFUNK_PORTAL_CURSOR_MODE` | `auto` · `embedded` · `metadata` · `hidden` | `auto` | next session |
-| Vulkan encoding (Linux) | `PUNKTFUNK_VULKAN_ENCODE` | `on` · `off` | `off` | next session |
+| Vulkan encoding (Linux) | `PUNKTFUNK_VULKAN_ENCODE` | `on` · `off` | `on` | next session |
 | Direct capture (Linux) | `PUNKTFUNK_DIRECT_CAPTURE` | `on` · `off` | `on` | next session |
 | On-demand capture (Linux) | `PUNKTFUNK_LAZY_CAPTURE` | `on` · `off` | `on` | next session |
 | KWin capture pacing (Linux) | `PUNKTFUNK_KWIN_PACED` | `on` · `off` | `off` | next session |
@@ -62,8 +62,8 @@ restart*.
 | Voice chat apps (Linux, Windows) | `PUNKTFUNK_AUDIO_VOICE_APPS` | comma list | — | next session |
 | Controller speaker (Linux, Windows) | `PUNKTFUNK_PAD_AUDIO` | `on` · `off` | `on` | next session |
 | Audio redundancy | `PUNKTFUNK_AUDIO_REDUNDANCY` | `auto` · `on` · `off` | `auto` | next session |
-| Default gamepad (Linux, Windows) | `PUNKTFUNK_GAMEPAD` | `auto` · `xbox360` · `xboxone` · `xboxelite` · `dualsense` · `dualsenseedge` · `dualshock4` · `steamdeck` · `steamcontroller` · `steamcontroller2` · `steamcontroller2puck` · `switchpro` · `joyconpair` · `switch2pro` · `switch2gamecube` · `8bitdoultimate2` · `8bitdopro2` · `8bitdopro3` · `horipadsteam` | `auto` | next session |
-| Pen input (Linux, Windows) | `PUNKTFUNK_PEN` | `on` · `off` | `on` | next session |
+| Default controller (Linux, Windows) | `PUNKTFUNK_GAMEPAD` | `auto` · `xbox360` · `xboxone` · `xboxelite` · `dualsense` · `dualsenseedge` · `dualshock4` · `steamdeck` · `steamcontroller` · `steamcontroller2` · `steamcontroller2puck` · `switchpro` · `joyconpair` · `switch2pro` · `switch2gamecube` · `8bitdoultimate2` · `8bitdopro2` · `8bitdopro3` · `horipadsteam` | `auto` | next session |
+| Pen input | `PUNKTFUNK_PEN` | `on` · `off` | `on` | next session |
 | Steam USB gadget (Linux) | `PUNKTFUNK_STEAM_GADGET` | `auto` · `on` · `off` | `auto` | next session |
 | DualSense over USB/IP (Linux) | `PUNKTFUNK_DUALSENSE_USBIP` | `on` · `off` | `off` | next session |
 | Game Mode HDR (Linux) | `PUNKTFUNK_GAMESCOPE_HDR` | `on` · `off` | `on` | next session |
@@ -74,10 +74,12 @@ restart*.
 | Startup splash (Linux) | `PUNKTFUNK_GAMESCOPE_SPLASH` | `on` · `off` | `on` | next session |
 | Per-session isolation (Linux) | `PUNKTFUNK_GAMESCOPE_ISOLATE` | `on` · `off` | `on` | next session |
 | Grab the cursor (Linux) | `PUNKTFUNK_GAMESCOPE_GRAB_CURSOR` | `on` · `off` | `off` | next session |
-| Bind patched gamescope (Linux) | `PUNKTFUNK_GAMESCOPE_BIND` | `auto` · `on` · `off` | `auto` | next session |
+| Use Punktfunk's gamescope (Linux) | `PUNKTFUNK_GAMESCOPE_BIND` | `auto` · `on` · `off` | `auto` | next session |
 | Follow mode switches (Linux) | `PUNKTFUNK_SESSION_WATCH` | `auto` · `on` · `off` | `auto` | next session |
 | Local discovery | `PUNKTFUNK_MDNS` | `on` · `off` | `on` | after a restart |
+| IPv6 | `PUNKTFUNK_IPV6` | `on` · `off` | `off` | after a restart |
 | Disconnect timeout | `PUNKTFUNK_IDLE_TIMEOUT_MS` | 1000–120000 ms | `8000` | after a restart |
+| Seat limit (Linux, Windows) | `PUNKTFUNK_SEAT_LIMIT` | 1–8 seats | `6` | after a restart |
 | Seats kept warm (Linux, Windows) | `PUNKTFUNK_STEAM_PREWARM` | 0–8 seats | `1` | after a restart |
 | Stop idle seats (Linux, Windows) | `PUNKTFUNK_SEAT_IDLE_STOP_MIN` | 0–1440 min | `240` | after a restart |
 | Seat game exit (Linux, Windows) | `PUNKTFUNK_SEAT_END_ON_GAME_EXIT` | `on` · `off` | `on` | next session |
@@ -89,7 +91,7 @@ restart*.
 | Tray autostart (Linux, Windows) | `PUNKTFUNK_TRAY_AUTOSTART` | `on` · `off` | `on` | at once |
 
 The table shows the Linux values. On Windows, **Encoder** takes `auto` · `nvenc` · `amf` · `qsv` ·
-`mf`, and **Default gamepad** takes `auto` · `xbox360` · `xboxone` · `xboxelite` · `dualsense` ·
+`mf`, and **Default controller** takes `auto` · `xbox360` · `xboxone` · `xboxelite` · `dualsense` ·
 `dualsenseedge` · `dualshock4` · `steamdeck` · `steamcontroller2` · `switchpro` · `joyconpair` ·
 `8bitdoultimate2` · `8bitdopro2` · `8bitdopro3` · `horipadsteam`. Older names still work:
 `PUNKTFUNK_GS_ENCRYPT`, `PUNKTFUNK_GS_ADAPT`, `PUNKTFUNK_HOST_AUDIO=1` (**Where audio plays** =
@@ -101,13 +103,14 @@ The table shows the Linux values. On Windows, **Encoder** takes `auto` · `nvenc
 |---|---|
 | **GameStream encryption** | **Offer** offers video, audio and control encryption and lets Moonlight choose; **Video only** encrypts video; `off` offers none; **Require** refuses a client that can't encrypt. |
 | **ChaCha20 cipher** | Used only by clients without AES hardware that ask for it (older ARM TVs); the rest stay on AES-GCM. Both are full strength. |
+| **Seat limit** | The most seats the host holds. On Windows a higher limit leaves fewer displays for devices that stream your own desktop: [How many seats](/docs/profiles#how-many-seats). |
 | **Encoder** | `software` is Linux-only, and `auto` never picks it. How `auto` chooses: [Support matrix](/docs/support-matrix#how-the-host-picks-a-backend). |
 | **Full color 4:4:4** | A host-side allow; each client's **Full chroma** setting asks for it. Native clients only — Moonlight stays 4:2:0. |
 | **Game frame limit** | gamescope only. Games also see the display as that many Hz; the stream still runs at the client's rate. |
 | **Display refresh multiple** | Runs the virtual display at a multiple of the stream rate, so a frame that just misses the desktop's next paint still shows. The stream stays at its own rate. `0` lets the host pick: 2× on Windows for streams up to 500 Hz, otherwise off. `1` turns it off. A game with V-Sync on renders at the display's rate unless something caps it. |
 | **Cursor capture** | A troubleshooting knob: which cursor mode the host asks the screen-cast portal for. `auto` settles on one the portal offers. |
-| **Vulkan encoding** | AMD and Intel: HEVC and AV1 through Vulkan Video, which recovers from loss without a full keyframe. Off uses VAAPI. |
-| **Direct capture** | wlroots, Hyprland and niri: capture the output directly instead of through the screen cast, on GPU sessions. A failure falls back to the screen cast. Umbriel has no screen cast, so it can't stream with this off. |
+| **Vulkan encoding** | AMD: HEVC and AV1 through Vulkan Video. Intel: AV1 only, since its HEVC encodes in half the time through VAAPI. Off uses VAAPI, which has no AV1. |
+| **Direct capture** | wlroots, Hyprland and niri: capture the output directly instead of through the screen cast, on GPU sessions. A failure falls back to the screen cast. Umbriel and mango have no screen cast, so they can't stream with this off. |
 | **On-demand capture** | GNOME 49+: the virtual monitor paints once per streamed frame instead of on a timer. |
 | **KWin capture pacing** | KWin 6.7+: keep KWin's own recording throttle. |
 | **PyroWave quality** | The most bits per pixel a [PyroWave](/docs/pyrowave) session uses when the client sends no quality of its own; a client's **PyroWave quality** takes its place. With the client's bitrate on **Automatic** the session adapts between 0.5 and this value; a fixed client bitrate runs at it. |
@@ -136,13 +139,13 @@ Desktop) and rewrites them on every connect.
 
 | Variable | Values | What it does |
 |---|---|---|
-| `PUNKTFUNK_COMPOSITOR` | `kwin` · `mutter` · `gamescope` · `wlroots` · `hyprland` · `niri` · `umbriel` (also `kde`, `plasma`, `gnome`, `sway`, `wlr`, `river`, `hypr`, `biri`) | Pins the virtual-display backend and turns session following off, so a Game Mode ↔ Desktop switch ends the stream. For single-purpose appliances only. |
+| `PUNKTFUNK_COMPOSITOR` | `kwin` · `mutter` · `gamescope` · `wlroots` · `hyprland` · `niri` · `umbriel` · `mango` (also `kde`, `plasma`, `gnome`, `sway`, `wlr`, `river`, `hypr`, `biri`, `mangowm`, `mangowc`) | Pins the virtual-display backend and turns session following off, so a Game Mode ↔ Desktop switch ends the stream. For single-purpose appliances only. |
 | `PUNKTFUNK_INPUT_BACKEND` | `libei` · `kwin` · `gamescope` · `wlr` · `wlr-layout` (Umbriel) | Pins input injection. Detected with the compositor; an unknown value is ignored. |
 | `PUNKTFUNK_VIDEO_SOURCE` | `virtual` (default) · `portal` | Moonlight sessions only: `portal` streams an existing monitor, which the GNOME 50+ HDR mirror needs — see [HDR](/docs/hdr#linux--gnome). |
 | `PUNKTFUNK_CAPTURE_MONITOR` | connector name, e.g. `DP-2`; on Windows the display name, e.g. `\\.\DISPLAY1` | Linux and Windows: stream this physical monitor instead of a virtual display, overriding the console. On Linux, `punktfunk-host list-monitors` lists the names; one that matches nothing fails the session. See [Stream a real monitor](/docs/stream-a-monitor). |
 | `PUNKTFUNK_MONITOR_LINGER_MS` | ms | Keep a client's virtual display this long after it disconnects. Unset, the display is removed at once. **After a device disconnects** in [Virtual displays](/docs/virtual-displays#keep-alive) supersedes it. |
 | `PUNKTFUNK_ZEROCOPY` | `1` · `0` | Linux: zero-copy capture to encode, on by default with a CPU fallback. `0` forces the CPU path; `1` turns a failed zero-copy setup into an error. |
-| `PUNKTFUNK_RENDER_NODE` | path, e.g. `/dev/dri/renderD129` | Linux: the GPU to capture and encode on (default `/dev/dri/renderD128`). A GPU picked under **Host → GPUs** wins. |
+| `PUNKTFUNK_RENDER_NODE` | path, e.g. `/dev/dri/renderD129` | Linux: the GPU to capture and encode on, and the one a gamescope the host starts renders on (default: the GPU the computer boots its display on, unless it is NVIDIA's; else `/dev/dri/renderD128`). A GPU picked under **Host → GPUs** wins. |
 | `PUNKTFUNK_RENDER_ADAPTER` | name substring, e.g. `4090` | The GPU to encode on, by adapter name. A GPU picked under **Host → GPUs** wins. |
 | `PUNKTFUNK_VAAPI_LOW_POWER` | `0` | Intel on Linux: skip the low-power (VDEnc) encoder. Unset uses it wherever it exists and does bitrate control. |
 
@@ -263,6 +266,7 @@ can't carry them stays at standard size. Native protocol only.
 | `PUNKTFUNK_MGMT_BIND` | `IP:PORT` (default `0.0.0.0:47990`) | Where the management API listens; `--mgmt-bind` overrides it. `127.0.0.1:47990` keeps it off the LAN (paired clients then can't browse your library); another port lets it share the machine with Sunshine or Apollo. The console, plugin runner and tray follow the port through the `mgmt-endpoint` file. See [another streaming host is installed](/docs/troubleshooting-connect#another-streaming-host-sunshine-apollo--is-installed). |
 | `PUNKTFUNK_UI_BIND` | address (default `0.0.0.0`) | Where the web console listens: `0.0.0.0` for your network, `127.0.0.1` for this machine, or one address such as a VPN interface. It never answers the internet. The installers ask; on NixOS use `services.punktfunk.web.bind`. |
 | `PUNKTFUNK_UI_PLUGIN_PORT` | port (default console port + 1) | The separate origin plugin pages load from. If the console log says it couldn't open, point it at a free port. |
+| `PUNKTFUNK_UI_SIGNIN_LOG` | `0` | Turns off the console's sign-in log. Without it the console writes a line for each sign-in and each wrong password, with the address it came from. |
 | `PUNKTFUNK_CONFIG_DIR` | path | The config directory (default `~/.config/punktfunk`, `%ProgramData%\punktfunk` on Windows): pairing state, certificates, `apps.json`. The desktop clients read the same name for their own files — see [Client-side](#client-side-native-clients). |
 | `PUNKTFUNK_PLUGIN_SANDBOX` | `off` | Runs [plugins](/docs/plugins) without their sandboxes, with your account's access — only for a kernel that refuses unprivileged user namespaces. The runner doesn't read `host.env`: set it with `systemctl --user edit punktfunk-scripting` as `Environment=PUNKTFUNK_PLUGIN_SANDBOX=off`. |
 | `PUNKTFUNK_LIBRARY_ART_ROOTS` | directories, separated like `PATH` | Where the host may read local game art. Replaces the defaults (your home plus the system icon and Flatpak directories on Linux; `C:\Users` and your Steam and Playnite installs on Windows), so list every root. The host logs `dropped local art the proxy may not serve` when one is missing. |
@@ -276,7 +280,7 @@ can't carry them stays at standard size. Native protocol only.
 | `PUNKTFUNK_FRAME_DRIVEN` | `1` · `0` | Encode when a frame arrives instead of on a fixed tick, on by default. `0` restores the tick, which adds about half a frame of latency. |
 | `PUNKTFUNK_GSO` | `1` · `0` | UDP segmentation offload: several packets leave in one send call. On by default on every platform, and a session whose client reports sustained loss drops back to one packet per call for the rest of that session. `1` pins it on and disables that guard. `0` turns it off, which costs send CPU: every packet takes its own call, and past about 1 Gbps the host may not keep up. |
 | `PUNKTFUNK_DELIVERY` | `auto` · `wake` · `burst` · `capped` · `smooth` | How each frame's packets leave, for every session, over what the client asks. Unset, every frame is paced at the rate the link carries, which the client measures and both ends' ports bound. `wake` sends a small first group and a short gap on every frame; `burst` sends each frame at line rate; `capped` paces at about 0.8 Gbit/s whatever the link says; `smooth` spreads every frame at three times its bitrate, which costs a few milliseconds per frame. |
-| `PUNKTFUNK_ACKED_REFS` | `on` · `off` | While the link loses packets, each frame is encoded against one the client confirmed it received, so a lost frame is skipped rather than repaired. Unset, this turns on when the client reports loss and off ten seconds after the last; `on` keeps it on, `off` never uses it. Vulkan Video, VA-API, AMF and QSV. |
+| `PUNKTFUNK_ACKED_REFS` | `on` · `off` | While the link loses packets, each frame is encoded against one the client confirmed it received, so a lost frame is skipped rather than repaired. Unset, this turns on when the client reports loss and off ten seconds after the last; `on` keeps it on, `off` never uses it. NVENC (H.264 and HEVC), Vulkan Video, VA-API, AMF and QSV. |
 | `PUNKTFUNK_SPLIT_ENCODE` | `0` · `1` · `2` · `3` | NVENC split encode for very high pixel rates. Unset splits on its own from about 4K120; `1` forces a split, `2` and `3` force two or three ways, `0` never splits. |
 | `PUNKTFUNK_NVENC_CLOCK_BOOST` | `1` | Windows, NVIDIA: keeps the GPU at full clocks while a session is live. A stream alone leaves the card in its idle clocks, where each frame takes two to three times as long to encode. Off by default: it costs about 40 W on a high-end card for as long as someone is connected. |
 | `PUNKTFUNK_NVENC_SUBFRAME` | `0` · `1` | NVENC sub-frame readback for lower latency, on where the GPU supports it and the stream has more than one slice. `0` never, `1` on every multi-slice stream. |

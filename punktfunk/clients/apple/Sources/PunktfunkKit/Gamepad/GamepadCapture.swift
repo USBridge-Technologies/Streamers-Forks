@@ -5,10 +5,10 @@
 // Each forwarded controller gets a `Slot`: its GC handlers plus the wire state for its pad index.
 // A slot opens with GamepadArrival and closes with held state flushed, then GamepadRemove.
 //
-// The wire is incremental (one button/axis transition per event), so every valueChanged snapshots
-// the pad and sends the diff. Sticks are ±32767 with +y up, triggers 0...255. Touchpad contacts
-// (0...65535, +y down) and motion (DualSense units, converted in `Wire`) ride the rich-input
-// plane, which the host reads only for a DualSense or DualShock 4 pad.
+// The wire is incremental (one button/axis transition per event), so each burst of valueChanged
+// calls snapshots the pad once (`BurstFold`) and sends the diff. Sticks are ±32767 with +y up,
+// triggers 0...255. Touchpad contacts (0...65535, +y down) and motion (DualSense units,
+// converted in `GamepadWire`) ride the rich-input plane, which a host Xbox pad does not have.
 //
 // A controller cannot click local UI, so forwarding ignores the mouse-capture toggle. Deactivation,
 // a controller switch or stop releases every held control on the wire.
@@ -66,7 +66,7 @@ public final class GamepadCapture {
         var fingerActive: [Bool] = [false, false]
         /// A motion sample went out on this pad — `flush` then owes the wire a zero-gyro
         /// sample: the host holds motion as STATE and re-emits it, so a nonzero angular
-        /// velocity left behind reads as endless rotation (the gyro-sweep latch).
+        /// velocity left behind reads as endless rotation.
         var motionSent = false
         /// The last accel sent, re-used by the flush zero so "rotation stopped" doesn't
         /// also replace a plausible gravity vector with free-fall.
@@ -78,12 +78,19 @@ public final class GamepadCapture {
         var physical: UInt32 = 0
         /// System buttons a held shortcut keeps down on the host, outside `buttons`.
         var synthetic: UInt32 = 0
+        /// The element behind each wire grip on this pad (`GamepadCapture.grips`). A pad's
+        /// elements never change while it is connected.
+        let grips: [UInt32: String]
+        /// The face buttons, Share and the grips as `buttonMask` reads them (`GamepadCapture.named`).
+        let named: [(bit: UInt32, button: GCControllerButtonInput)]
         init(controller: GCController, pad: UInt32, pref: PunktfunkConnection.GamepadType,
              engine: Shortcuts.Engine) {
             self.controller = controller
             self.pad = pad
             self.pref = pref
             self.engine = engine
+            self.grips = GamepadCapture.grips(on: controller.physicalInputProfile)
+            self.named = controller.extendedGamepad.map(GamepadCapture.named(on:)) ?? []
         }
     }
 
@@ -112,12 +119,63 @@ public final class GamepadCapture {
         Array(Set(bits.compactMap { elements[$0] })).sorted()
     }
 
+    /// The element behind each wire grip, from the extra buttons a pad has. GameController names
+    /// them by place: bumpers (a Kishi's L4/R4), the back pair nearest the fingers (its M2/M1,
+    /// an Elite's P3/P1), then the far back pair (P4/P2). The first pair present is L4/R4, the
+    /// next L5/R5: SDL's Elite order, and a Kishi's printed labels.
+    static func grips(has: (String) -> Bool) -> [UInt32: String] {
+        guard #available(macOS 14.4, iOS 17.4, tvOS 17.4, *) else { return [:] }
+        typealias Name = GCButtonElementName
+        let pairs = [
+            (Name.leftBumper.rawValue, Name.rightBumper.rawValue),
+            (Name.backLeftButton(position: 0).rawValue, Name.backRightButton(position: 0).rawValue),
+            (Name.backLeftButton(position: 1).rawValue, Name.backRightButton(position: 1).rawValue),
+        ].filter { has($0.0) || has($0.1) }
+        let wire = [(GamepadWire.paddle2, GamepadWire.paddle1), (GamepadWire.paddle4, GamepadWire.paddle3)]
+        var out: [UInt32: String] = [:]
+        for ((left, right), (l, r)) in zip(pairs, wire) {
+            out[l] = left
+            out[r] = right
+        }
+        return out
+    }
+
+    static func grips(on profile: GCPhysicalInputProfile) -> [UInt32: String] {
+        grips { profile.buttons[$0] != nil }
+    }
+
+    /// The buttons a pad reads by element, each with its wire bit: the four face buttons by place
+    /// (`button(at:)`), the grips, and Share, the wire's misc1. Share is a button apart from View:
+    /// a pad that reports one physical button as both sends back + misc1.
+    ///
+    /// Looked up once per pad and kept. Reading `buttons` copies the profile's whole dictionary,
+    /// about 6 µs, and `buttonMask` runs on every report: five lookups there are a quarter of
+    /// the main thread at 8000 Hz.
+    static func named(on g: GCExtendedGamepad) -> [(bit: UInt32, button: GCControllerButtonInput)] {
+        let buttons = g.buttons
+        var names = grips { buttons[$0] != nil }
+        names[GamepadWire.misc1] = GCInputButtonShare
+        let faces: [(bit: UInt32, button: GCControllerButtonInput)] = faceRoles.map { bit, role in
+            (bit, g.button(at: role))
+        }
+        return faces + names.compactMap { bit, name in buttons[name].map { (bit, $0) } }
+    }
+
+    /// The wire's face bits by place.
+    private static let faceRoles: [(bit: UInt32, role: GamepadButtonRole)] = [
+        (GamepadWire.a, .a), (GamepadWire.b, .b), (GamepadWire.x, .x), (GamepadWire.y, .y),
+    ]
+
     /// The wire buttons a profile holds, the guide aside: what the Shortcuts page records.
-    public static func heldButtons(_ g: GCExtendedGamepad) -> UInt32 { buttonMask(g) }
+    public static func heldButtons(_ g: GCExtendedGamepad) -> UInt32 { buttonMask(g, named: named(on: g)) }
 
     /// The SF Symbol `controller` prints on the button for wire bit `bit`, or nil.
     public static func symbol(for bit: UInt32, on controller: GCController?) -> String? {
-        guard let profile = controller?.physicalInputProfile, let alias = elements[bit] else { return nil }
+        if let g = controller?.extendedGamepad, let role = faceRoles.first(where: { $0.bit == bit })?.role {
+            return g.button(at: role).sfSymbolsName
+        }
+        guard let profile = controller?.physicalInputProfile,
+              let alias = elements[bit] ?? grips(on: profile)[bit] else { return nil }
         if let dpad = profile.dpads[alias] {
             let arrows: [UInt32: GCControllerButtonInput] = [
                 GamepadWire.dpadUp: dpad.up, GamepadWire.dpadDown: dpad.down,
@@ -171,26 +229,24 @@ public final class GamepadCapture {
     /// The ring sector the left stick last resolved to — see `ringSector`.
     private var stickSector: Int?
 
-    /// Forward this device's controllers to the host at all (`Settings.gamepadForwarding`,
-    /// default true). Off is for a couch whose controller reaches the host another way — USB
-    /// passthrough such as VirtualHere, or a pad plugged into the host itself — where
-    /// forwarding as well would give the host two pads for one pair of hands.
+    /// Forward this device's controllers to the host at all
+    /// (`EffectiveSettings.gamepadForwarding`). Off is for a couch whose controller reaches the
+    /// host another way — USB passthrough such as VirtualHere, or a pad plugged into the host
+    /// itself — where forwarding as well would give the host two pads for one pair of hands.
     ///
-    /// Off still opens slots and tracks button state; it just sends nothing (see `wire`). That
-    /// is deliberate, not laziness: the escape chord is read off the same slots, and on tvOS it
-    /// is the ONLY controller way out of a stream — a session that silently lost its exit
-    /// because a forwarding preference was off would be a worse bug than the one this fixes.
+    /// Off still opens slots and tracks button state; it just sends nothing (see `wire`).
+    /// The escape chord is read off the same slots, and on tvOS it is the ONLY controller way
+    /// out of a stream, so a session with forwarding off would otherwise lose its exit.
     /// Unlike pf-client-core's slots, GameController claims nothing exclusive, so holding one
     /// open costs the host nothing and blocks no passthrough tool.
     public let forwarding: Bool
 
     /// The connection, or nil while forwarding is off — every wire send goes through this, so
-    /// "don't forward" is one fact in one place rather than a condition at twelve call sites.
+    /// "don't forward" is one fact in one place rather than a condition at every call site.
     private var wire: PunktfunkConnection? { forwarding ? connection : nil }
 
-    /// Forward the raw guide + share/QAM presses (`EffectiveSettings.systemButtonsForward`,
-    /// default true on Apple — where the OS shows its own overlay for them, that's the OS's
-    /// business; local mode exists for preset parity with the Gaming-Mode clients).
+    /// Forward the raw guide + share/QAM presses (`EffectiveSettings.systemButtonsForward`
+    /// decides; the `local` policy keeps them off the wire).
     public let systemForward: Bool
     /// The session's pad shortcuts (`EffectiveSettings.resolvedShortcuts`).
     private let shortcuts: Shortcuts
@@ -319,7 +375,7 @@ public final class GamepadCapture {
     }
 
     /// A one-shot synthetic tap of a system button on the host's pad (pf-client-core's
-    /// `GamepadService.tapButton`), on wire pad `pad` — by default the first forwarded slot's,
+    /// `GamepadService::tap_button`), on wire pad `pad` — by default the first forwarded slot's,
     /// pad 0 when none is open, which is best-effort (the host pad may not exist). The dial's
     /// and the shortcuts' route to the host's guide on a device whose OS keeps the physical Home
     /// press. `misc1` is the Quick Access action, pressed as that pad's host device reads it
@@ -452,15 +508,18 @@ public final class GamepadCapture {
     private func attach(_ slot: Slot) {
         let c = slot.controller
         guard let ext = c.extendedGamepad else { return }
-        ext.valueChangedHandler = { [weak self, weak slot] g, _ in
-            MainActor.assumeIsolated { if let self, let slot { self.sync(slot, g) } }
+        // Owned by the handler alone: detaching it drops a `sync` still queued.
+        let changes = BurstFold { [weak self, weak slot] in
+            if let self, let slot, let ext = slot.controller.extendedGamepad { self.sync(slot, ext) }
         }
+        ext.valueChangedHandler = { _, _ in MainActor.assumeIsolated { changes.call() } }
         // A button with a system gesture attached is the system's press, not the host's. While
         // forwarding, claim every element; restored to .enabled on close. Forwarding off, claim
         // only what the shortcuts read: on tvOS the exit hold is the only way out.
         let claimed = forwarding
             ? Array(c.physicalInputProfile.elements.values)
-            : Self.elements(for: slot.engine.buttons).compactMap { c.physicalInputProfile.elements[$0] }
+            : (Self.elements(for: slot.engine.buttons) + slot.engine.buttons.compactMap { slot.grips[$0] })
+                .compactMap { c.physicalInputProfile.elements[$0] }
         for element in claimed {
             element.preferredSystemGestureState = .disabled
         }
@@ -546,7 +605,7 @@ public final class GamepadCapture {
     private func sync(_ slot: Slot, _ g: GCExtendedGamepad) {
         guard live else { return }
         // The guide (Home/PS) comes from its own handler (`homeChanged`); it stays held here.
-        feed(slot, Self.buttonMask(g) | (slot.physical & GamepadWire.guide))
+        feed(slot, Self.buttonMask(g, named: slot.named) | (slot.physical & GamepadWire.guide))
         let newAxes = Self.axesOf(g)
         if ringOpen {
             // Adopt, don't send: the flush at open released everything.
@@ -723,7 +782,10 @@ public final class GamepadCapture {
         ]
     }
 
-    private static func buttonMask(_ g: GCExtendedGamepad) -> UInt32 {
+    /// The wire buttons `g` holds, the guide aside. `named` is `named(on: g)`.
+    private static func buttonMask(
+        _ g: GCExtendedGamepad, named: [(bit: UInt32, button: GCControllerButtonInput)]
+    ) -> UInt32 {
         var b: UInt32 = 0
         if g.dpad.up.isPressed { b |= GamepadWire.dpadUp }
         if g.dpad.down.isPressed { b |= GamepadWire.dpadDown }
@@ -731,23 +793,17 @@ public final class GamepadCapture {
         if g.dpad.right.isPressed { b |= GamepadWire.dpadRight }
         if g.buttonMenu.isPressed { b |= GamepadWire.start }
         if g.buttonOptions?.isPressed == true { b |= GamepadWire.back }
-        // The share/create/capture element is the wire's misc1 (the Rust client's
-        // `Button::Misc1`), a button apart from View above: the host reads it as its own
-        // control. A pad that reports one physical button as both sends back + misc1.
-        if g.buttons[GCInputButtonShare]?.isPressed == true { b |= GamepadWire.misc1 }
         if g.leftThumbstickButton?.isPressed == true { b |= GamepadWire.leftStickClick }
         if g.rightThumbstickButton?.isPressed == true { b |= GamepadWire.rightStickClick }
         if g.leftShoulder.isPressed { b |= GamepadWire.leftShoulder }
         if g.rightShoulder.isPressed { b |= GamepadWire.rightShoulder }
-        // guide (Home/PS) is NOT read here — it's forwarded directly by the Home button's
-        // pressedChangedHandler (the legacy `buttonHome` element is unreliable). See `attach`.
-        if g.buttonA.isPressed { b |= GamepadWire.a }
-        if g.buttonB.isPressed { b |= GamepadWire.b }
-        if g.buttonX.isPressed { b |= GamepadWire.x }
-        if g.buttonY.isPressed { b |= GamepadWire.y }
+        // guide (Home/PS) is NOT read here — the Home button's pressedChangedHandler feeds it
+        // (`homeChanged`); the legacy `buttonHome` element is unreliable. See `attach`.
+        // The face buttons are in `named`, by place.
         if Self.touchpad(g)?.button.isPressed == true {
             b |= GamepadWire.touchpadClick
         }
+        for (bit, button) in named where button.isPressed { b |= bit }
         return b
     }
 
@@ -884,9 +940,8 @@ public final class GamepadCapture {
             slot.fingerActive[f] = false
         }
         // Motion is host-side STATE, re-emitted until replaced — a nonzero angular velocity
-        // left behind reads as endless rotation (the gyro-sweep latch: Control Center
-        // pull-down froze the last sample for as long as the overlay stayed up). Rest means
-        // zero rotation; the last accel is kept so gravity doesn't become free-fall.
+        // left behind reads as endless rotation. Rest means zero rotation; the last accel is
+        // kept so gravity doesn't become free-fall.
         if slot.motionSent {
             slot.motionSent = false
             wire?.sendMotion(pad: UInt8(slot.pad), gyro: (0, 0, 0), accel: slot.lastAccel)
@@ -902,6 +957,32 @@ public final class GamepadCapture {
             flush(slot)
         }
         scheduleShortcutTick()
+    }
+}
+
+/// Folds a burst of calls into one `run`, on main behind what main has queued at the first.
+///
+/// GameController calls a profile's handler once per changed element, each call a block on
+/// main: a report that moves both sticks is several, and an 8000 Hz pad tens of thousands a
+/// second. A handler that works per call falls behind them, and the queue grows without bound.
+/// Every call reads the live profile, so the one `run` reads what the last would have.
+@MainActor
+final class BurstFold {
+    private var queued = false
+    private let run: @MainActor () -> Void
+
+    init(_ run: @escaping @MainActor () -> Void) { self.run = run }
+
+    func call() {
+        guard !queued else { return }
+        queued = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.queued = false
+                self.run()
+            }
+        }
     }
 }
 

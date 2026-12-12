@@ -264,7 +264,7 @@ fn handle_request(req: &Request, state: &Arc<AppState>, peer: Option<SocketAddr>
                 Some(mut cfg) => {
                     let owner = (state.gs.joined.lock().unwrap_or_else(|e| e.into_inner()))
                         .as_ref()
-                        .map(|(_, d)| (d.hdr, d.format));
+                        .map(|(_, d)| (d.stream_hdr(), d.format));
                     if !follow_joined_hdr(&mut cfg, &map, owner.map(|o| o.0)) {
                         tracing::warn!(
                             "RTSP ANNOUNCE — refused: the shared display is HDR and this stream \
@@ -345,6 +345,7 @@ fn handle_request(req: &Request, state: &Arc<AppState>, peer: Option<SocketAddr>
                         state.rfi_range.clone(),
                         state.loss_stats.clone(),
                         state.gs.video_hdr.clone(),
+                        state.gs.video_poke.clone(),
                         video_key,
                         state.gs.video_cap.clone(),
                         state.stats.clone(),
@@ -444,7 +445,7 @@ const NVFF_AUDIO_ENCRYPTION: u32 = 0x20;
 /// catastrophic failure. Also lets the client seal RTSP; [`read_sealed_message`].
 const SS_ENC_CONTROL_V2: u32 = 0x01;
 
-/// Stream-encryption offer from `PUNKTFUNK_GS_ENCRYPT`.
+/// Stream-encryption offer from `PUNKTFUNK_GAMESTREAM_ENCRYPT`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EncOffer {
     /// `0` — advertise nothing. Escape hatch for a client that mis-negotiates.
@@ -620,19 +621,11 @@ fn describe_sdp(codecs: u32) -> String {
     // Advertise pen/touch only where we can inject. Else 0 so Moonlight keeps
     // client-side mouse emulation. gamescope gets the pen as touch (`GsPointer`).
     // `PUNKTFUNK_PEN=0` is the kill-switch inside `pen_supported`.
-    let mut feature_flags: u32 = if crate::inject::pen_supported() {
+    let feature_flags: u32 = if crate::inject::pen_supported() {
         SS_FF_PEN_TOUCH_EVENTS
     } else {
         0
     };
-    // Under the USBridge agent: its client may send a HID device over this stream.
-    if super::usbridge::raw_hid_offered() {
-        feature_flags |= super::usbridge::SS_FF_USBRIDGE_RAW_HID;
-    }
-    // Its pads take the controller touchpad, motion and battery.
-    if super::usbridge::pads_via_broker() {
-        feature_flags |= super::usbridge::SS_FF_CONTROLLER_TOUCH_EVENTS;
-    }
     let (supported, requested) = enc_flags(gs_encryption_offer());
     let mut lines: Vec<String> = vec![
         format!("a=x-ss-general.featureFlags:{feature_flags}"),
@@ -725,8 +718,6 @@ fn stream_config(
     // Moonlight sets `dynamicRangeMode != 0` when it saw Main10 and the user
     // enabled HDR. Honor only if this launch's route can carry it; otherwise 8-bit SDR.
     let hdr_requested = parse_u("x-nv-video[0].dynamicRangeMode").unwrap_or(0) != 0;
-    // `mut` is load-bearing on Linux (probe below clears it). Allow only
-    // off-Linux so `unused_mut` still fires if that probe goes away.
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let encoder = crate::encode::resolve();
     let mut hdr = hdr_requested
@@ -824,6 +815,11 @@ fn stream_config(
         tracing::info!(
             "RTSP ANNOUNCE: client enabled SS_ENC_CONTROL_V2 — control nonces are per-direction"
         );
+    } else {
+        tracing::warn!(
+            "RTSP ANNOUNCE: client did not enable SS_ENC_CONTROL_V2 — its control nonces share one \
+             space with the host's, so an on-path attacker could recover input"
+        );
     }
     Some(StreamConfig {
         width,
@@ -844,8 +840,8 @@ fn stream_config(
     })
 }
 
-/// A launch that joined a native session streams at the owner display's colour (`owner_hdr`),
-/// not its app's. `false` = that display is HDR and this client asked for no HDR or negotiated
+/// A launch that joined a native session streams at the owner stream's colour (`owner_hdr`),
+/// not its app's. `false` = that stream is HDR and this client asked for no HDR or negotiated
 /// a codec without 10 bits.
 fn follow_joined_hdr(
     cfg: &mut StreamConfig,
@@ -1050,19 +1046,6 @@ mod tests {
             stream_config(&hevc444, None).unwrap().chroma,
             ChromaFormat::Yuv420
         );
-    }
-
-    /// Clients reject a mismatched ID, so a vendor bump must move the advertised one.
-    #[test]
-    fn pyrowave_bitstream_id_tracks_vendored_commit() {
-        let vendor =
-            include_str!("../../../../codec/pyrowave-sys/vendor/pyrowave/PUNKTFUNK-VENDOR.txt");
-        let commit = vendor
-            .lines()
-            .find_map(|l| l.strip_prefix("pyrowave:"))
-            .map(str::trim)
-            .expect("PUNKTFUNK-VENDOR.txt names the pyrowave commit");
-        assert!(commit.starts_with(super::super::PYROWAVE_BITSTREAM_ID));
     }
 
     #[test]
@@ -1501,13 +1484,10 @@ mod tests {
     fn describe_advertises_codecs_and_surround() {
         let h264_only = describe_sdp(super::super::SCM_H264);
         assert!(!h264_only.contains("AAAAAU") && !h264_only.contains("AV1/90000"));
-        assert!(!h264_only.contains("PYROWAVE/90000"), "PyroWave only when the bit is set");
-        let pyrowave = describe_sdp(super::super::SCM_H264 | super::super::SCM_PYROWAVE);
-        assert!(pyrowave.contains("a=rtpmap:99 PYROWAVE/90000"), "PyroWave indicator");
         let sdp = describe_sdp(
             super::super::SCM_H264 | super::super::SCM_HEVC | super::super::SCM_AV1_MAIN8,
         );
-        // Assert against `enc_flags`, not a literal: `PUNKTFUNK_GS_ENCRYPT`
+        // Assert against `enc_flags`, not a literal: `PUNKTFUNK_GAMESTREAM_ENCRYPT`
         // can still steer the offer.
         let (supported, requested) = enc_flags(gs_encryption_offer());
         assert!(sdp.contains(&format!("a=x-ss-general.encryptionSupported:{supported}")));

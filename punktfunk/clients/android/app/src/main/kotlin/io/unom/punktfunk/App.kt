@@ -53,7 +53,8 @@ import io.unom.punktfunk.kit.link.DeepLinks
 import io.unom.punktfunk.kit.link.HostResolution
 import io.unom.punktfunk.kit.link.StartScreen
 import io.unom.punktfunk.kit.link.host
-import io.unom.punktfunk.kit.SessionEndReason
+import io.unom.punktfunk.kit.RedialBudget
+import io.unom.punktfunk.kit.SessionEndClass
 import io.unom.punktfunk.kit.security.KnownHostStore
 import io.unom.punktfunk.console.SkiaConsole
 import io.unom.punktfunk.console.SkiaConsoleShell
@@ -161,24 +162,36 @@ fun App(forceGamepadUi: Boolean = false) {
         onDispose { lifecycle.removeObserver(obs) }
     }
 
-    // The key service's disclosure, once, in normal use: Play rejects one reachable only from
-    // Settings. Only where the service matters (a hardware keyboard, not a TV), never mid-stream.
-    var keyDisclosure by remember {
-        mutableStateOf(!tv && hasPhysicalKeyboard() && !KeyCaptureService.disclosureAnswered(context))
+    // The key service's disclosure in normal use, never mid-stream: Play rejects one reachable
+    // only from Settings. When it shows is [keyCapturePrompt]; a build without the service, never.
+    var keyPrompt by remember {
+        mutableStateOf(
+            if (!KeyCaptureService.installed(context)) {
+                KeyCapturePrompt.NONE
+            } else {
+                keyCapturePrompt(
+                    tv = tv,
+                    keyboard = hasPhysicalKeyboard(),
+                    escAsBackKeyboard = hasEscAsBackKeyboard(),
+                    sdk = Build.VERSION.SDK_INT,
+                    answered = KeyCaptureService.disclosureAnswered(context),
+                    escAnswered = KeyCaptureService.escPromptAnswered(context),
+                )
+            },
+        )
     }
-    if (keyDisclosure && session == null && !KeyCaptureService.running) {
-        KeyCaptureDisclosure(onDismiss = {
-            keyDisclosure = false
-            KeyCaptureService.markDisclosureAnswered(context)
+    if (keyPrompt != KeyCapturePrompt.NONE && session == null && !KeyCaptureService.running) {
+        val escPrompt = keyPrompt == KeyCapturePrompt.ESC
+        KeyCaptureDisclosure(escPrompt = escPrompt, onDismiss = {
+            keyPrompt = KeyCapturePrompt.NONE
+            KeyCaptureService.markDisclosureAnswered(context, escPrompt)
         })
     }
 
-    // System bars have ONE owner: this effect. The stream and the console shell both want the
-    // whole panel (bars hidden, a swipe shows them transiently); the touch shell wants them back.
-    // It cannot live inside the screens themselves: `AnimatedContent` below keeps the outgoing
-    // screen composed until its fade ends, so a per-screen `onDispose { show(...) }` fired AFTER
-    // the incoming screen's hide — console → stream left the status and gesture bars parked over
-    // the video. Keyed on the resolved intent, not the screens.
+    // System bars have ONE owner: this effect, keyed on the resolved intent. The stream and the
+    // console shell hide them (a swipe shows them transiently); the touch shell shows them. A
+    // per-screen `onDispose { show(...) }` would run AFTER the incoming screen's hide, because
+    // `AnimatedContent` below keeps the outgoing screen composed until its fade ends.
     val immersive = session != null || gamepadUi
     DisposableEffect(immersive) {
         val window = activity?.window ?: return@DisposableEffect onDispose {}
@@ -217,16 +230,15 @@ fun App(forceGamepadUi: Boolean = false) {
         if (!sameHost) {
             Toast.makeText(
                 context,
-                context.getString(R.string.android_already_streaming),
+                context.getString(R.string.link_session_running),
                 Toast.LENGTH_LONG,
             ).show()
         }
     }
 
-    // Where a bare launch opens (design/default-host.md). Once per PROCESS, not per composition:
-    // `LaunchedEffect(Unit)` in this composable runs on a cold start and never again, so
-    // foregrounding, a finished stream and a return from Settings all land where the shell would
-    // land anyway. Never with a link waiting — explicit intent wins — and never while the console
+    // Where a bare launch opens (design/default-host.md). `LaunchedEffect(Unit)` runs once per
+    // composition of App: a cold start, not a foregrounding, a finished stream or a return from
+    // Settings. Never with a link waiting — explicit intent wins — and never while the console
     // shell is up, which resolves the same policy for itself in `SkiaConsole.ensure`.
     LaunchedEffect(Unit) {
         if (gamepadUi || pendingLink != null || session != null) return@LaunchedEffect
@@ -254,12 +266,16 @@ fun App(forceGamepadUi: Boolean = false) {
         reopenLibrary = null
     }
 
-    // A lost session dials the same host again on the schedule every client shares; the host
+    // A lost session dials the same host again after the waits [RedialBudget] gives; the host
     // resumes the session it still holds. The connect modal stays up between dials and Cancel
-    // stops them. A refusal or a spent schedule ends it with a toast. A redial carries no unlock:
+    // stops them. A refusal or a spent budget ends it with a toast. A redial carries no unlock:
     // a locked profile the host no longer admits goes to the key unlock or the password prompt.
     val redialScope = rememberCoroutineScope()
     var redialing by remember { mutableStateOf<Pair<String, Job>?>(null) }
+    // The budget of the redial chain in progress. A loss of a redialed session keeps it; any other
+    // loss starts a new one, which frees the old.
+    var redialBudget by remember { mutableStateOf<RedialBudget?>(null) }
+    DisposableEffect(Unit) { onDispose { redialBudget?.close() } }
     val redialServices = remember { HostServices(KnownHostStore(context), JniHostNative(context)) }
     var redialUnlock by remember { mutableStateOf<PasswordAsk?>(null) }
     suspend fun redialOnce(spec: DialSpec, name: String): HostServices.Dialed {
@@ -277,11 +293,10 @@ fun App(forceGamepadUi: Boolean = false) {
         val row = spec.profile?.let { savedRow(it, record?.asProfile) }
         return dialUnlocked(hooks, spec.pinHex, row) { unlock -> redialServices.dial(spec, record, name, unlock = unlock) }
     }
-    fun redial(spec: DialSpec, name: String) {
+    fun redial(spec: DialSpec, name: String, budget: RedialBudget) {
         val job = redialScope.launch {
-            var attempt = 0
             while (true) {
-                val wait = SessionEndReason.LOST.redialDelayMs(attempt++)
+                val wait = budget.nextMs()
                 if (wait == null) {
                     Toast.makeText(
                         context,
@@ -293,7 +308,8 @@ fun App(forceGamepadUi: Boolean = false) {
                 delay(wait)
                 when (val dialed = redialOnce(spec, name)) {
                     is HostServices.Connected -> {
-                        owner.open(dialed.session)
+                        budget.streamed()
+                        owner.open(dialed.session.copy(redialed = true))
                         break
                     }
                     is HostServices.Failed -> if (!dialed.unreachable) {
@@ -314,12 +330,16 @@ fun App(forceGamepadUi: Boolean = false) {
         redialing = name to job
     }
     // A woken host that answered before it could stream: one dial after [waitMs], which keeps
-    // dialing while the host refuses inside its window. Past it, the host's refusal shows.
-    fun redialWaking(spec: DialSpec, name: String, waitMs: Long) {
+    // dialing while the host refuses inside its window. Past it, the host's refusal shows. A
+    // redialed session's wake keeps the chain's [budget].
+    fun redialWaking(spec: DialSpec, name: String, waitMs: Long, budget: RedialBudget?) {
         val job = redialScope.launch {
             delay(waitMs)
             when (val dialed = redialOnce(spec, name)) {
-                is HostServices.Connected -> owner.open(dialed.session)
+                is HostServices.Connected -> {
+                    budget?.streamed()
+                    owner.open(dialed.session.copy(redialed = budget != null))
+                }
                 is HostServices.Failed -> Toast.makeText(
                     context,
                     dialed.said.ifEmpty {
@@ -355,33 +375,35 @@ fun App(forceGamepadUi: Boolean = false) {
                         if (skiaConsole) SkiaConsole.sessionEnded(null)
                         owner.end(active.handle)
                         val name = active.hostId?.let { redialServices.store.byId(it)?.name } ?: waking.first.host
-                        redialWaking(waking.first, name, waking.second)
+                        redialWaking(waking.first, name, waking.second, redialBudget.takeIf { active.redialed })
                     }
                     waking != null
                 },
-            ) { reason ->
+            ) { end ->
                 // A game launched from a library exiting is a normal finish, and the player is
                 // almost certainly after the next title — so send them back to that library rather
                 // than all the way out to host selection. The console shell's own screen state does
                 // not survive the stream (StreamScreen replaces it in the composition, discarding
                 // its `remember`s), so the intent is hoisted here and handed back on the way in.
                 reopenLibrary =
-                    if (reason == SessionEndReason.GAME_EXITED && active.launchedFromLibrary) {
+                    if (end == SessionEndClass.GAME_EXITED && active.launchedFromLibrary) {
                         active.hostId?.let { LibraryReturn(it, active.libraryPresetId) }
                     } else {
                         null
                     }
-                val redialSpec = active.redial.takeIf { reason == SessionEndReason.LOST }
+                val redialSpec = active.redial.takeIf { end == SessionEndClass.LOST }
                 // The console keeps its stack across the stream and wants to know how the session
                 // ended — a clean end is no toast, an abnormal one says why (the desktop shell's
                 // exact contract). A redial says it itself.
                 if (skiaConsole) {
-                    SkiaConsole.sessionEnded(abnormalEndMessage(reason).takeIf { redialSpec == null })
+                    SkiaConsole.sessionEnded(endedLine(context, active.handle, end).takeIf { redialSpec == null })
                 }
                 owner.end(active.handle)
                 if (redialSpec != null) {
                     val name = active.hostId?.let { redialServices.store.byId(it)?.name } ?: redialSpec.host
-                    redial(redialSpec, name)
+                    val budget = redialBudget.takeIf { active.redialed }
+                        ?: RedialBudget().also { redialBudget?.close(); redialBudget = it }
+                    redial(redialSpec, name, budget)
                 }
             }
             // The console: the same Skia shell the Linux/Windows session binary shows, drawn by
@@ -441,14 +463,6 @@ fun App(forceGamepadUi: Boolean = false) {
  */
 private const val PAD_RETURN_MS = 3_000L
 
-/** What the console toasts when a session ends; null for a clean end. */
-private fun abnormalEndMessage(reason: SessionEndReason): String? = when (reason) {
-    SessionEndReason.NONE, SessionEndReason.LOCAL,
-    SessionEndReason.GAME_EXITED, SessionEndReason.HOST_ENDED -> null
-    SessionEndReason.HOST_ERROR -> "the host reported an error"
-    SessionEndReason.LOST -> "the connection was lost"
-}
-
 /**
  * The touch shell's adaptive nav around [content]: a bottom bar on phones; on tablets / large
  * windows a side NavigationRail with its items centred vertically (the common Android tablet
@@ -481,9 +495,9 @@ private fun TouchTabs(tab: Tab, onTab: (Tab) -> Unit, content: @Composable (Tab)
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                // The rail handles its own insets; the content pane insets itself (the screens
-                // don't, since they used to rely on the Scaffold's padding). Cutout included:
-                // a tablet in landscape puts its punch on exactly this pane's leading edge.
+                // The rail handles its own insets; the content pane insets itself, since the
+                // screens don't. Cutout included: a tablet in landscape puts its punch on
+                // exactly this pane's leading edge.
                 Box(Modifier.weight(1f).fillMaxHeight().safeArea()) { tabContent(true) }
             }
         } else {

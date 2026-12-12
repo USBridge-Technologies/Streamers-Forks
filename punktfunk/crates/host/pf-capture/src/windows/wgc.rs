@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 
 use crate::windows::remote::broker::RemoteProcess;
 use crate::windows::remote::encoder::nul_tag;
-use crate::windows::remote::link::{Link, Message, Peer};
+use crate::windows::remote::link::{worker_log_takes, Link, Message, Peer};
 use crate::windows::remote::qpc;
 use crate::windows::remote::source::{Geometry, RemoteSource};
 use crate::windows::remote::supervisor::Supervision;
@@ -35,12 +35,14 @@ use crate::{Capturer, EncodeCtlSender, EncoderSite, PixelFormat};
 
 /// How long the worker has to say hello. A process's first lines of `main`.
 const HELLO_BOUND: Duration = Duration::from_secs(5);
-/// How long a capture open may take. Its stages are calls that have hung on some box; a warm
-/// open is 55 ms and a slow one 2.5 s.
+/// How long a capture open may take. Its stages are calls that can hang; a warm open is
+/// 55 ms and a slow one 2.5 s.
 const SOURCE_BOUND: Duration = Duration::from_secs(5);
-/// An encoder open or reset: the worker's own 5 s bound on the backend, plus a thread stop.
+/// An encoder open or reset: the capture worker's own `OPEN_BOUND` on the backend, plus a
+/// thread stop.
 const OPEN_BOUND: Duration = Duration::from_secs(8);
-/// Every other op is queued in the worker and answered at once.
+/// Every other op: a close waits out at most the worker's `EncodeThread::STOP_BOUND`, the
+/// rest are queued and answered at once.
 const CTL_BOUND: Duration = Duration::from_secs(2);
 /// How long a worker gets to exit once its pipe closed, before it is ended.
 const EXIT_BOUND: Duration = Duration::from_millis(500);
@@ -81,24 +83,41 @@ impl Peer for RemoteProcess {
 /// The host's end of one capture worker. Dropping the last reference closes the request pipe,
 /// which is how a worker is told to exit; one that does not is ended.
 pub struct WorkerLink {
-    link: Link<RemoteProcess, File>,
+    link: Link<RemoteProcess>,
     pid: u32,
 }
 
-/// The worker's stderr into this process's log, a line at a time and a bounded line at that.
+/// The worker's stderr into this process's log, one line of at most 4096 bytes at a time,
+/// escaped. Every worker draws on one byte budget ([`worker_log_takes`]). A line past it is
+/// counted, not logged; the count and the last such line, cut to 512 characters, go out
+/// before the next logged line and when the pipe ends.
 fn relay(log: File, pid: u32) {
     let mut log = BufReader::new(log);
     let mut line = Vec::new();
+    let (mut dropped, mut last) = (0u64, String::new());
+    let report = |dropped: &mut u64, last: &str| {
+        let n = std::mem::take(dropped);
+        if n > 0 {
+            tracing::warn!(pid, dropped = n, last = %last, "capture worker log lines dropped");
+        }
+    };
     loop {
         line.clear();
         match (&mut log).take(4096).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => break,
             Ok(_) => {
-                let text = String::from_utf8_lossy(&line);
-                tracing::info!(pid, "capture worker: {}", text.trim_end());
+                let shown = format!("{:?}", String::from_utf8_lossy(&line).trim_end());
+                if worker_log_takes(shown.len()) {
+                    report(&mut dropped, &last);
+                    tracing::info!(pid, line = %shown, "capture worker");
+                } else {
+                    dropped += 1;
+                    last = shown.chars().take(512).collect();
+                }
             }
         }
     }
+    report(&mut dropped, &last);
 }
 
 impl WorkerLink {
@@ -211,8 +230,8 @@ impl Transport for WorkerTransport {
         self.link.request(kind::SET_ENCODE, req, OPEN_BOUND)
     }
 
-    /// The control calls as pipe requests: a reset gets the open's bound, every other op is
-    /// answered at once.
+    /// The control calls as pipe requests: a reset gets [`OPEN_BOUND`], every other op
+    /// [`CTL_BOUND`].
     fn encode_ctl(&self) -> EncodeCtlSender {
         let link = self.link.clone();
         Arc::new(move |req: &wire::EncodeCtlRequest| {

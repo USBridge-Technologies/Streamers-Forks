@@ -285,7 +285,8 @@ public struct Shortcuts: Equatable, Sendable {
         case "off": guide = false
         default: guide = client == .desktop ? gameMode : client == .apple
         }
-        // The clients with their own pad path; the others' dial is their only pad chord.
+        // The stats and Guide chords are for the clients with their own pad path; the others get
+        // the dial and the exit chords.
         let native = [.desktop, .android, .apple, .mac].contains(client)
         // The dial opener is Select + the confirm button: Minus + A (east) on a Switch.
         let open = client == .ps5 ? ["touchpad", "a"] : client == .switch ? ["select", "b"] : ["select", "a"]
@@ -433,7 +434,7 @@ extension Shortcuts {
     }
 
     /// The first trigger on `device` bound to `action`, as one line: "Hold L1 + R1 + Start +
-    /// Select", "⌃⌥⇧D". For the exit hint, the start banner and the settings captions.
+    /// Select", "⌃⌥⇧D". For the settings captions.
     public func hint(_ action: Action, device: Device, client: Client = .apple) -> String? {
         trigger(for: action, device: device)?.label(client: client)
     }
@@ -466,10 +467,14 @@ extension Shortcuts {
     }
 
     /// A button as the rows name it: Xbox positions with Select and Start and PlayStation
-    /// shoulders, or the DualSense's own names.
+    /// shoulders, or the DualSense's own names. Its four shapes are words, so they are
+    /// messages; a name printed on a pad stays as printed.
     public static func buttonLabel(_ bit: UInt32, dualsense: Bool = false) -> String {
         let ds: [UInt32: String] = [
-            0x1000: "Cross", 0x2000: "Circle", 0x4000: "Square", 0x8000: "Triangle",
+            0x1000: String(localized: L10n.padButtonCross),
+            0x2000: String(localized: L10n.padButtonCircle),
+            0x4000: String(localized: L10n.padButtonSquare),
+            0x8000: String(localized: L10n.padButtonTriangle),
             0x0010: "Options", 0x0020: "Create", 0x0400: "PS",
         ]
         if dualsense, let name = ds[bit] { return name }
@@ -586,6 +591,7 @@ extension SlotId {
         case "power.reboot": L10n.hostPowerReboot
         case "power.shutdown": L10n.hostPowerShutdown
         case "host.restart": L10n.hostPowerRestartService
+        case "host.update": L10n.hostactionUpdate
         case "display.next": L10n.hostactionDisplayNext
         default: nil
         }

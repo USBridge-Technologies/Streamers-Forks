@@ -1,5 +1,6 @@
-// The wire schemas must decode EXACTLY what the host emits — the JSON literals here are the
-// Rust side's snapshot-test strings (crates/host/punktfunk-host/src/events.rs), the schema gate.
+// The wire schemas must decode EXACTLY what the host emits. The JSON literals here follow the
+// Rust side's snapshot-test strings (`wire_shape_snapshots` in
+// crates/host/punktfunk-host/src/events.rs), the schema gate, and may omit optional fields.
 import { describe, expect, test } from "bun:test";
 import { decodeHostEvent, kindMatches } from "../src/wire.js";
 
@@ -49,6 +50,19 @@ describe("wire", () => {
 		if (r._tag === "Success" && r.success.kind === "game.exited") {
 			expect(r.success.game.fingerprint).toBe("ab12cd");
 			expect(r.success.game.preset).toEqual({ id: "3f9a0c11e2b4", name: "Docked" });
+		}
+	});
+
+	test("decodes a game the host started on its own screen", () => {
+		const r = decodeHostEvent(
+			JSON.parse(
+				'{"seq":6,"ts_ms":1700000000000,"schema":1,"kind":"game.running","game":{"app":"steam:570","title":"Dota 2","store":"steam","client":"desk","plane":"local","profile":{"id":"0f0f0f0f0f0f","display_name":"Owner"}}}',
+			),
+		);
+		expect(r._tag).toBe("Success");
+		if (r._tag === "Success" && r.success.kind === "game.running") {
+			expect(r.success.game.plane).toBe("local");
+			expect(r.success.game.fingerprint).toBeUndefined();
 		}
 	});
 

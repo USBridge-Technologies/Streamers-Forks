@@ -1,7 +1,6 @@
 //! What this host launched, for whom, and when.
 //!
-//! A reconnecting client re-sends `Hello::launch` verbatim. Linux gamescope
-//! reuse keys on that command, so dropping it orphans the game. The host
+//! A reconnecting client re-sends `Hello::launch` verbatim. The host
 //! must notice: `gog:`/`custom:` would spawn a second copy, and a fresh
 //! [`crate::gamelease::launch_clock`] would put the original process outside
 //! [`crate::procscan::START_SLACK_SECS`], so the session never sees the exit.
@@ -111,6 +110,11 @@ struct Record {
     /// How [`detached`] names this launch once no session holds it. Set by
     /// [`Claim::describe`]; the game id stands in until then.
     about: Option<(crate::gamelease::GameRef, crate::events::Plane)>,
+    /// The emulator bindings this launch's prepare wrote ([`Claim::bind`]).
+    bindings: Option<u64>,
+    /// The compositor the session spawned for this launch ([`Claim::nested_in`]). The game
+    /// goes down with it.
+    compositor: Option<crate::procscan::ProcRef>,
 }
 
 impl Record {
@@ -128,6 +132,8 @@ impl Record {
             ending: false,
             workspace: None,
             about: None,
+            bindings: None,
+            compositor: None,
         }
     }
 }
@@ -155,6 +161,16 @@ fn covers(rec: &Record, live: Liveness, now: Instant, window: Duration) -> bool 
     }
 }
 
+/// [`liveness`] as a claim reads it: a launch whose compositor is gone is [`Liveness::Gone`],
+/// whatever its processes say, because a new gamescope runs the launch command itself. Exit
+/// detection and the end paths never read the compositor.
+fn claim_liveness(rec: &Record) -> Liveness {
+    match rec.compositor {
+        Some(c) if alive_count(&[c]) == Some(0) => Liveness::Gone,
+        _ => liveness(rec),
+    }
+}
+
 /// Re-verify the processes this launch adopted. Never a fresh scan — see the module docs.
 fn liveness(rec: &Record) -> Liveness {
     let procs = rec.procs.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,13 +185,13 @@ fn liveness(rec: &Record) -> Liveness {
 }
 
 /// How many of `procs` are still the same live processes. `None` on a
-/// platform with no matcher (macOS) is "no opinion" — never "gone".
+/// platform with no matcher is "no opinion" — never "gone".
 fn alive_count(procs: &[crate::procscan::ProcRef]) -> Option<usize> {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         Some(crate::procscan::Scanner::system().alive(procs).len())
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = procs;
         None
@@ -265,6 +281,28 @@ fn is_other_running(rec: &Record, fp: &str, keep_game_id: Option<&str>, live: Li
         && live == Liveness::Running
 }
 
+/// Workspace of this client's newest launch that a claim would adopt ([`covers`]), for a connect
+/// that names no title. `None` for an anonymous client, or with nothing of its up and placed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux places it"))]
+pub fn running_workspace(fingerprint: Option<&str>) -> Option<i64> {
+    let fp = fingerprint?;
+    let now = Instant::now();
+    let recs = reg().records.lock().unwrap_or_else(|e| e.into_inner());
+    newest_placed(&recs, fp, |r| {
+        covers(r, claim_liveness(r), now, IN_FLIGHT_WINDOW)
+    })
+}
+
+/// Pure half of [`running_workspace`]: `up` is [`covers`] with liveness supplied.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux places it"))]
+fn newest_placed(recs: &[Record], fp: &str, up: impl Fn(&Record) -> bool) -> Option<i64> {
+    recs.iter()
+        .filter(|r| r.key.fingerprint == fp && up(r))
+        .filter_map(|r| Some((r.claim, r.workspace?)))
+        .max_by_key(|&(claim, _)| claim)
+        .map(|(_, ws)| ws)
+}
+
 /// The host is ending this launch's game ([`crate::gamelease::terminate`]).
 /// Until [`ended`], a claim on the record spawns instead of adopting a
 /// process on its way out. The record is found by its proc slot, which a
@@ -317,6 +355,8 @@ pub struct Detached {
     pub plane: crate::events::Plane,
     /// The record's slot, for [`ended`] once the game is gone.
     pub procs: LiveProcs,
+    /// The emulator bindings this launch's prepare wrote, the only ones its end reverts.
+    pub bindings: Option<u64>,
 }
 
 impl Detached {
@@ -352,6 +392,7 @@ fn detached_view(rec: &Record) -> Detached {
         game,
         plane,
         procs: rec.procs.clone(),
+        bindings: rec.bindings,
     }
 }
 
@@ -402,6 +443,7 @@ pub fn claim(
             stamp: fresh_stamp,
             procs: None,
             adopted: None,
+            bindings: None,
         };
     };
     let reg = reg();
@@ -414,13 +456,13 @@ pub fn claim(
     sweep(&mut recs, now);
 
     let procs = if let Some(i) = recs.iter().position(|r| r.key == key) {
-        let live = liveness(&recs[i]);
+        let live = claim_liveness(&recs[i]);
         let rec = &mut recs[i];
         if covers(rec, live, now, IN_FLIGHT_WINDOW) {
             rec.holders += 1;
             rec.released_at = None;
             rec.claim = id;
-            let (stamp, procs) = (rec.stamp, rec.procs.clone());
+            let (stamp, procs, bindings) = (rec.stamp, rec.procs.clone(), rec.bindings);
             drop(recs);
             tracing::info!(
                 app = %key.game_id,
@@ -436,6 +478,7 @@ pub fn claim(
                 stamp,
                 procs: Some(procs),
                 adopted: Some(live),
+                bindings,
             };
         }
         // Reset in place so `holders` survives: an older session may
@@ -445,8 +488,10 @@ pub fn claim(
         rec.procs = Arc::new(Mutex::new(Vec::new()));
         rec.launched = false;
         rec.ending = false;
-        // New launch, new placement: the old workspace is the dead copy's.
+        // New launch, new placement, bindings and compositor: the old ones are the dead copy's.
         rec.workspace = None;
+        rec.bindings = None;
+        rec.compositor = None;
         rec.holders += 1;
         rec.released_at = None;
         rec.claim = id;
@@ -470,6 +515,7 @@ pub fn claim(
         stamp: fresh_stamp,
         procs: Some(procs),
         adopted: None,
+        bindings: None,
     }
 }
 
@@ -484,6 +530,8 @@ pub struct Claim {
     /// What liveness said when this claim chose [`Plan::Adopt`]. `None` for a
     /// spawn — the session is about to find out for itself.
     adopted: Option<Liveness>,
+    /// [`Claim::bindings`].
+    bindings: Option<u64>,
 }
 
 impl Claim {
@@ -532,6 +580,23 @@ impl Claim {
         });
     }
 
+    /// The emulator bindings this launch's prepare wrote, the only ones its exit reverts
+    /// ([`crate::emulators::revert_players`]). An adoption has the original launch's.
+    pub fn bindings(&self) -> Option<u64> {
+        self.bindings
+    }
+
+    /// Record what this launch's prepare wrote ([`crate::emulators::prepare_launch`]). Same
+    /// claim check as [`Claim::launched`].
+    pub fn bind(&mut self, held: Option<u64>) {
+        self.bindings = held;
+        self.with_record(|r| {
+            if r.claim == self.id {
+                r.bindings = held;
+            }
+        });
+    }
+
     /// Name the launch for [`detached`]. Same claim check as [`Claim::launched`].
     pub fn describe(&self, game: &crate::gamelease::GameRef, plane: crate::events::Plane) {
         self.with_record(|r| {
@@ -558,6 +623,16 @@ impl Claim {
         self.with_record(|r| {
             if r.claim == self.id {
                 r.workspace = Some(workspace);
+            }
+        });
+    }
+
+    /// Record the compositor this launch runs in. Same claim check as [`Claim::launched`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux nests"))]
+    pub fn nested_in(&self, compositor: crate::procscan::ProcRef) {
+        self.with_record(|r| {
+            if r.claim == self.id {
+                r.compositor = Some(compositor);
             }
         });
     }
@@ -628,6 +703,8 @@ mod tests {
             ending: false,
             workspace: None,
             about: None,
+            bindings: None,
+            compositor: None,
         }
     }
 
@@ -714,6 +791,33 @@ mod tests {
         ));
     }
 
+    /// A connect that names no title opens on this client's newest live, placed launch.
+    #[test]
+    fn a_bare_connect_finds_only_this_clients_live_placed_launch() {
+        let placed = |claim, ws| {
+            let mut r = rec(true, 0, None);
+            (r.claim, r.workspace) = (claim, ws);
+            r
+        };
+        let now = Instant::now();
+        // Claim 3's game is gone; every other one is up.
+        let up = |r: &Record| {
+            let live = if r.claim == 3 {
+                Liveness::Gone
+            } else {
+                Liveness::Running
+            };
+            covers(r, live, now, IN_FLIGHT_WINDOW)
+        };
+        assert_eq!(newest_placed(&[placed(1, Some(4))], "fp", up), Some(4));
+        assert_eq!(newest_placed(&[placed(1, Some(4))], "other-fp", up), None);
+        assert_eq!(newest_placed(&[placed(3, Some(4))], "fp", up), None);
+        assert_eq!(newest_placed(&[placed(1, None)], "fp", up), None);
+        let all = [placed(2, Some(6)), placed(1, Some(4)), placed(3, Some(8))];
+        assert_eq!(newest_placed(&all, "fp", up), Some(6), "newest live claim");
+        assert_eq!(running_workspace(None), None);
+    }
+
     #[test]
     fn an_anonymous_client_can_never_end_another_clients_game() {
         assert!(others_still_running(None, Some("steam:2")).is_empty());
@@ -786,6 +890,33 @@ mod tests {
             covers(&seeing, liveness(&seeing), outside, window),
             "a launch whose game is still up must resume, not start a second copy"
         );
+    }
+
+    /// A launch with nothing adopted lives as long as its compositor: kept for a reconnect it
+    /// is adopted, gone it starts again with the full prepare, inside the window too.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    fn a_nested_launch_whose_compositor_is_gone_starts_again() {
+        let me = crate::procscan::resolve(std::process::id())
+            .expect("this process must be resolvable by the scanner");
+        // Same pid, another start: a compositor that exited.
+        let gone = crate::procscan::ProcRef {
+            start: me.start + 1,
+            ..me
+        };
+        let fp = Some("fp-nested");
+        for (app, compositor, spawns) in [
+            (Some("custom:nested-kept"), me, false),
+            (Some("custom:nested-gone"), gone, true),
+        ] {
+            let first = claim(fp, app, false, Some(100.0));
+            first.nested_in(compositor);
+            first.launched();
+            drop(first);
+            let back = claim(fp, app, false, Some(900.0));
+            assert_eq!(back.must_spawn(), spawns, "{app:?}");
+            back.abandon();
+        }
     }
 
     #[test]
@@ -947,8 +1078,7 @@ mod tests {
     }
 
     /// A launch that died on the spot must not be adopted by the retry that
-    /// follows it seconds later — that is the whole in-flight window, and the
-    /// reason the player used to need a host restart.
+    /// follows it seconds later — that is the whole in-flight window.
     #[test]
     fn a_launch_that_died_on_the_spot_is_started_again_not_adopted() {
         let (fp, app) = (Some("fp-early"), Some("custom:early"));

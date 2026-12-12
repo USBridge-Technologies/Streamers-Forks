@@ -1,4 +1,4 @@
-// `/actions` and `/display/targets` as an answer or a miss (R3-5): a miss is never "nothing".
+// `/actions` and `/display/targets` as an answer or a miss: a miss is never "nothing".
 
 import XCTest
 
@@ -6,7 +6,7 @@ import XCTest
 
 final class HostAnswersTests: XCTestCase {
     private func response(_ status: Int, _ body: String) -> HTTPResponse {
-        HTTPResponse(status: status, headers: [:], body: Data(body.utf8))
+        HTTPResponse(status: status, body: Data(body.utf8))
     }
 
     private static let actions = #"""

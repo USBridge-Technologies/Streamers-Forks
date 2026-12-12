@@ -14,11 +14,29 @@ public enum ConsoleJSON {
         return String(data: data, encoding: .utf8) ?? "null"
     }
 
+    /// The `dialEnd` push for a dial the host closed with `profile-locked`, `said` its own
+    /// sentence: the console reopens its prompt under it, or bare.
+    public static func profileLocked(_ said: String?) -> String {
+        string(["msg": said ?? "", "refused": "profile-locked", "trust_rejected": false])
+    }
+
+    /// The `seatWake` push for profile `id`'s wake that failed with `error`: a 403 is the host
+    /// refusing this device the seat, anything else says why as a phrase.
+    public static func seatWake(fp: String, id: String, _ error: Error) -> String {
+        var answer: Any = ["Failed": error.localizedDescription]
+        if let e = error as? LibraryError, case .http(403) = e { answer = "Refused" }
+        return string(["fp_hex": fp, "id": id, "answer": answer])
+    }
+
     // MARK: - host rows
 
     /// The pinned certificate's fingerprint, lowercase hex; empty until the host is paired.
     private static func fingerprint(_ host: StoredHost) -> String {
-        host.pinnedSHA256.map { $0.map { String(format: "%02x", $0) }.joined() } ?? ""
+        host.pinnedSHA256.map(hex) ?? ""
+    }
+
+    private static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
     }
 
     /// The saved host a console command names. The fingerprint keys it: the record that pins
@@ -102,22 +120,28 @@ public enum ConsoleJSON {
 
     /// The home carousel: saved hosts in store order, which is the order they were added, each
     /// followed by its pinned preset cards, then the discovered-but-unsaved by name. The console
-    /// applies the player's sort on top. `clients/shared/host-row-vectors.json` holds this, the
-    /// desktop service's `rows()` and the Android producer to the same rows.
+    /// applies the player's sort on top. `autoWake` is the player's Auto-wake: off, a saved row
+    /// says so, and OK on a sleeping card dials without a wake.
+    /// `clients/shared/host-row-vectors.json` holds this, the desktop service's `build_rows` and
+    /// the Android producer to the same rows.
     public static func hostRows(
         saved: [StoredHost], discovered: [DiscoveredHost], online: Set<StoredHost.ID>,
-        presets: [StreamPreset], actions hostActions: [String: [HostAction]] = [:],
+        presets: [StreamPreset], autoWake: Bool = true,
+        actions hostActions: [String: [HostAction]] = [:],
         running: [String: String] = [:], screens: [String: DisplayTargets] = [:]
     ) -> String {
         var out: [[String: Any]] = []
         let same = { (d: DiscoveredHost, host: StoredHost) in
-            d.matches(pin: fingerprint(host), address: host.address, port: host.port)
+            d.matches(
+                pin: fingerprint(host), pq: host.pqPin.map { hex($0.sha256) },
+                address: host.address, port: host.port)
         }
         for host in saved {
             let advert = discovered.first { same($0, host) }
             var base = row(host, advert: advert, online: online.contains(host.id),
                            presets: presets, hostActions: hostActions, running: running)
             base["screens"] = screensJSON(screens, host)
+            base["auto_wake_off"] = !autoWake
             out.append(base)
             // A pinned card shares the primary tile's live state; its key rides the preset id
             // behind a NUL, which no fingerprint or `addr:port` can hold.
@@ -138,7 +162,8 @@ public enum ConsoleJSON {
                 "key": rowKey(fp, d.host, d.port), "name": d.name.isEmpty ? d.host : d.name,
                 "addr": d.host, "port": Int(d.port), "fp_hex": fp, "paired": false,
                 "saved": false, "online": true, "mgmt_port": Int(d.mgmtPort ?? punktfunkDefaultMgmtPort),
-                "can_wake": false, "clipboard_sync": false, "last_used": NSNull(),
+                "can_wake": false, "clipboard_sync": false, "keep_addr": false,
+                "last_used": NSNull(),
                 "os": d.osChain, "pin": NSNull(), "bound_preset": NSNull(),
                 // Unsaved: no identity to ask what it is running.
                 "running": "",
@@ -168,6 +193,14 @@ public enum ConsoleJSON {
             "mgmt_port": Int(advert?.mgmtPort ?? host.effectiveMgmtPort),
             "can_wake": !online && WakePolicy.canWake(host.wakeMacs),
             "clipboard_sync": host.clipboardSync ?? false,
+            "keep_addr": host.keepAddress ?? false,
+            // `HostRow::addrs`: the edit form's Addresses list.
+            "addrs": host.addressRows.map {
+                [
+                    "addr": $0.address, "port": Int($0.port), "in_use": $0.inUse,
+                    "added": $0.added,
+                ] as [String: Any]
+            },
             "last_used": host.lastConnected.map { Int($0.timeIntervalSince1970) } ?? NSNull(),
             "os": advert.map { $0.osChain.isEmpty ? (host.osChain ?? "") : $0.osChain }
                 ?? (host.osChain ?? ""),
@@ -180,8 +213,11 @@ public enum ConsoleJSON {
         ]
     }
 
-    /// One row as a console entry (`{"library": <HostRow>}`) — the shelf to open.
-    public static func entry(_ host: StoredHost, pin: StreamPreset?, presets: [StreamPreset]) -> String {
+    /// One row as a console entry (`{"library": <HostRow>}`) — the shelf to open. `stream` makes
+    /// it `{"stream": …}`: the shelf plus a connect to the host's desktop, asked in the console.
+    public static func entry(
+        _ host: StoredHost, pin: StreamPreset?, presets: [StreamPreset], stream: Bool = false
+    ) -> String {
         var row = row(
             host, advert: nil, online: true, presets: presets, hostActions: [:], running: [:])
         if let pin {
@@ -189,7 +225,7 @@ public enum ConsoleJSON {
             row["pin"] = chip(pin)
             row["bound_preset"] = NSNull()
         }
-        return string(["library": row])
+        return string([stream ? "stream" : "library": row])
     }
 
     /// `{"pair": HostRow}`: the console's Pair screen for this host, over Home.
@@ -276,14 +312,18 @@ public enum ConsoleJSON {
         return string(doc)
     }
 
-    /// The input test's push for the iOS SC2 menu pad, nil while none delivers. Same names and
-    /// signs as `ConsoleModel.pushPadTest`'s GameController path: +y is down, a trigger counts
-    /// as held past half travel, ⧉ is Back and ☰ is Start.
+    /// The input test's push for the raw-read SC2, nil while none delivers. Same names and signs
+    /// as `ConsoleModel.pushPadTest`'s GameController path: +y is down, a trigger counts as held
+    /// past half travel, ⧉ is Back and ☰ is Start. The rear grips, ⋯ and both trackpads go too:
+    /// a click lights the pad, a touch adds its finger as `<pad>X`/`<pad>Y`. `pref` names the
+    /// pad, which the pads push shows as a twin or not at all.
     @MainActor public static func padTest(sc2 manager: GamepadManager) -> String? {
-        manager.sc2MenuState.map { padTest(sc2: $0) }
+        manager.sc2MenuState.map { padTest(sc2: $0, kind: manager.sc2ReaderKind) }
     }
 
-    static func padTest(sc2 s: Sc2Device.State) -> String {
+    static func padTest(
+        sc2 s: Sc2Device.State, kind: PunktfunkConnection.GamepadType? = nil
+    ) -> String {
         let buttons: [(String, UInt32)] = [
             ("A", Sc2Device.btnA), ("B", Sc2Device.btnB), ("X", Sc2Device.btnX),
             ("Y", Sc2Device.btnY), ("LB", Sc2Device.btnLB), ("RB", Sc2Device.btnRB),
@@ -291,16 +331,29 @@ public enum ConsoleJSON {
             ("Guide", Sc2Device.btnSteam), ("LS", Sc2Device.btnL3), ("RS", Sc2Device.btnR3),
             ("Up", Sc2Device.btnDpadUp), ("Down", Sc2Device.btnDpadDown),
             ("Left", Sc2Device.btnDpadLeft), ("Right", Sc2Device.btnDpadRight),
+            ("Misc", Sc2Device.btnQAM), ("L4", Sc2Device.btnL4), ("R4", Sc2Device.btnR4),
+            ("L5", Sc2Device.btnL5), ("R5", Sc2Device.btnR5),
+            ("Touchpad", Sc2Device.btnRPadClick), ("LPad", Sc2Device.btnLPadClick),
         ]
         var held = buttons.filter { s.buttons & $0.1 != 0 }.map(\.0)
         if s.lt > 127 { held.append("LT") }
         if s.rt > 127 { held.append("RT") }
-        let axes: [[Any]] = [
+        var axes: [[Any]] = [
             ["LX", Float(s.lsX) / 32767], ["LY", -Float(s.lsY) / 32767],
             ["RX", Float(s.rsX) / 32767], ["RY", -Float(s.rsY) / 32767],
             ["LT", Float(s.lt) / 255], ["RT", Float(s.rt) / 255],
         ]
-        return string(["held": held, "axes": axes])
+        let pads: [(String, UInt32, Int32, Int32)] = [
+            ("Touchpad", Sc2Device.btnRPadTouch, s.rpadX, s.rpadY),
+            ("LPad", Sc2Device.btnLPadTouch, s.lpadX, s.lpadY),
+        ]
+        for (name, touch, x, y) in pads where s.buttons & touch != 0 {
+            axes.append(["\(name)X", Float(x) / 32768])
+            axes.append(["\(name)Y", -Float(y) / 32768])
+        }
+        var doc: [String: Any] = ["held": held, "axes": axes]
+        if let kind { doc["pref"] = kind.rawValue }
+        return string(doc)
     }
 
     /// The catalog with each preset's overrides, so a settings row can say when a host's bound
@@ -378,7 +431,8 @@ public enum ConsoleJSON {
 
     // MARK: - wake and pair
 
-    /// The `Wake`'s `req`; epoch 0 for a wake this app started on its own.
+    /// The `req` for work the console did not ask for, and a command's fallback when it carried
+    /// none. Epoch 0 is no request.
     public static let unasked: [String: Any] = ["host": "", "epoch": 0]
 
     public static func wake(

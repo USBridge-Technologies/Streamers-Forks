@@ -7,9 +7,10 @@
 //! Output is three planes (Y full-res; Cb/Cr half-res, or full-res on 4:4:4; R8, or R16
 //! UNORM at 10-bit), drawn by fragment passes where pyrowave prefers them, else by compute.
 //! Encoder RG packing is invalid here (`pyrowave.h`). Colour is the negotiated `ColorInfo`;
-//! the bitstream has no VUI. A plane-set ring keeps decode off a set the presenter samples.
+//! the sequence header's colour bits go unread. A plane-set ring keeps decode off a set the
+//! presenter samples.
 //!
-//! pyrowave 0.4.0 needs instance/device create-infos alive for the shared device.
+//! pyrowave needs the instance/device create-infos alive for the shared device.
 //! The presenter does not pin its originals, so [`Hold`] reconstructs content-equivalent
 //! ones from [`VulkanDecodeDevice`]. Pointer identity is not required.
 //!
@@ -21,6 +22,7 @@
 //! device, which outlives the decoder; `pw_dev`, `pw_dec`, the rings, `cmds` and the
 //! timeline are this decoder's own; the shared queue is touched only under `queue_lock`.
 
+pub mod features;
 mod payload;
 
 use crate::video_color::ColorDesc;
@@ -31,7 +33,7 @@ use ash::vk::Handle as _;
 use punktfunk_core::au::{AuBuf, AuMemory};
 use pyrowave_sys as pw;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Slots, each a plane set and a command buffer. Decode writes slot N while N-1 may still be
@@ -68,6 +70,16 @@ fn check_resize(width: u32, height: u32, device_max: u32, retired: usize) -> Res
     }
     if retired >= MAX_RETIRED {
         bail!("pyrowave resize to {width}x{height} waits for {retired} superseded rings");
+    }
+    Ok(())
+}
+
+/// Whether the decoder may open at `width`×`height`: the bound [`check_resize`] keeps, and
+/// even axes for 4:2:0. The open size comes from the host's Welcome or mode switch.
+fn check_open(width: u32, height: u32, chroma444: bool, device_max: u32) -> Result<()> {
+    check_resize(width, height, device_max, 0)?;
+    if !chroma444 && (width % 2 != 0 || height % 2 != 0) {
+        bail!("pyrowave 4:2:0 needs even dimensions (got {width}x{height})");
     }
     Ok(())
 }
@@ -124,6 +136,12 @@ fn au_dims(au: &[u8], aligned: bool, wire_window: usize) -> Option<(u32, u32)> {
     seq_header_dims(&win[4..4 + used])
 }
 
+/// The Vulkan version the lane runs the device at: the one its creator reports, capped at
+/// the newest this lane uses.
+fn device_api(vkd: &VulkanDecodeDevice) -> u32 {
+    vkd.api_version.min(vk::API_VERSION_1_3)
+}
+
 /// Content-equivalent reconstruction of the presenter device's create-infos, pinned for
 /// the `pyrowave_device` lifetime. Heap boxes: moving `Hold` moves only pointers.
 struct Hold {
@@ -135,10 +153,7 @@ struct Hold {
     instance_ci: Box<vk::InstanceCreateInfo<'static>>,
     _queue_prio: Box<[f32; 1]>,
     _queue_cis: Vec<vk::DeviceQueueCreateInfo<'static>>,
-    _feat2: Box<vk::PhysicalDeviceFeatures2<'static>>,
-    _v11: Box<vk::PhysicalDeviceVulkan11Features<'static>>,
-    _v12: Box<vk::PhysicalDeviceVulkan12Features<'static>>,
-    _v13: Box<vk::PhysicalDeviceVulkan13Features<'static>>,
+    _features: features::Chain,
     device_ci: Box<vk::DeviceCreateInfo<'static>>,
 }
 
@@ -149,8 +164,8 @@ impl Hold {
         let dev_ext_names = vkd.device_extensions.clone();
         let dev_ext_ptrs: Vec<*const c_char> = dev_ext_names.iter().map(|c| c.as_ptr()).collect();
 
-        let mut app_info =
-            Box::new(vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3));
+        // pyrowave runs the device at the lower of this and the device's own version.
+        let mut app_info = Box::new(vk::ApplicationInfo::default().api_version(device_api(vkd)));
         let mut instance_ci = Box::new(vk::InstanceCreateInfo::default());
         instance_ci.p_application_info = &mut *app_info;
         instance_ci.enabled_extension_count = inst_ext_ptrs.len() as u32;
@@ -175,30 +190,23 @@ impl Hold {
         }
 
         // Facts the presenter enabled at device create; pyrowave keys its paths off these.
-        let mut feat2 = Box::new(vk::PhysicalDeviceFeatures2::default());
-        feat2.features.shader_int16 = vkd.f_shader_int16 as u32;
-        let mut v11 = Box::new(
-            vk::PhysicalDeviceVulkan11Features::default()
-                .sampler_ycbcr_conversion(vkd.f_sampler_ycbcr),
-        );
-        let mut v12 = Box::new(
-            vk::PhysicalDeviceVulkan12Features::default()
-                .timeline_semaphore(vkd.f_timeline_semaphore)
-                .storage_buffer8_bit_access(vkd.f_storage_buffer8)
-                .shader_float16(vkd.f_shader_float16),
-        );
-        let mut v13 = Box::new(
-            vk::PhysicalDeviceVulkan13Features::default()
-                .synchronization2(vkd.f_synchronization2)
-                .subgroup_size_control(vkd.f_subgroup_size_control)
-                .compute_full_subgroups(vkd.f_compute_full_subgroups),
-        );
-        feat2.p_next = &mut *v11 as *mut _ as *mut c_void;
-        v11.p_next = &mut *v12 as *mut _ as *mut c_void;
-        v12.p_next = &mut *v13 as *mut _ as *mut c_void;
+        let mut chain = features::Chain::new(device_api(vkd), |name| {
+            dev_ext_names.iter().any(|e| e.as_c_str() == name)
+        });
+        chain.enable(features::Facts {
+            int16: vkd.f_shader_int16,
+            storage8: vkd.f_storage_buffer8,
+            storage16: vkd.f_storage_buffer16,
+            float16: vkd.f_shader_float16,
+            timeline: vkd.f_timeline_semaphore,
+            size_control: vkd.f_subgroup_size_control,
+            full_subgroups: vkd.f_compute_full_subgroups,
+            sync2: vkd.f_synchronization2,
+            sampler_ycbcr: vkd.f_sampler_ycbcr,
+        });
 
         let mut device_ci = Box::new(vk::DeviceCreateInfo::default());
-        device_ci.p_next = &*feat2 as *const _ as *const c_void;
+        device_ci.p_next = chain.as_ptr();
         device_ci.queue_create_info_count = queue_cis.len() as u32;
         device_ci.p_queue_create_infos = queue_cis.as_ptr();
         device_ci.enabled_extension_count = dev_ext_ptrs.len() as u32;
@@ -213,10 +221,7 @@ impl Hold {
             instance_ci,
             _queue_prio: queue_prio,
             _queue_cis: queue_cis,
-            _feat2: feat2,
-            _v11: v11,
-            _v12: v12,
-            _v13: v13,
+            _features: chain,
             device_ci,
         }
     }
@@ -250,7 +255,7 @@ pub struct PyroWavePlanarFrame {
     pub height: u32,
     pub color: ColorDesc,
     /// R16 planes of MSB-packed 10-bit codes, else R8. Follows the session's depth, not its
-    /// transfer: a Linux host sends 10-bit SDR.
+    /// transfer: a host can send 10-bit SDR.
     pub ten_bit: bool,
     /// Independently decodable — always a clean re-anchor.
     pub keyframe: bool,
@@ -259,37 +264,209 @@ pub struct PyroWavePlanarFrame {
     pub turn: u64,
 }
 
-/// One timeline semaphore per decoder; each decode submit signals its frame's `turn`. Shared
-/// so another thread can wait for a frame. The last holder destroys the semaphore, and must
-/// drop before the device does.
+/// When each decode is done: every decode submit signals its frame's `turn`, in order.
+/// Shared so another thread can wait for a frame. The last holder destroys the handles, and
+/// must drop before the device does.
 pub struct DecodeTimeline {
     device: ash::Device,
-    sem: vk::Semaphore,
+    sync: TurnSync,
+}
+
+enum TurnSync {
+    /// One timeline semaphore counting finished turns. `khr` holds the extension's entry
+    /// points on a device below 1.2, where the core ones are absent.
+    Timeline {
+        sem: vk::Semaphore,
+        khr: Option<ash::khr::timeline_semaphore::Device>,
+    },
+    /// A device without timeline semaphores: a fence per ring slot, and two binary
+    /// semaphores taken in turn so each submit runs after the one before.
+    Fences {
+        chain: [vk::Semaphore; 2],
+        slots: Mutex<[FenceSlot; RING]>,
+        /// Notified when a waiter leaves a fence.
+        left: Condvar,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct FenceSlot {
+    fence: vk::Fence,
+    /// The turn its submit signals; 0 while it has none.
+    turn: u64,
+    /// Threads waiting on `fence`, which is reset only at zero.
+    waiters: u32,
+}
+
+/// What one decode submit waits on, signals and is fenced by.
+struct TurnSubmit {
+    wait: Option<vk::Semaphore>,
+    signal: vk::Semaphore,
+    fence: vk::Fence,
+    /// The values to wait for and to signal, on a timeline semaphore.
+    values: Option<[u64; 2]>,
 }
 
 impl DecodeTimeline {
+    /// # Safety
+    ///
+    /// `device` is the live device of `instance` and outlives the timeline.
+    unsafe fn new(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        vkd: &VulkanDecodeDevice,
+    ) -> Result<DecodeTimeline> {
+        // Built first, so an early error drops what exists: destroying null is a no-op.
+        let mut timeline = DecodeTimeline {
+            device: device.clone(),
+            sync: TurnSync::Fences {
+                chain: [vk::Semaphore::null(); 2],
+                slots: Mutex::default(),
+                left: Condvar::new(),
+            },
+        };
+        // SAFETY: fn contract; every create-info is a local.
+        unsafe {
+            if vkd.f_timeline_semaphore {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE)
+                    .initial_value(0);
+                timeline.sync = TurnSync::Timeline {
+                    sem: device.create_semaphore(
+                        &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                        None,
+                    )?,
+                    khr: (device_api(vkd) < vk::API_VERSION_1_2)
+                        .then(|| ash::khr::timeline_semaphore::Device::new(instance, device)),
+                };
+            } else if let TurnSync::Fences { chain, slots, .. } = &mut timeline.sync {
+                for sem in chain {
+                    *sem = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                }
+                for slot in slots.get_mut().unwrap_or_else(|e| e.into_inner()) {
+                    slot.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                }
+            }
+        }
+        Ok(timeline)
+    }
+
     /// Block until frame `turn` has decoded, or `timeout` passes.
     pub fn wait(&self, turn: u64, timeout: Duration) -> Result<()> {
-        let sems = [self.sem];
-        let values = [turn];
-        // SAFETY: `sem` is this timeline's live semaphore; the wait info borrows locals.
-        unsafe {
-            self.device.wait_semaphores(
-                &vk::SemaphoreWaitInfo::default()
+        let timeout = timeout.as_nanos() as u64;
+        match &self.sync {
+            TurnSync::Timeline { sem, khr } => {
+                let sems = [*sem];
+                let values = [turn];
+                let info = vk::SemaphoreWaitInfo::default()
                     .semaphores(&sems)
-                    .values(&values),
-                timeout.as_nanos() as u64,
-            )
+                    .values(&values);
+                // SAFETY: `sem` is this timeline's live semaphore; the wait info borrows locals.
+                unsafe {
+                    match khr {
+                        Some(khr) => khr.wait_semaphores(&info, timeout),
+                        None => self.device.wait_semaphores(&info, timeout),
+                    }
+                }
+            }
+            TurnSync::Fences { slots, left, .. } => {
+                let lock = || slots.lock().unwrap_or_else(|e| e.into_inner());
+                let mut held = lock();
+                // A turn no slot holds was waited for before its slot moved on.
+                let Some(i) = held.iter().position(|s| s.turn == turn && turn != 0) else {
+                    return Ok(());
+                };
+                let fence = held[i].fence;
+                held[i].waiters += 1;
+                drop(held);
+                // SAFETY: `fence` is live, and not reset while `waiters` counts this thread.
+                let waited = unsafe { self.device.wait_for_fences(&[fence], true, timeout) };
+                lock()[i].waiters -= 1;
+                left.notify_all();
+                waited
+            }
         }
         .context("pyrowave decode timeline")
+    }
+
+    /// A turn whose decode is done, and with it every turn before: the latest one known.
+    fn done(&self) -> u64 {
+        match &self.sync {
+            // SAFETY: `sem` is this timeline's live semaphore.
+            TurnSync::Timeline { sem, khr } => unsafe {
+                match khr {
+                    Some(khr) => khr.get_semaphore_counter_value(*sem),
+                    None => self.device.get_semaphore_counter_value(*sem),
+                }
+            }
+            .unwrap_or(0),
+            TurnSync::Fences { slots, .. } => slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                // SAFETY: `fence` is this timeline's live fence; the status call only reads.
+                .filter(|s| unsafe { self.device.get_fence_status(s.fence) }.unwrap_or(false))
+                .map(|s| s.turn)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    /// What `turn`'s submit takes, from ring slot `slot`. The slot's last decode is done:
+    /// its fence is reset here, once no thread still waits on it.
+    fn arm(&self, slot: usize, turn: u64) -> Result<TurnSubmit> {
+        match &self.sync {
+            TurnSync::Timeline { sem, .. } => Ok(TurnSubmit {
+                wait: Some(*sem),
+                signal: *sem,
+                fence: vk::Fence::null(),
+                values: Some([turn - 1, turn]),
+            }),
+            TurnSync::Fences { chain, slots, left } => {
+                let mut held = slots.lock().unwrap_or_else(|e| e.into_inner());
+                while held[slot].waiters != 0 {
+                    held = left.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held[slot].turn = 0;
+                let fence = held[slot].fence;
+                // SAFETY: `fence` is live, signalled or never submitted, and unwatched.
+                unsafe { self.device.reset_fences(&[fence]) }?;
+                Ok(TurnSubmit {
+                    // Turn 1 follows nothing; each later one takes what the last signalled.
+                    wait: (turn > 1).then(|| chain[(turn - 1) as usize % 2]),
+                    signal: chain[turn as usize % 2],
+                    fence,
+                    values: None,
+                })
+            }
+        }
+    }
+
+    /// `slot`'s submit for `turn` is on the queue: waiters may find it.
+    fn armed(&self, slot: usize, turn: u64) {
+        if let TurnSync::Fences { slots, .. } = &self.sync {
+            slots.lock().unwrap_or_else(|e| e.into_inner())[slot].turn = turn;
+        }
     }
 }
 
 impl Drop for DecodeTimeline {
     fn drop(&mut self) {
         // SAFETY: the decoder idles the queue before it lets go, so no submit still signals
-        // `sem`, and every other holder is done waiting on it.
-        unsafe { self.device.destroy_semaphore(self.sem, None) };
+        // these, and every other holder is done waiting on them. Null is a no-op.
+        unsafe {
+            match &mut self.sync {
+                TurnSync::Timeline { sem, .. } => self.device.destroy_semaphore(*sem, None),
+                TurnSync::Fences { chain, slots, .. } => {
+                    for sem in chain {
+                        self.device.destroy_semaphore(*sem, None);
+                    }
+                    for slot in slots.get_mut().unwrap_or_else(|e| e.into_inner()) {
+                        self.device.destroy_fence(slot.fence, None);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -495,6 +672,8 @@ pub struct PyroWaveDecoder {
     /// The iDWT runs as fragment passes into the planes, pyrowave's pick for the GPU
     /// (Mali, Qualcomm's driver), when the plane format takes colour attachments.
     fragment: bool,
+    /// The layout those passes hold the planes in: sync2's where the device has it.
+    attachment_layout: vk::ImageLayout,
     /// Per slot: written once. First use transitions from UNDEFINED, later ones from
     /// GENERAL.
     initialized: [bool; RING],
@@ -512,7 +691,7 @@ pub struct PyroWaveDecoder {
     /// Session-fixed ([`Welcome::chroma_format`]). A seq-header mismatch fails upstream,
     /// never silently.
     chroma444: bool,
-    /// Negotiated [`Welcome::color`]. The wavelet bitstream has no VUI.
+    /// Negotiated [`Welcome::color`]. The sequence header's colour bits go unread.
     color: ColorDesc,
     /// Depth ≥10: `R16_UNORM` planes carry P010-style studio codes; the presenter
     /// samples them as depth-10 MSB-packed rows.
@@ -556,6 +735,8 @@ pub struct DecodeSplit {
 unsafe impl Send for PyroWaveDecoder {}
 
 impl PyroWaveDecoder {
+    /// Open a decoder at the host's `width`×`height` on the presenter's device. A size
+    /// [`check_open`] refuses fails before anything is allocated.
     pub fn new(
         vkd: &VulkanDecodeDevice,
         width: u32,
@@ -565,11 +746,8 @@ impl PyroWaveDecoder {
         color: ColorDesc,
         hdr16: bool,
     ) -> Result<PyroWaveDecoder> {
-        if !vkd.pyrowave_decode || !vkd.f_timeline_semaphore {
+        if !vkd.pyrowave_decode {
             bail!("presenter device lacks the PyroWave compute feature set");
-        }
-        if !chroma444 && (width % 2 != 0 || height % 2 != 0) {
-            bail!("pyrowave 4:2:0 needs even dimensions (got {width}x{height})");
         }
         // SAFETY: `vkd` handles are the presenter's live instance/device (it outlives
         // the decoder). `Hold` pins reconstructed create-infos for the pyrowave device.
@@ -613,6 +791,7 @@ impl PyroWaveDecoder {
         let max_dim = unsafe { instance.get_physical_device_properties(pdev) }
             .limits
             .max_image_dimension2_d;
+        check_open(width, height, chroma444, max_dim)?;
         let plane_fmt = if hdr16 {
             vk::Format::R16_UNORM
         } else {
@@ -714,7 +893,7 @@ impl PyroWaveDecoder {
         };
 
         // SAFETY: fn contract; every create-info is a local that outlives its call.
-        let (cmd_pool, cmds, sem) = unsafe {
+        let (cmd_pool, cmds, timeline) = unsafe {
             let cmd_pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(vkd.graphics_qf)
@@ -730,14 +909,8 @@ impl PyroWaveDecoder {
                 )?
                 .try_into()
                 .expect("RING buffers requested");
-            let mut kind = vk::SemaphoreTypeCreateInfo::default()
-                .semaphore_type(vk::SemaphoreType::TIMELINE)
-                .initial_value(0);
-            let sem = device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
-                None,
-            )?;
-            (cmd_pool, cmds, sem)
+            let timeline = Arc::new(DecodeTimeline::new(&instance, &device, vkd)?);
+            (cmd_pool, cmds, timeline)
         };
 
         tracing::info!(
@@ -746,10 +919,6 @@ impl PyroWaveDecoder {
             idwt = if fragment { "fragment" } else { "compute" },
             "PyroWave decoder open on the presenter's device"
         );
-        let timeline = Arc::new(DecodeTimeline {
-            device: device.clone(),
-            sem,
-        });
         Ok(PyroWaveDecoder {
             device,
             queue,
@@ -759,6 +928,11 @@ impl PyroWaveDecoder {
             pw_dec,
             ring,
             fragment,
+            attachment_layout: if vkd.f_synchronization2 {
+                vk::ImageLayout::ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            },
             initialized: [false; RING],
             retired: Vec::new(),
             next: 0,
@@ -1053,14 +1227,20 @@ impl PyroWaveDecoder {
 
     /// Let go of AUs whose decode is done, so their slots go back to the reassembler early.
     fn release_done(&mut self) {
-        // SAFETY: `sem` is this decoder's live timeline semaphore.
-        let done =
-            unsafe { self.device.get_semaphore_counter_value(self.timeline.sem) }.unwrap_or(0);
+        let done = self.timeline.done();
         for (au, &turn) in self.inflight.iter_mut().zip(&self.slot_turn) {
             if turn <= done {
                 *au = None;
             }
         }
+    }
+
+    /// Frames were lost ahead of the next AU: forget pyrowave's frame count. It is 3 bits,
+    /// and pyrowave takes a frame 4 to 7 counts on for an old one and one 8 counts on for
+    /// the same one, so three to seven lost frames would cost up to five more.
+    pub fn lost_before(&mut self) {
+        // SAFETY: `pw_dec` is this decoder's live decoder; no packet is queued between AUs.
+        unsafe { pw::pyrowave_decoder_clear(self.pw_dec) };
     }
 
     /// [`Self::decode_frame`] for an AU in payload memory, read where it lies. Anything else is
@@ -1158,7 +1338,9 @@ impl PyroWaveDecoder {
     }
 
     /// Decode what the pushes queued. `keep` is the AU the packets lie in, held until its decode
-    /// is done; a frame not decoded clears pyrowave's offsets into it.
+    /// is done. Every exit that records no decode clears pyrowave's queued packets, so an AU that
+    /// is not decoded leaves nothing queued behind it. A decoded partial keeps its packets for
+    /// the next AU of its sequence; vendor patch 0019 caps the copied ones.
     fn submit_parsed(
         &mut self,
         complete: bool,
@@ -1166,10 +1348,8 @@ impl PyroWaveDecoder {
         keep: Option<AuBuf>,
     ) -> Result<Option<PyroWavePlanarFrame>> {
         let skip = |dec: &mut Self| {
-            if keep.is_some() {
-                // SAFETY: `pw_dec` is this decoder's live decoder.
-                unsafe { pw::pyrowave_decoder_clear(dec.pw_dec) };
-            }
+            // SAFETY: `pw_dec` is this decoder's live decoder.
+            unsafe { pw::pyrowave_decoder_clear(dec.pw_dec) };
         };
         if let Some(e) = push_err {
             skip(self);
@@ -1193,11 +1373,15 @@ impl PyroWaveDecoder {
 
         let slot = self.next;
         // Frame N-RING was the slot's last: its command buffer, planes and AU are free after it.
-        self.timeline.wait(self.slot_turn[slot], DECODE_TIMEOUT)?;
+        if let Err(e) = self.timeline.wait(self.slot_turn[slot], DECODE_TIMEOUT) {
+            skip(self);
+            return Err(e);
+        }
         self.inflight[slot] = None;
         self.next = (self.next + 1) % RING;
         let turn = self.turn + 1;
         if let Err(e) = self.record_and_submit(slot, turn) {
+            skip(self);
             // The buffer may still be recording or on the GPU, and the pump keeps this decoder:
             // idle the queue, then reset the buffer so the next frame can begin on it.
             let _guard = self.queue_lock.guard();
@@ -1283,28 +1467,27 @@ impl PyroWaveDecoder {
         };
         // Every reader of a decoded slot (same queue): CSC sampling, or the native lane's
         // chroma pass and luma copy.
-        let readers = vk::PipelineStageFlags2::FRAGMENT_SHADER
-            | vk::PipelineStageFlags2::COMPUTE_SHADER
-            | vk::PipelineStageFlags2::COPY;
-        // pyrowave's render passes take the planes in ATTACHMENT_OPTIMAL and leave them there.
+        let readers = vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::COMPUTE_SHADER
+            | vk::PipelineStageFlags::TRANSFER;
+        // pyrowave's render passes take the planes in the attachment layout and leave them
+        // there. Which one follows sync2, as in Granite.
         let (write_stage, write_access, write_layout) = if self.fragment {
             (
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::ImageLayout::ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                self.attachment_layout,
             )
         } else {
             (
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::SHADER_WRITE,
                 vk::ImageLayout::GENERAL,
             )
         };
         let to_write = |img| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(readers)
-                .src_access_mask(vk::AccessFlags2::NONE)
-                .dst_stage_mask(write_stage)
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
                 .dst_access_mask(write_access)
                 .old_layout(old_layout)
                 .new_layout(write_layout)
@@ -1315,9 +1498,14 @@ impl PyroWaveDecoder {
         let pre: Vec<_> = imgs.iter().map(|&i| to_write(i)).collect();
         // SAFETY: `cmd` is recording (begun above); `pre` names this decoder's ring images.
         unsafe {
-            dev.cmd_pipeline_barrier2(
+            dev.cmd_pipeline_barrier(
                 cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&pre),
+                readers,
+                write_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre,
             )
         };
 
@@ -1330,7 +1518,7 @@ impl PyroWaveDecoder {
             pw::VkFormat_VK_FORMAT_R8_UNORM
         };
         let plane = |img: vk::Image, w: u32, h: u32| pw::pyrowave_image_view {
-            image: img.as_raw() as usize as pw::VkImage,
+            image: payload::pw_handle(img.as_raw()),
             width: w,
             height: h,
             image_format: fmt,
@@ -1376,15 +1564,9 @@ impl PyroWaveDecoder {
         // Decode writes → every reader, in GENERAL: what their descriptors and copies use.
         // The native lane's own barrier waits on compute only, so this one covers it.
         let to_read = |img| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(write_stage)
+            vk::ImageMemoryBarrier::default()
                 .src_access_mask(write_access)
-                .dst_stage_mask(readers)
-                .dst_access_mask(
-                    vk::AccessFlags2::SHADER_SAMPLED_READ
-                        | vk::AccessFlags2::SHADER_STORAGE_READ
-                        | vk::AccessFlags2::TRANSFER_READ,
-                )
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
                 .old_layout(write_layout)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .image(img)
@@ -1393,38 +1575,47 @@ impl PyroWaveDecoder {
         let post: Vec<_> = imgs.iter().map(|&i| to_read(i)).collect();
         // SAFETY: `cmd` is still recording; `post` names this decoder's ring images.
         unsafe {
-            dev.cmd_pipeline_barrier2(
+            dev.cmd_pipeline_barrier(
                 cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&post),
+                write_stage,
+                readers,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &post,
             );
             dev.end_command_buffer(cmd)?;
         }
         self.split.record_us = record_started.elapsed().as_micros() as u32;
         // The frame before this one goes to the screen first.
         self.queue_lock.yield_to_present();
-        // pyrowave keeps one payload buffer and one coefficient set per decoder and opens with
-        // copies into them: wait for the decode before, and only that, not the present after it.
-        let sems = [self.timeline.sem];
-        let after = [turn - 1];
-        let values = [turn];
+        // pyrowave keeps one payload buffer and one coefficient set per decoder: wait for the
+        // decode before, and only that, not the present after it.
+        let sync = self.timeline.arm(slot, turn)?;
+        let wait: Vec<vk::Semaphore> = sync.wait.into_iter().collect();
+        let signal = [sync.signal];
+        let (after, values) = sync.values.map_or(([0], [0]), |[a, v]| ([a], [v]));
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
         let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&after)
             .signal_semaphore_values(&values);
         let cmds = [cmd];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&sems)
-            .wait_dst_stage_mask(&stages)
+        let mut submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait)
+            .wait_dst_stage_mask(&stages[..wait.len()])
             .command_buffers(&cmds)
-            .signal_semaphores(&sems)
-            .push_next(&mut timeline);
+            .signal_semaphores(&signal);
+        if sync.values.is_some() {
+            submit = submit.push_next(&mut timeline);
+        }
         {
             let _guard = self.queue_lock.guard();
             // SAFETY: `queue` external sync is `queue_lock`, held above; `cmd` is executable;
-            // `turn` is above every value signalled so far and `turn - 1` was signalled or is
-            // submitted ahead of us; the submit borrows locals.
-            unsafe { dev.queue_submit(self.queue, &[submit], vk::Fence::null()) }?;
+            // turn - 1's submit signals what this one waits on, and leaves what it signals
+            // unsignalled or below `turn`; the fence is reset; the submit borrows locals.
+            unsafe { dev.queue_submit(self.queue, &[submit], sync.fence) }?;
         }
+        self.timeline.armed(slot, turn);
         self.last_submit = Instant::now();
         Ok(())
     }
@@ -1506,7 +1697,7 @@ impl Drop for PyroWaveDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{au_dims, check_resize, push_in_place, seq_header_dims, MAX_RETIRED};
+    use super::{au_dims, check_open, check_resize, push_in_place, seq_header_dims, MAX_RETIRED};
 
     /// LE encoding of `BitstreamSequenceHeader` (pyrowave_common.hpp): word 0 =
     /// width_minus_1:14 | height_minus_1:14 | sequence:3 | extended:1; word 1 =
@@ -1575,6 +1766,18 @@ mod tests {
         // Alternating sizes cannot stack rings.
         assert!(ok(1920, 1080, 16384, MAX_RETIRED - 1));
         assert!(!ok(1920, 1080, 16384, MAX_RETIRED));
+    }
+
+    /// An open takes the resize bound, so a Welcome mode past the codec wall or the device
+    /// is refused before anything is allocated.
+    #[test]
+    fn an_open_is_bounded_like_a_resize() {
+        assert!(check_open(1920, 1080, false, 16384).is_ok());
+        assert!(check_open(1921, 1080, true, 16384).is_ok());
+        assert!(check_open(32768, 32768, true, 32768).is_err());
+        assert!(check_open(8194, 1080, false, 16384).is_err());
+        assert!(check_open(4098, 2160, false, 4096).is_err());
+        assert!(check_open(1921, 1080, false, 16384).is_err());
     }
 
     #[test]

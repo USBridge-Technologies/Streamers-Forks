@@ -2,6 +2,7 @@ package io.unom.punktfunk
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.view.KeyEvent
@@ -21,8 +22,8 @@ import io.unom.punktfunk.kit.R
  *
  * It hands every key to the focused stream ([stream], set by [MainActivity]) and consumes what the
  * stream owns. It asks for keys only while a stream holds the window: every filtered key, in any
- * app, waits up to 500 ms for this process to answer, and a late one lands as a long press. It
- * never reads window content.
+ * app, waits up to 500 ms (AOSP 10 through main) for this process to answer, and a late one lands
+ * as a long press. It never reads window content.
  */
 class KeyCaptureService : AccessibilityService() {
     override fun onServiceConnected() {
@@ -72,13 +73,29 @@ class KeyCaptureService : AccessibilityService() {
 
         private const val PREFS = "punktfunk_key_capture"
         private const val K_ANSWERED = "disclosure_answered"
+        private const val K_ESC_ANSWERED = "esc_prompt_answered"
 
-        /** The launch prompt has been answered once; after that only Settings offers it. */
+        /** The manifest declares the service. The Meta Quest build leaves it out: Meta prohibits
+         *  BIND_ACCESSIBILITY_SERVICE. */
+        fun installed(context: Context): Boolean = runCatching {
+            @Suppress("DEPRECATION") // the flags-object overload is API 33+
+            context.packageManager.getServiceInfo(ComponentName(context, KeyCaptureService::class.java), 0)
+        }.isSuccess
+
+        /** The plain launch prompt has been answered once. */
         fun disclosureAnswered(context: Context): Boolean =
             prefs(context).getBoolean(K_ANSWERED, false)
 
-        fun markDisclosureAnswered(context: Context) {
-            prefs(context).edit().putBoolean(K_ANSWERED, true).apply()
+        /** The Esc prompt ([KeyCapturePrompt.ESC]) has been answered once. */
+        fun escPromptAnswered(context: Context): Boolean =
+            prefs(context).getBoolean(K_ESC_ANSWERED, false)
+
+        /** Records an answer to the launch prompt. An answer to the Esc prompt ([escPrompt])
+         *  answers the plain prompt too. */
+        fun markDisclosureAnswered(context: Context, escPrompt: Boolean = false) {
+            val edit = prefs(context).edit().putBoolean(K_ANSWERED, true)
+            if (escPrompt) edit.putBoolean(K_ESC_ANSWERED, true)
+            edit.apply()
         }
 
         private fun prefs(context: Context) =
@@ -86,15 +103,43 @@ class KeyCaptureService : AccessibilityService() {
     }
 }
 
+/** Which launch prompt the key service gets: none, the plain one, or the Esc prompt, which opens
+ *  with the Esc paragraph. */
+enum class KeyCapturePrompt { NONE, PLAIN, ESC }
+
+/**
+ * The launch prompt, decided once at launch. Only where the service matters: a hardware keyboard,
+ * not a TV. The plain prompt shows until it is answered once.
+ *
+ * From Android 17 (API 37) a window with a back callback never receives a Back key; the stream's
+ * ring always has one. A keyboard whose Esc arrives as Back ([isEscAsBackKeyboard]) then reaches
+ * the stream only through the service, so the Esc prompt shows once more for it, with its own
+ * answer.
+ */
+fun keyCapturePrompt(
+    tv: Boolean,
+    keyboard: Boolean,
+    escAsBackKeyboard: Boolean,
+    sdk: Int,
+    answered: Boolean,
+    escAnswered: Boolean,
+): KeyCapturePrompt = when {
+    tv -> KeyCapturePrompt.NONE
+    escAsBackKeyboard && sdk >= 37 && !escAnswered -> KeyCapturePrompt.ESC
+    keyboard && !answered -> KeyCapturePrompt.PLAIN
+    else -> KeyCapturePrompt.NONE
+}
+
 /**
  * The prominent disclosure Play requires before the service is turned on, because Punktfunk is not
  * an accessibility tool: what the service receives, where it goes, and an explicit Agree. It stands
  * alone; Play rejects one that shares a prompt with other disclosures. Agree opens Android's
- * Accessibility page; either answer closes the prompt. The `android_keycapture_*` messages match
- * the Play listing paragraph in `clients/android/store/play-listing.md`.
+ * Accessibility page; either answer closes the prompt. As the Esc prompt ([escPrompt]) it opens
+ * with why this keyboard needs the service. The why, what and how paragraphs match the Play
+ * listing paragraph in `clients/android/store/play-listing.md`.
  */
 @Composable
-fun KeyCaptureDisclosure(onDismiss: () -> Unit) {
+fun KeyCaptureDisclosure(escPrompt: Boolean = false, onDismiss: () -> Unit) {
     val context = LocalContext.current
     PunktfunkDialog(
         title = stringResource(R.string.android_keycapture_title),
@@ -108,6 +153,7 @@ fun KeyCaptureDisclosure(onDismiss: () -> Unit) {
             DialogAction(stringResource(R.string.android_keycapture_decline), onClick = onDismiss),
         ),
     ) {
+        if (escPrompt) PromptText(stringResource(R.string.android_keycapture_body_esc_back))
         PromptText(stringResource(R.string.android_keycapture_body_why))
         PromptText(stringResource(R.string.android_keycapture_body_what))
         PromptText(stringResource(R.string.android_keycapture_body_how))

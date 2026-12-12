@@ -1,17 +1,17 @@
 # Does the NixOS module actually evaluate, and does it still render the drop-ins we decided on?
-# The units under them are the packages' own (scripts/*.service); vm-test.nix runs them.
+# The units under them are the packages' own (scripts/*.service, packaging/linux/*.service);
+# vm-test.nix runs them.
 #
-# WHY THIS FILE EXISTS. `nix flake check` does NOT check `nixosModules`. It forces the value and
-# asserts it is a lambda taking an open attribute set — nothing more; nix's own source carries
-# `// FIXME: if we have a 'nixpkgs' input, use it to check the module.` MEASURED: a flake whose
-# `nixosModules.default` sets a nonexistent OPTION, references a nonexistent `pkgs` attribute AND
-# calls a nonexistent `lib` function passes clean, printing the thoroughly reassuring
+# WHY THIS FILE EXISTS. `nix flake check` does NOT evaluate `nixosModules`. Nix 2.24+ only forces
+# the value, and Determinate Nix 3.23 (CI's) only checks it is a function or an attribute set.
+# MEASURED: a flake whose `nixosModules.default` sets a nonexistent OPTION, references a
+# nonexistent `pkgs` attribute AND calls a nonexistent `lib` function passes clean, printing the
+# thoroughly reassuring
 #
 #     checking NixOS module 'nixosModules.default'... all checks passed!
 #
-# So every option name, type, `pkgs.*` reference and systemd directive in nixos-module.nix was
-# unverified by CI while reading as covered — on a flake whose own history is Nix regressions
-# reaching main invisibly (`nix build .#punktfunk-web` was broken for 553 commits).
+# So every option name, type, `pkgs.*` reference and systemd directive in nixos-module.nix would
+# be unverified by CI while reading as covered.
 #
 # HOW IT CLOSES THAT. Exposed as a flake `checks` output, so `nix flake check --no-build` — the leg
 # CI already runs — must INSTANTIATE it, and instantiating forces the `assert` below. Every
@@ -84,15 +84,15 @@ let
       ];
     }).config;
 
-  # Every scenario keeps `gamescopeHdr = false`: its default would pull a real (stub, here)
-  # gamescope onto the host unit's PATH, and nothing below is about that. `scripting` is left at
-  # its default (on with the host) precisely BECAUSE the runner belongs on that PATH — see the
-  # "not just in systemPackages" check.
+  # Every scenario whose units are read keeps `gamescopeHdr = false`: its default would pull a
+  # real (stub, here) gamescope onto the host unit's PATH, and nothing below is about that.
+  # `scripting` is left at its default (on with the host) precisely BECAUSE the runner belongs
+  # on that PATH — see the "not just in systemPackages" check.
   desktop = evalWith {
     services.punktfunk.host = {
       enable = true;
       users = [ "alice" ];
-      # Explicit: gamestream defaults to false now (opt-in on every route) — this fixture
+      # Explicit: gamestream defaults to false (opt-in on every route) — this fixture
       # is the one that proves opting IN still reaches the argv and the firewall.
       gamestream = true;
       gamescopeHdr = false;
@@ -125,6 +125,16 @@ let
       gamescopeHdr = false;
     };
     services.punktfunk.scripting.enable = false;
+  };
+
+  # A desktop host that opted out of the console.
+  desktopNoWeb = evalWith {
+    services.punktfunk.host = {
+      enable = true;
+      gamescopeHdr = false;
+      desktopSession = true;
+    };
+    services.punktfunk.web.enable = false;
   };
 
   clientOnly = evalWith { services.punktfunk.client.enable = true; };
@@ -211,7 +221,7 @@ let
     # as soon as anyone logs in as root), and `autoStart` puts these in default.target. Root's host
     # then wins the fixed ports and the desktop user's restarts forever on
     # `bind RTSP 48010: Address already in use` — every other listener in its log having bound
-    # fine, so it reads like an unrelated program. MEASURED on a real box before this was fixed.
+    # fine, so it reads like an unrelated program.
     {
       # `|` = TRIGGERING condition, which systemd ORs. Plain repeated ConditionUser= lines are
       # ANDed and would match nobody — the whole reason the prefix is there.
@@ -257,11 +267,27 @@ let
       name = "the encode-worker wrapper carries exactly cap_sys_nice=ep";
       ok = desktop.security.wrappers.punktfunk-encode-worker.capabilities == "cap_sys_nice=ep";
     }
+    {
+      name = "only the host's users run the encode-worker wrapper";
+      ok =
+        let
+          w = desktop.security.wrappers.punktfunk-encode-worker;
+        in
+        w.permissions == "u+rx,g+rx"
+        && w.group == "punktfunk"
+        && seats.security.wrappers.punktfunk-encode-worker.group == "punktfunk-games"
+        && lib.elem "punktfunk-games" seats.users.users.alice.extraGroups;
+    }
+    {
+      # A seat on a person's own account joins no group of ours; its unit carries the wrapper's.
+      name = "every seat's unit carries the encode-worker wrapper's group";
+      ok = hasSys seats "punktfunk-seat@.service" "SupplementaryGroups=punktfunk-games";
+    }
 
     # --- the desktop-login route (scripts/punktfunk-host-desktop-session.conf) -----------------
     # Asserted on the evaluated LISTS, not the rendered text: systemd renders `After=` as one
     # space-separated line, so `hasInfix "After=graphical-session.target"` silently depends on
-    # ordering — it failed against a correct module the first time this check ran.
+    # ordering.
     {
       name = "desktopSession binds the host to graphical-session.target";
       ok =
@@ -280,6 +306,28 @@ let
           u = appliance.systemd.user.services.punktfunk-host;
         in
         !(lib.elem "graphical-session.target" u.partOf) && lib.elem "default.target" u.wantedBy;
+    }
+    {
+      # `desktop` has no autoStart: the host starts at the desktop login by itself, so the console
+      # must too. Wanted only, never `partOf`: it holds no compositor connection.
+      name = "desktopSession starts the console with the host, and does not bind it to the session";
+      ok =
+        let
+          u = desktop.systemd.user.services.punktfunk-web;
+        in
+        lib.elem "graphical-session.target" u.wantedBy
+        && !(lib.elem "default.target" u.wantedBy)
+        && !(lib.elem "graphical-session.target" u.partOf);
+    }
+    {
+      name = "without desktopSession or autoStart the console is wanted by no target";
+      ok = nativeOnly.systemd.user.services.punktfunk-web.wantedBy == [ ];
+    }
+    {
+      name = "web.enable = false leaves a desktopSession host without a console unit";
+      ok =
+        !(desktopNoWeb.systemd.user.services ? punktfunk-web)
+        && lib.elem "graphical-session.target" desktopNoWeb.systemd.user.services.punktfunk-host.wantedBy;
     }
 
     # --- GameStream opt-out reaches both the argv and the firewall -----------------------------
@@ -341,7 +389,25 @@ let
       );
     }
     {
-      # Since the library scanners became plugins, a runner that is off means an EMPTY LIBRARY and
+      # A network plugin's namespace comes from `unshare`, and pasta connects it. Without either
+      # on PATH that plugin does not start; a seat's runner runs network plugins too.
+      name = "the plugin runner can connect a network plugin";
+      ok =
+        lib.all
+          (
+            unit:
+            lib.all (pkg: builtins.any (p: lib.hasInfix pkg (toString p)) (unit.path or [ ])) [
+              "passt"
+              "util-linux"
+            ]
+          )
+          [
+            appliance.systemd.user.services.punktfunk-scripting
+            appliance.systemd.user.services."punktfunk-scripting-seat@"
+          ];
+    }
+    {
+      # The library scanners are plugins, so a runner that is off means an EMPTY LIBRARY and
       # no obvious reason why — which is why deb+rpm `systemctl --global enable` it.
       name = "the plugin runner is started by default, like every other channel";
       ok = has appliance "punktfunk-scripting" "WantedBy=default.target";
@@ -351,8 +417,8 @@ let
       # (`plugins add`, and the console's store jobs, which run inside the host process) locate
       # `punktfunk-scripting` as an executable, and on NixOS PATH is the only rung that can ever
       # match — the runner is its own derivation, so it is never beside the host binary and never
-      # under /usr. systemPackages covers an operator's shell and NOT this unit, which is exactly
-      # how a running, enabled runner reported itself "not installed" through the console.
+      # under /usr. systemPackages covers an operator's shell and NOT this unit, so without the
+      # PATH entry the console reports a running, enabled runner as "not installed".
       name = "the plugin runner is on the host unit's PATH, not just in systemPackages";
       ok =
         has appliance "punktfunk-host" "/pf-stub/punktfunk-scripting/bin"
@@ -363,8 +429,8 @@ let
       ok = has desktop "punktfunk-host" "system-path/bin";
     }
     {
-      # …and only when it is actually installed, so `scripting.enable = false` does not put a
-      # package the machine never built onto a unit's PATH.
+      # The runner is on that PATH only when it is installed, so `scripting.enable = false` does
+      # not put a package the machine never built onto a unit's PATH.
       name = "a host without the runner does not carry it on PATH";
       ok = !(has noScripting "punktfunk-host" "/pf-stub/punktfunk-scripting/bin");
     }
@@ -473,7 +539,8 @@ let
           "ExecStart=\nExecStart=/pf-stub/punktfunk-web/bin/punktfunk-web-server";
     }
     {
-      # The helpers and the door's ExecStartPre call useradd, runuser, flock and awk by name.
+      # The door verb behind the helpers and the door's ExecStartPre calls useradd and runuser
+      # by name.
       name = "the door's helpers have a PATH with the account tools";
       ok =
         let
@@ -497,16 +564,19 @@ let
     }
     {
       # The helper's `systemctl enable` has nowhere to write on NixOS, so the units are wired
-      # here. They start at boot only while the owner record exists: the door is off without it.
-      name = "the door's units start at boot once the owner record exists";
+      # here. They start at boot only while the owner record exists and no off holds them: a
+      # failed off can't disable them.
+      name = "the door's units start at boot with the owner record and no hold";
       ok =
         let
           wired =
             name: unit:
+            let
+              text = builtins.readFile unit;
+            in
             seats.systemd.services.${name}.wantedBy == [ "multi-user.target" ]
-            && lib.hasInfix "\nConditionPathExists=/var/lib/punktfunk-seats/owner\n" (
-              builtins.readFile unit
-            );
+            && lib.hasInfix "\nConditionPathExists=/var/lib/punktfunk-seats/owner\n" text
+            && lib.hasInfix "\nConditionPathExists=!/var/lib/punktfunk-seats/door-hold\n" text;
         in
         wired "punktfunk-door" ../linux/punktfunk-door.service
         && wired "punktfunk-web-door" ../linux/punktfunk-web-door.service;
@@ -551,7 +621,7 @@ let
       name = "seats open the seat ports with the host's";
       ok = lib.elem {
         from = 9779;
-        to = 9786;
+        to = 9794;
       } seats.networking.firewall.allowedUDPPortRanges;
     }
     {

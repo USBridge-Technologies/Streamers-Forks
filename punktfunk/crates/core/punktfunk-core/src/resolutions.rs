@@ -62,7 +62,13 @@ pub const ASPECTS: [Aspect; 6] = [
     Aspect {
         label: "4:3",
         ratio: (4, 3),
-        sizes: &[(1024, 768), (1600, 1200), (2048, 1536)],
+        sizes: &[
+            (640, 480),
+            (800, 600),
+            (1024, 768),
+            (1600, 1200),
+            (2048, 1536),
+        ],
     },
 ];
 
@@ -191,7 +197,8 @@ pub fn nearest_in(family: &Family, h: u32) -> (u32, u32) {
         .expect("every family lists a size")
 }
 
-/// Smallest stream mode the host accepts, per side.
+/// Smallest mode a client asks for, per side. The host's own limits are pf-encode-core's
+/// `validate_dimensions`.
 pub const MIN_WIDTH: u32 = 320;
 pub const MIN_HEIGHT: u32 = 200;
 

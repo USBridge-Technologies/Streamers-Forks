@@ -23,14 +23,15 @@ mod rate;
 
 use super::*;
 use crate::native::bitrate::{fec_pct, pyrowave_bounds_kbps, UnrecoveredRun, FEC_WHOLE_FRAME};
+use crate::native::geometry::Picture;
 use pf_clipboard::ClipCoordCmd;
 use punktfunk_core::abr::governor::{ShareWindow, NO_SHARE_KBPS};
 use punktfunk_core::quic::v2::{dgram::Feedback, io as v2io, msg as v2msg};
 use punktfunk_core::quic::{AckReason, ClipControl, ClipOffer, ClipState};
 
 /// The ack this client can read. The reason byte goes only to a client that
-/// asked for it (`EXT_ABR_ACK_REASON`); every other client gets the nine bytes
-/// it has always got, whatever the host knows.
+/// asked for it (`EXT_ABR_ACK_REASON`); every other client gets the rate alone,
+/// whatever the host knows.
 fn bitrate_ack(kbps: u32, why: AckReason, client_reads_reason: bool) -> BitrateChanged {
     BitrateChanged {
         bitrate_kbps: kbps,
@@ -143,6 +144,15 @@ fn refute_on_dead_windows(
     }
 }
 
+/// A report window that showed loss: an ask landed in it, a frame died in it, or its lost
+/// shards fell at the frames' heads or tails. A client whose frames lean on confirmed
+/// references asks for nothing when one dies, so the dead frame's own share has to count.
+fn window_shows_loss(unrecovered_run: u32, fb: &Feedback) -> bool {
+    unrecovered_run > 0
+        || fb.dead_ppm > 0
+        || punktfunk_core::abr::shows_loss_shape(fb.head, fb.mid, fb.tail, fb.sock_drops)
+}
+
 /// A probe's target, the bring-up ramp's steps included, under 0.9 `L_hard` when a port is
 /// known. The result reports what was offered, so a bounded round says so itself.
 fn probe_bound(target_kbps: u32, ports: crate::send_pacing::Ports) -> u32 {
@@ -155,14 +165,14 @@ fn probe_bound(target_kbps: u32, ports: crate::send_pacing::Ports) -> u32 {
 /// Whether this probe request is as short as a bring-up ramp step.
 ///
 /// The length bound is the ramp's exemption from the spacing. Without it a
-/// client could hold the window open with 5 s bursts at the probe ceiling,
-/// which is the uplink-pinning the spacing exists against.
+/// client could hold the window open with `MAX_PROBE_MS` bursts at the probe
+/// ceiling, which is the uplink-pinning the spacing exists against.
 fn is_ramp_length(req: &ProbeShaped) -> bool {
     req.duration_ms <= super::stream::RAMP_STEP_MAX_MS
 }
 
-/// One speed-test burst per 10 s. Each burst is already clamped (5 s, 10 Gbps);
-/// without a count cap a client can pause video and pin the uplink.
+/// One speed-test burst per 10 s. Each burst is already clamped (`MAX_PROBE_MS`,
+/// `MAX_PROBE_KBPS`); without a count cap a client can pause video and pin the uplink.
 ///
 /// A ramp step neither waits on the spacing nor starts it: a ramp cut short
 /// by the first frame asks for its burst two seconds later, and that burst is
@@ -207,19 +217,18 @@ impl ProbeSpacing {
     }
 }
 
-/// Named fields, not a 30-argument spawn: `retarget_rx` and `gap_rx` are both
-/// bare `u32`, so a positional swap would compile and fail at runtime.
+/// Named fields, not a 30-argument spawn: `client_codecs`, `preferred_codec` and
+/// `host_codecs` are all bare `u8`, so a positional swap would compile and fail at runtime.
 pub(super) struct Task {
     pub(super) ctrl_send: super::link::CtlSend,
     pub(super) ctrl_recv: super::link::CtlReader,
+    /// What the handshake settled.
+    pub(super) terms: Arc<super::handshake::SessionTerms>,
     /// The session's media clock: clock echoes leave in its time.
     pub(super) clock: std::sync::Arc<punktfunk_core::quic::v2::clock::SessionClock>,
     /// The input thread's queue, shared with the datagram loop: a key edge off the
     /// control stream lands in the same order-preserving line as the pointer.
     pub(super) input_tx: std::sync::mpsc::SyncSender<super::input::ClientInput>,
-    pub(super) initial_mode: punktfunk_core::Mode,
-    /// `initial_mode` at the size its first epoch is encoded at: PyroWave's first bounds.
-    pub(super) initial_picture: punktfunk_core::Mode,
     /// Epoch 0's `StreamConfig` with this host's link facts, sent as the task starts.
     pub(super) stream_config: v2msg::StreamConfig,
     /// The client moves its mode on configs (`FEATURE_STREAM_CONFIG`). Otherwise a switch is
@@ -227,6 +236,10 @@ pub(super) struct Task {
     pub(super) anchored: bool,
     pub(super) codec: crate::encode::Codec,
     pub(super) live_reconfig_ok: bool,
+    /// The session's display runs a rate that is not whole hertz
+    /// ([`runs_exact_rate`](crate::native::handshake::runs_exact_rate)): a mode switch keeps its
+    /// fraction.
+    pub(super) exact_rate_ok: bool,
     /// The client's decodable codecs, its preference and what this source encodes: what a
     /// codec ask picks among.
     pub(super) client_codecs: u8,
@@ -235,27 +248,16 @@ pub(super) struct Task {
     /// The client rebuilds its decoder on a format epoch, and this session owns its capture.
     pub(super) format_change_ok: bool,
     pub(super) adaptive_fec: bool,
-    pub(super) session_bitrate_kbps: u32,
-    /// Automatic bitrate, so the shared-path governor may move this session. A
-    /// client-set rate is never touched.
-    pub(super) bitrate_automatic: bool,
     /// PyroWave session whose client asked Automatic (`Hello.bitrate_kbps ==
     /// 0`): it adapts between its floor and the pin. An explicit one runs at
     /// the pin, which its bring-up ramp may lower once while `ramp_open` holds.
     pub(super) pyrowave_automatic: bool,
-    /// PyroWave's bits per pixel for this session; a delivered mode re-pins at it.
-    pub(super) pyrowave_bpp: f64,
-    /// The session's `PUNKTFUNK_PYROWAVE_MAX_MBPS` cap, kbps, over every re-pin.
-    pub(super) pyrowave_max_kbps: Option<u32>,
     /// One wire packet, bytes. Turns the client's delivery count into the rate
     /// the governor divides, and the shard the parity rule sizes against.
     pub(super) wire_bytes: u64,
-    /// Audio reservation out of the wire budget. With [`Self::wire_bytes`] and
-    /// the live mode it is the frame adaptive FEC has to protect.
-    pub(super) audio_kbps: u32,
     /// Client set `EXT_ABR_ACK_REASON` in its `ClientHello`: its `BitrateChanged`
-    /// may carry the reason byte. Clear for every shipped client, which rejects
-    /// a longer ack, and for every client behind a host without `HOST_CAP2_EXT`.
+    /// may carry the reason byte. Core sets it for every embedder; a client that
+    /// leaves it clear gets the rate alone ([`bitrate_ack`]).
     pub(super) ack_reason: bool,
     /// The client's feedback datagrams, from the session's datagram reader.
     pub(super) feedback_rx: tokio::sync::mpsc::Receiver<punktfunk_core::quic::v2::dgram::Feedback>,
@@ -306,7 +308,7 @@ pub(super) struct Task {
 
 /// How long one control-stream write waits for the client's credit, as `start_for_dial` bounds
 /// its own. A reading client frees credit within a round trip and a dead path closes at the
-/// default QUIC idle timeout first, so only a client whose reader stopped waits 10 s.
+/// default QUIC idle timeout first, so only a client whose reader stopped waits it out.
 const SEND_WAIT: std::time::Duration = super::PENDING_EVERY;
 
 /// What the client hears about a delivered mode.
@@ -324,20 +326,20 @@ fn tell(
     stream_config: &mut Option<v2msg::StreamConfig>,
     d: &super::wiring::Delivered,
 ) -> Option<Tell> {
-    let picture = crate::session_plan::picture_field(d.mode, d.encoded);
+    let picture = d.picture.wire(d.delivered);
     match stream_config {
         Some(cfg)
             if (cfg.epoch, cfg.mode, cfg.picture, cfg.format())
-                != (d.epoch, d.mode, picture, d.format) =>
+                != (d.epoch, d.delivered, picture, d.format) =>
         {
-            (cfg.epoch, cfg.mode, cfg.picture) = (d.epoch, d.mode, picture);
+            (cfg.epoch, cfg.mode, cfg.picture) = (d.epoch, d.delivered, picture);
             cfg.set_format(d.format);
             Some(Tell::Config(*cfg))
         }
         Some(_) => None,
         None => d.corrects.then_some(Tell::Correct(Reconfigured {
             accepted: true,
-            mode: d.mode,
+            mode: d.delivered,
             exclude_codecs: 0,
         })),
     }
@@ -402,7 +404,8 @@ struct Closed {
     screens_ask: bool,
     /// The input thread is the only sender, and it ends with the session.
     pad_slots: bool,
-    /// `--open` anonymous sessions never spawn deadline/watch; the sender drops at once.
+    /// Deadline/watch and the management route hold the senders; an anonymous session
+    /// spawns no deadline/watch.
     access: bool,
     /// The clipboard coordinator is gone.
     clip_offer: bool,
@@ -416,11 +419,13 @@ struct ControlTask {
     /// First-of-class `warn!` for grant drops: a revoked client spamming the gated messages
     /// must not flood the log.
     denied: crate::session_status::GrantDrops,
-    /// The mode the client holds: every `Reconfigured` this task sends carries it, and
-    /// adaptive FEC sizes a frame at its refresh.
-    active: punktfunk_core::Mode,
-    /// The view the last accepted switch, else the handshake, scales `active` to.
-    active_view: Option<(u32, u32)>,
+    /// The intent the client holds: the stream's last told one, or an accepted ask in flight.
+    /// Every `Reconfigured` this task sends carries its mode, adaptive FEC sizes a frame at its
+    /// refresh, and the next ask keeps its view while the size stays.
+    held: crate::native::geometry::Intent,
+    /// The epoch of the last `Delivered`, and the one an ask in flight was accepted at.
+    told_epoch: u8,
+    asked_at: Option<u8>,
     /// What the client holds; `None` for a client that takes no configs.
     held_config: Option<v2msg::StreamConfig>,
     pyrowave_pin: rate::PyroWavePin,
@@ -452,27 +457,27 @@ struct ControlTask {
 }
 
 impl Task {
-    /// PyroWave's floor and pin at `mode`, at the session's bits per pixel and cap. The
-    /// Welcome resolved the pin for the first mode; the floor comes from the same rule.
-    fn pyrowave_bounds(&self, mode: &punktfunk_core::Mode) -> (u32, u32) {
+    /// PyroWave's floor and pin at `picture`, at the session's bits per pixel and cap. The
+    /// Welcome resolved the pin for the first picture; the floor comes from the same rule.
+    fn pyrowave_bounds(&self, picture: &Picture) -> (u32, u32) {
         let chroma = if self.stream_config.chroma_format == punktfunk_core::quic::CHROMA_IDC_444 {
             crate::encode::ChromaFormat::Yuv444
         } else {
             crate::encode::ChromaFormat::Yuv420
         };
         pyrowave_bounds_kbps(
-            mode,
+            picture,
             chroma,
             self.stream_config.bit_depth,
-            self.pyrowave_bpp,
-            self.pyrowave_max_kbps,
+            self.terms.pyrowave_bpp,
+            self.terms.pyrowave_max_kbps,
         )
     }
 
-    /// This session streams a display it joined and may not change now, read at each ask
-    /// ([`joined_held`](super::wiring::joined_held)).
-    fn joined_held(&self) -> bool {
-        super::wiring::joined_held(self.shared.joined_display.load(Ordering::Relaxed))
+    /// The display the stream last adopted is not this session's to change now, read off the
+    /// display registry at each ask.
+    fn held(&self) -> bool {
+        self.shared.tenure.held(crate::vdisplay::registry::shared)
     }
 }
 
@@ -532,12 +537,14 @@ pub(super) async fn run(task: Task) {
 impl ControlTask {
     fn new(task: Task) -> Self {
         let now = std::time::Instant::now();
+        // The Welcome's rate: PyroWave retarget-refusals ack this pin.
+        let session_kbps = task.terms.bitrate_kbps;
         let pyrowave_pin = rate::PyroWavePin {
-            kbps: task.session_bitrate_kbps,
+            kbps: session_kbps,
             floor: if task.codec == crate::encode::Codec::PyroWave {
-                task.pyrowave_bounds(&task.initial_picture)
+                task.pyrowave_bounds(&task.terms.intent.picture())
                     .0
-                    .min(task.session_bitrate_kbps)
+                    .min(session_kbps)
             } else {
                 0
             },
@@ -548,17 +555,16 @@ impl ControlTask {
             (!punktfunk_core::transport::shared::offload_pinned()).then(|| OffloadGuard {
                 switch: task.shared.offload_switch.clone(),
                 over: 0,
+                send_dropped: 0,
             });
         let mut link_tick = tokio::time::interval(std::time::Duration::from_secs(60));
         link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ControlTask {
             closed: Closed::default(),
             denied: crate::session_status::GrantDrops::new(task.plane),
-            active: task.initial_mode,
-            active_view: crate::session_plan::picture_field(
-                task.initial_mode,
-                (task.initial_picture.width, task.initial_picture.height),
-            ),
+            held: task.terms.intent,
+            told_epoch: 0,
+            asked_at: None,
             held_config: task.anchored.then_some(task.stream_config),
             pyrowave_pin,
             last_accepted_switch: None,
@@ -617,6 +623,12 @@ impl ControlTask {
                 .acked
                 .store(u64::from(last) << 16 | u64::from(mask), Ordering::Relaxed);
         }
+        if shared.no_wave.swap(fb.no_wave, Ordering::Relaxed) != fb.no_wave {
+            tracing::info!(
+                no_wave = fb.no_wave,
+                "client's decoder and intra-refresh waves"
+            );
+        }
         let wake = apply_shape(&shared.shape, fb.shape);
         self.link.note_link(fb.link_kbps, wake);
         // The ask before the window: an RFI raised in a window counts in its report.
@@ -636,7 +648,10 @@ impl ControlTask {
             // Encode loop coalesces: a wedge fires several requests before the IDR lands.
             tracing::debug!("client requested keyframe (decode recovery)");
             self.link.note_keyframe_req();
-            task.ends.keyframe_tx.send(())?;
+            // The frame a keyframe ask names is the anchor that did not repair the client.
+            task.ends
+                .keyframe_tx
+                .send(fb.invalidate.map(|(first, _)| first))?;
             poke_capture(&task.shared.arrival_poke);
         } else if let Some((first, last)) = fb.invalidate {
             // Encode loop falls back to a coalesced IDR when the range is too old or the
@@ -667,19 +682,17 @@ impl ControlTask {
 
     /// A report window, newly closed: the offload guard, the dead-window refutation, the loss
     /// and link notes, adaptive FEC, the delivery count, then the share of the path this
-    /// session is on. Link health reads the dead frames' share too; the guard and FEC read
-    /// `loss_ppm` alone ([`Feedback::dead_ppm`]).
+    /// session is on. Link health and the hold on confirmed references read the dead frames'
+    /// share too; the guard and FEC read `loss_ppm` alone ([`Feedback::dead_ppm`]).
     async fn on_report_window(&mut self, fb: &Feedback) -> Step {
         // Before FEC: the send mode is not FEC's business, pinned or adaptive.
         if let Some(g) = self.offload_guard.as_mut() {
-            g.on_report(fb.loss_ppm);
+            g.on_report(fb.loss_ppm, self.task.counters.link.send_dropped());
         }
         let unrecovered_run = self.unrecovered.report(std::time::Instant::now());
         let shared = &self.task.shared;
         refute_on_dead_windows(&shared.refuted, unrecovered_run, fb);
-        if unrecovered_run > 0
-            || punktfunk_core::abr::shows_loss_shape(fb.head, fb.mid, fb.tail, fb.sock_drops)
-        {
+        if window_shows_loss(unrecovered_run, fb) {
             shared.lossy_window.store(true, Ordering::Relaxed);
         }
         let lost_ppm = fb.loss_ppm.saturating_add(fb.dead_ppm).min(1_000_000);
@@ -706,7 +719,9 @@ impl ControlTask {
             &self.task.counters,
             &mut self.window,
             &mut self.share_clocks,
-            self.task.bitrate_automatic,
+            // Automatic, so negotiable: the shared-path governor may move it. A client-set
+            // rate is never touched.
+            self.task.terms.bitrate_auto(),
             self.task.wire_bytes,
         );
         match share {
@@ -728,14 +743,15 @@ impl ControlTask {
             unrecovered_run,
             punktfunk_core::abr::budget::FrameBudget {
                 budget_kbps: shared.live_bitrate.load(Ordering::Relaxed),
-                audio_kbps: self.task.audio_kbps,
+                // With `wire_bytes` and the live mode: the frame adaptive FEC has to protect.
+                audio_kbps: self.task.terms.audio_kbps,
                 shard_payload: self
                     .task
                     .wire_bytes
                     .saturating_sub(punktfunk_core::abr::budget::SHARD_WIRE_OVERHEAD)
                     .try_into()
                     .unwrap_or(u16::MAX),
-                fps: self.active.refresh_hz,
+                fps: self.held.mode().refresh_hz,
             },
             &mut self.fec_horizon,
         );
@@ -799,8 +815,8 @@ impl ControlTask {
             .await
     }
 
-    /// The encode loop's newest cursor shape; an error is the encode loop gone. A shape of
-    /// ≤ ~58 KiB fits the u16 frame (`cursor_fwd` downscales).
+    /// The encode loop's newest cursor shape; an error is the encode loop gone. A shape at
+    /// most `CURSOR_SHAPE_MAX_SIDE` a side fits the u16 frame (`cursor_fwd` downscales).
     async fn on_cursor_shape(
         &mut self,
         changed: Result<(), tokio::sync::watch::error::RecvError>,
@@ -871,8 +887,8 @@ impl ControlTask {
         }
     }
 
-    /// A grant change. Clearing `clip_enabled` only stops host→client: the selection this
-    /// device installed stays on the host clipboard until `SetEnabled(false)` drops it.
+    /// A grant change. Without CLIPBOARD the device's selection leaves the host clipboard; every
+    /// clipboard gate reads the live grant itself (`pf_clipboard::sync_permitted`).
     async fn on_access(&mut self, update: Option<punktfunk_core::quic::AccessUpdate>) -> Step {
         let Some(u) = update else {
             self.closed.access = true;
@@ -884,14 +900,13 @@ impl ControlTask {
         self.send(&u).await
     }
 
-    /// A host clipboard offer, forwarded only while sync is on: a race with a just-received
-    /// disable would leak a stale offer.
+    /// A host clipboard offer, forwarded only while sync is permitted, read at send time.
     async fn on_host_clip_offer(&mut self, offer: Option<ClipOffer>) -> Step {
         let Some(offer) = offer else {
             self.closed.clip_offer = true;
             return Ok(());
         };
-        if self.task.clip_enabled.load(Ordering::SeqCst) {
+        if pf_clipboard::sync_permitted(&self.task.session_grants, &self.task.clip_enabled) {
             self.send(&offer).await?;
         }
         Ok(())
@@ -950,27 +965,23 @@ impl ControlTask {
         let outcome = outcome.ok_or(Ended)?;
         let ack = Reconfigured {
             accepted: outcome.is_some(),
-            mode: self.active,
+            mode: self.held.mode(),
             exclude_codecs: std::mem::take(&mut self.asked),
         };
         self.send(&ack).await
     }
 
-    /// What an epoch delivers. Keeps `active` truthful for later refusal echoes, an
-    /// Automatic PyroWave session's bounds on the size it encodes, and the codec a mode is
-    /// checked for; then tells the client what it does not hold.
+    /// What an epoch delivers. Keeps the held intent truthful for later asks and refusal echoes
+    /// ([`held_after`]), an Automatic PyroWave session's bounds on the size it encodes, and the
+    /// codec a mode is checked for; then tells the client what it does not hold.
     async fn on_delivered(&mut self, delivered: Option<super::wiring::Delivered>) -> Step {
         let d = delivered.ok_or(Ended)?;
-        self.active = d.mode;
+        (self.held, self.asked_at) = held_after(self.held, self.asked_at, &d);
+        self.told_epoch = d.epoch;
         self.task.codec = crate::encode::codec_from_wire(d.format.codec);
         if self.pyrowave_pin.automatic {
-            let (width, height) = d.encoded;
-            let encoded = punktfunk_core::Mode {
-                width,
-                height,
-                ..d.mode
-            };
-            (self.pyrowave_pin.floor, self.pyrowave_pin.kbps) = self.task.pyrowave_bounds(&encoded);
+            (self.pyrowave_pin.floor, self.pyrowave_pin.kbps) =
+                self.task.pyrowave_bounds(&d.picture);
         }
         match tell(&mut self.held_config, &d) {
             Some(Tell::Config(cfg)) => self.send(&cfg).await,
@@ -978,6 +989,20 @@ impl ControlTask {
             None => Ok(()),
         }
     }
+}
+
+/// What the control task holds after `d`, and the epoch an ask still in flight was accepted
+/// at. A `Delivered` of that epoch predates the ask: it moves the held mode and the ask stands.
+/// Any other tells what the stream runs, its view and framing with it.
+pub(super) fn held_after(
+    held: crate::native::geometry::Intent,
+    asked_at: Option<u8>,
+    d: &super::wiring::Delivered,
+) -> (crate::native::geometry::Intent, Option<u8>) {
+    if asked_at == Some(d.epoch) {
+        return (held.delivered_at(d.delivered), asked_at);
+    }
+    (d.intent.delivered_at(d.delivered), None)
 }
 
 /// Operator policy (`None` = off), then CLIPBOARD grant (AND, never override),
@@ -1010,12 +1035,6 @@ fn resolve_clip_control(
             (ctl.enabled, p, reason)
         }
     }
-}
-
-/// LIVE CLIPBOARD grant ANDed with the last resolved sync state. Both are
-/// read at offer time so a mid-session revoke closes this direction too.
-fn clip_offer_permitted(grants: u32, clip_enabled: bool) -> bool {
-    grants & punktfunk_core::quic::GRANT_CLIPBOARD != 0 && clip_enabled
 }
 
 /// An edge off the control stream joins the datagram plane's queue: the same grant gate
@@ -1068,7 +1087,8 @@ async fn offer_edge(
 /// wait for room outlasts both. Longer, and the session is gone anyway.
 const MUST_ARRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Fire the stream loop's capture poke, so a recovery ask goes out this tick, not the next.
+/// Fire the stream loop's capture poke, so a recovery ask ends the tick's wait, unless a tick
+/// carried an ask less than a poke window ago (`send_pacing::ASK_EVERY`).
 fn poke_capture(poke: &super::wiring::ArrivalPoke) {
     let poke = poke.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(poke) = poke {
@@ -1077,8 +1097,8 @@ fn poke_capture(poke: &super::wiring::ArrivalPoke) {
 }
 
 /// Reported loss at which send offload is suspected of costing delivered throughput. 0.4 % is
-/// what the 2026-07-14 Linux GSO A/B produced at a rate `sendmmsg` carried clean; under it the
-/// offload is not the discriminator.
+/// what a Linux GSO A/B produced at a rate `sendmmsg` carried clean; under it the offload is
+/// not the discriminator.
 const OFFLOAD_LOSS_PPM: u32 = 4_000;
 /// Windows over [`OFFLOAD_LOSS_PPM`] before the downshift (~1.5 s), so one Wi-Fi scan or BT
 /// coexistence burst cannot strip the offload.
@@ -1088,17 +1108,22 @@ const OFFLOAD_LOSS_WINDOWS: u8 = 2;
 /// super-buffers that leave at NIC line rate; where the path's bottleneck sits below that,
 /// the train overruns a queue the one-packet sends did not. Nothing on the host predicts that
 /// path, so the client's own loss reports decide, and the verdict is sticky for the session:
-/// the send mode never oscillates mid-stream.
+/// the send mode never oscillates mid-stream. Packets the host's own send path refused never
+/// reached the path, so a window that lost those is no verdict on it.
 struct OffloadGuard {
     /// Cleared to downshift; the media sender reads it per send.
     switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     over: u8,
+    /// The host's refused packets as of the last window.
+    send_dropped: u64,
 }
 
 impl OffloadGuard {
-    /// One report window. Built only when the offload is not pinned by `PUNKTFUNK_GSO`.
-    fn on_report(&mut self, loss_ppm: u32) {
-        if loss_ppm < OFFLOAD_LOSS_PPM {
+    /// One report window, with the host's cumulative refused packets. Built only when the
+    /// offload is not pinned by `PUNKTFUNK_GSO`.
+    fn on_report(&mut self, loss_ppm: u32, send_dropped: u64) {
+        let refused = std::mem::replace(&mut self.send_dropped, send_dropped) != send_dropped;
+        if loss_ppm < OFFLOAD_LOSS_PPM || refused {
             self.over = 0;
             return;
         }
@@ -1121,7 +1146,8 @@ impl OffloadGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(in crate::native) use super::inbound::tests::control_ask;
     use super::*;
     use punktfunk_core::quic::ProbeRequest;
 
@@ -1129,16 +1155,17 @@ mod tests {
     /// display, nor off Linux; on Linux, while no other session holds that display, it may.
     #[test]
     fn a_joiner_switches_only_alone_on_linux() {
-        use super::super::wiring::{joined_display, joined_held, JOINED_UNSEEN};
-        assert_eq!(joined_display(false, Some(7)), 0);
-        assert_eq!(joined_display(true, None), JOINED_UNSEEN);
-        assert!(!joined_held(0), "its own display");
-        assert!(joined_held(JOINED_UNSEEN), "not known yet");
+        use super::super::geometry::{Tenure, TenureCell};
+        use crate::vdisplay::registry::shared;
+        let own = Tenure::of(None, false);
+        let joiner = Tenure::of(Some((Default::default(), (1280, 720))), false);
+        let cell = TenureCell::new(&joiner);
+        assert!(cell.held(shared), "not known yet");
+        cell.adopt(&own, Some(7));
+        assert!(!cell.held(|_| true), "its own display");
         // No pool entry holds generation 7, so nobody shares it.
-        assert_eq!(
-            joined_held(joined_display(true, Some(7))),
-            !cfg!(target_os = "linux")
-        );
+        cell.adopt(&joiner, Some(7));
+        assert_eq!(cell.held(shared), !cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -1150,6 +1177,7 @@ mod tests {
                 OffloadGuard {
                     switch: switch.clone(),
                     over: 0,
+                    send_dropped: 0,
                 },
                 switch,
             )
@@ -1157,28 +1185,38 @@ mod tests {
         // Loss under the threshold never downshifts, however long it runs.
         let (mut g, sw) = mk();
         for _ in 0..100 {
-            g.on_report(OFFLOAD_LOSS_PPM - 1);
+            g.on_report(OFFLOAD_LOSS_PPM - 1, 0);
         }
         assert!(sw.load(Ordering::Relaxed));
         // One window over is not enough; the second takes the offload away.
         let (mut g, sw) = mk();
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(sw.load(Ordering::Relaxed));
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(!sw.load(Ordering::Relaxed));
         // A clean window between two bad ones resets the run: an isolated burst is no verdict.
         let (mut g, sw) = mk();
-        g.on_report(OFFLOAD_LOSS_PPM);
-        g.on_report(0);
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
+        g.on_report(0, 0);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(sw.load(Ordering::Relaxed));
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
+        assert!(!sw.load(Ordering::Relaxed));
+        // Loss the host's own send path produced is no verdict, however long it runs; once
+        // the refusals stop, the same loss is the path's again.
+        let (mut g, sw) = mk();
+        for refused in 1..=100 {
+            g.on_report(1_000_000, refused);
+        }
+        assert!(sw.load(Ordering::Relaxed));
+        g.on_report(OFFLOAD_LOSS_PPM, 100);
+        g.on_report(OFFLOAD_LOSS_PPM, 100);
         assert!(!sw.load(Ordering::Relaxed));
     }
     use punktfunk_core::quic::{
         CLIP_FLAG_FILES, CLIP_POLICY_FILES, CLIP_POLICY_TEXT, CLIP_REASON_BACKEND_UNAVAILABLE,
         CLIP_REASON_NOT_PERMITTED, CLIP_REASON_NO_FILES, CLIP_REASON_OK,
-        CLIP_REASON_POLICY_DISABLED, GRANT_ALL, GRANT_CLIPBOARD,
+        CLIP_REASON_POLICY_DISABLED,
     };
 
     /// A probe into a 1 GbE port is served at 900 Mbit/s at most; unknown ports bound nothing.
@@ -1189,6 +1227,25 @@ mod tests {
         assert_eq!(probe_bound(1_200_000, gbe), 900_000);
         assert_eq!(probe_bound(50_000, gbe), 50_000);
         assert_eq!(probe_bound(1_200_000, Default::default()), 1_200_000);
+    }
+
+    /// A frame that died counts with or without an ask: on confirmed references the client
+    /// skips it and asks for nothing. Loss that parity repaired does not count.
+    #[test]
+    fn a_dead_frame_makes_a_lossy_window_without_an_ask() {
+        let dead = Feedback {
+            dead_ppm: 1_000,
+            ..Feedback::default()
+        };
+        let repaired = Feedback {
+            loss_ppm: 5_000,
+            mid: 6,
+            ..Feedback::default()
+        };
+        assert!(window_shows_loss(0, &dead));
+        assert!(window_shows_loss(1, &Feedback::default()), "an ask landed");
+        assert!(!window_shows_loss(0, &repaired));
+        assert!(!window_shows_loss(0, &Feedback::default()));
     }
 
     /// Two report windows running with an RFI ask in each refute an unmeasured link; one
@@ -1277,10 +1334,19 @@ mod tests {
             width,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
+        };
+        let at = |width, size| {
+            Picture::of(punktfunk_core::Mode {
+                width,
+                height: 360,
+                ..mode(size)
+            })
         };
         let d = |epoch, width: u32, corrects| Delivered {
-            mode: mode(width),
-            encoded: (width / 2, 360),
+            intent: asked(mode(width), None),
+            delivered: mode(width),
+            picture: at(width / 2, width),
             format: Default::default(),
             epoch,
             corrects,
@@ -1300,7 +1366,7 @@ mod tests {
         assert_eq!(cfg.picture, Some((960, 360)));
         assert_eq!(tell(&mut held, &d(1, 1920, true)), None, "already held");
         let unscaled = Delivered {
-            encoded: (1920, 720),
+            picture: Picture::of(mode(1920)),
             ..d(1, 1920, false)
         };
         let Some(Tell::Config(cfg)) = tell(&mut held, &unscaled) else {
@@ -1320,14 +1386,129 @@ mod tests {
         );
     }
 
+    use crate::native::geometry::tests::asked;
+    use crate::native::handshake::tests::mode;
+
+    /// A client that takes no configs hears `d`.
+    pub(crate) fn older_client_hears(d: &super::super::wiring::Delivered) -> bool {
+        tell(&mut None, d).is_some()
+    }
+
+    /// An Automatic PyroWave session's task after its connect: the floor and pin it holds and
+    /// the picture its config names. It starts at the Welcome's `picture` of `mode`; only an
+    /// epoch-0 `Delivered` moves either.
+    pub(crate) fn after_connect(
+        mode: punktfunk_core::Mode,
+        picture: punktfunk_core::Mode,
+        delivered: Option<super::super::wiring::Delivered>,
+    ) -> ((u32, u32), Option<(u32, u32)>) {
+        let bounds = |p: &Picture| {
+            pyrowave_bounds_kbps(p, crate::encode::ChromaFormat::Yuv420, 8, 1.6, None)
+        };
+        let size = (picture.width, picture.height);
+        let welcome = asked(mode, (size != (mode.width, mode.height)).then_some(size)).picture();
+        let welcome_kbps = bounds(&welcome).1;
+        let mut held = (bounds(&welcome).0.min(welcome_kbps), welcome_kbps);
+        let mut config = Some(v2msg::StreamConfig {
+            mode,
+            picture: welcome.wire(mode),
+            ..Default::default()
+        });
+        if let Some(d) = delivered {
+            held = bounds(&d.picture);
+            let _ = tell(&mut config, &d);
+        }
+        (held, config.and_then(|c| c.picture))
+    }
+
+    /// One connect: the Welcome's mode and picture, what the first build encodes, and whether
+    /// the client is told; the bounds and picture the task holds after.
+    struct ConnectRow {
+        name: &'static str,
+        mode: punktfunk_core::Mode,
+        picture: punktfunk_core::Mode,
+        encoded: (u32, u32),
+        told: bool,
+        held: ((u32, u32), Option<(u32, u32)>),
+        verdict: crate::native::tests::Verdict,
+    }
+
+    #[rustfmt::skip]
+    fn connect_rows() -> Vec<ConnectRow> {
+        use crate::native::tests::Verdict::Wanted;
+        let (hd, uhd) = (mode(1920, 1080, 60), mode(3840, 2160, 60));
+        let row = |name, mode, picture, encoded, told, held, verdict| ConnectRow {
+            name, mode, picture, encoded, told, held, verdict,
+        };
+        vec![
+            row("framed at the Welcome's view: bounds and picture at the view", uhd, hd,
+                (1920, 1080), false, ((62_208, 199_065), Some((1920, 1080))), Wanted),
+            row("a framing that fell back at connect is told: bounds at the mode it encodes",
+                uhd, hd, (3840, 2160), true, ((248_832, 796_262), None), Wanted),
+            row("a mirror fitted at connect is told: bounds and picture at the fit",
+                mode(1920, 1200, 60), mode(1920, 1200, 60), (1920, 1080), true,
+                ((62_208, 199_065), Some((1920, 1080))), Wanted),
+            row("an ask adopted at connect is told: bounds and picture follow what it encodes",
+                uhd, hd, (1280, 720), true, ((27_648, 88_473), Some((1280, 720))), Wanted),
+        ]
+    }
+
+    /// The control task's PyroWave bounds and held picture after a connect, re-pinned or not.
+    #[test]
+    fn geometry_rows() {
+        use super::super::wiring::Delivered;
+        for r in connect_rows() {
+            let (width, height) = r.encoded;
+            let d = r.told.then_some(Delivered {
+                intent: asked(r.mode, None),
+                delivered: r.mode,
+                picture: Picture::of(punktfunk_core::Mode {
+                    width,
+                    height,
+                    ..r.mode
+                }),
+                format: Default::default(),
+                epoch: 0,
+                corrects: false,
+            });
+            let got = after_connect(r.mode, r.picture, d);
+            assert_eq!(got, r.held, "{} ({:?})", r.name, r.verdict);
+        }
+    }
+
+    /// An ask accepted between two `Delivered`s stands across the first, which predates it; a
+    /// later epoch tells what the stream runs, its view included.
+    #[test]
+    fn an_ask_stands_until_a_later_epoch_tells() {
+        use punktfunk_core::video_fit::VideoFit;
+        let (hd, hd120) = (mode(1920, 1080, 60), mode(1920, 1080, 120));
+        let framed = crate::native::geometry::Intent::of(hd, Some((VideoFit::Fit, (1280, 720))));
+        let d = |epoch| super::super::wiring::Delivered {
+            intent: framed,
+            delivered: hd,
+            picture: Picture::of(mode(1280, 720, 60)),
+            format: Default::default(),
+            epoch,
+            corrects: true,
+        };
+        let ask = asked(hd120, None);
+        assert_eq!(
+            held_after(ask, Some(3), &d(3)),
+            (ask.delivered_at(hd), Some(3))
+        );
+        assert_eq!(held_after(ask, Some(3), &d(4)), (framed, None));
+        assert_eq!(held_after(asked(hd, None), None, &d(3)), (framed, None));
+    }
+
     /// A format change is told even at the same epoch and mode; the same format twice is not.
     #[test]
     fn a_new_format_is_a_config() {
         use super::super::wiring::Delivered;
         use punktfunk_core::quic::{VideoFormat, CODEC_H264, CODEC_HEVC};
         let d = |codec| Delivered {
-            mode: Default::default(),
-            encoded: (0, 0),
+            intent: asked(Default::default(), None),
+            delivered: Default::default(),
+            picture: Picture::of(Default::default()),
             format: VideoFormat {
                 codec,
                 ..VideoFormat::default()
@@ -1560,7 +1741,7 @@ mod tests {
     }
 
     /// A client whose `ClientHello` set no `abr_features` gets an ack without a reason,
-    /// whatever the host knows about the refusal: a 0.43 client rejects any other ack.
+    /// whatever the host knows about the refusal.
     #[test]
     fn a_client_that_did_not_ask_gets_no_reason() {
         use punktfunk_core::quic::v2::msg::{decode, V2Message};
@@ -1621,17 +1802,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clip_offer_needs_the_live_grant() {
-        assert!(clip_offer_permitted(GRANT_ALL, true));
-
-        assert!(!clip_offer_permitted(GRANT_ALL & !GRANT_CLIPBOARD, true));
-        assert!(!clip_offer_permitted(0, true));
-
-        assert!(!clip_offer_permitted(GRANT_ALL & !GRANT_CLIPBOARD, false));
-        assert!(!clip_offer_permitted(GRANT_ALL, false));
-    }
-
     /// The bring-up exemption is bounded twice: the step has to be short, and
     /// it has to be in the window or just after an in-window step. An 800 ms
     /// burst is spaced like any other, open window or not, and a short step
@@ -1680,7 +1850,7 @@ mod tests {
         for ms in [0, 72] {
             assert!(spacing.admit(at(ms), true, true), "an in-window step");
         }
-        // The rig: the window closed at 103 ms, the re-ask arrived at 157 ms.
+        // The window closes at 103 ms; the re-ask arrives at 157 ms.
         assert!(
             spacing.admit(at(157), true, false),
             "a re-ask across the close"

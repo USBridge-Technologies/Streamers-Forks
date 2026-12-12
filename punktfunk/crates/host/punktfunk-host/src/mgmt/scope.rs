@@ -43,9 +43,11 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
     // A device proving its pairing to the box.
     ("POST", "/api/v1/auth/device/challenge", Scope::Box),
     ("POST", "/api/v1/auth/device/token", Scope::Box),
-    // A person proving themselves to their own seat host, reading their own profile there, and
-    // the box asking it whose a session is. Never through a seat's proxy.
-    ("POST", "/api/v1/auth/person/session", Scope::Box),
+    // The console redeeming a person's ticket at their seat host, through the seat proxy with
+    // the box's admin token. The operator redeeming one there widens nothing.
+    ("POST", "/api/v1/auth/person/session", Scope::Host),
+    // A person ending their session on their own seat host, reading their own profile there,
+    // and the box asking it whose a session is. Never through a seat's proxy.
     ("DELETE", "/api/v1/auth/person/session", Scope::Box),
     ("GET", "/api/v1/auth/person/profile", Scope::Box),
     ("GET", "/api/v1/auth/person/profile/avatar", Scope::Box),
@@ -112,6 +114,7 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
         Scope::ProfileExec,
     ),
     ("GET", "/api/v1/events", Scope::Host),
+    ("GET", "/api/v1/library/changes", Scope::Host),
     ("POST", "/api/v1/events/relay", Scope::Host),
     ("POST", "/api/v1/game/end", Scope::ProfileData),
     // A held launch waits on the plugins that release it.
@@ -120,6 +123,11 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
         "/api/v1/game/holds/{token}/release",
         Scope::ProfileExec,
     ),
+    // The desk host's own switch: no profile in it, so no person's.
+    ("POST", "/api/v1/game/launch", Scope::Host),
+    // What runs in Steam's tree: the command a handoff hands out, and the reports on it.
+    ("POST", "/api/v1/game/handoff", Scope::ProfileExec),
+    ("POST", "/api/v1/game/handoff/{token}", Scope::ProfileExec),
     ("GET", "/api/v1/gpus", Scope::Host),
     ("PUT", "/api/v1/gpus/preference", Scope::Box),
     ("GET", "/api/v1/health", Scope::Host),
@@ -232,6 +240,15 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
     ("GET", "/api/v1/plugin-access", Scope::ProfileExec),
     ("GET", "/api/v1/plugin-access/requests", Scope::ProfileExec),
     ("POST", "/api/v1/plugin-access/requests", Scope::ProfileExec),
+    // A plugin's files, which the host opens as the desk user for the plugin's code.
+    ("GET", "/api/v1/plugin-access/net/tree", Scope::ProfileExec),
+    ("GET", "/api/v1/plugin-access/net/file", Scope::ProfileExec),
+    ("PUT", "/api/v1/plugin-access/net/file", Scope::ProfileExec),
+    (
+        "POST",
+        "/api/v1/plugin-access/net/change",
+        Scope::ProfileExec,
+    ),
     (
         "POST",
         "/api/v1/plugin-access/{plugin}/decide",
@@ -258,6 +275,10 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
     ("GET", "/api/v1/profiles/doctor", Scope::Box),
     ("PUT", "/api/v1/profiles/door", Scope::Box),
     ("GET", "/api/v1/profiles/enumerate", Scope::Box),
+    // The physical desk is the machine's: its controllers are the operator's to give.
+    ("GET", "/api/v1/profiles/pads", Scope::Box),
+    ("PUT", "/api/v1/profiles/pads/{key}", Scope::Box),
+    ("PUT", "/api/v1/profiles/pads/{key}/label", Scope::Box),
     ("GET", "/api/v1/profiles/seating", Scope::Box),
     ("PUT", "/api/v1/profiles/seating", Scope::Box),
     ("GET", "/api/v1/profiles/windows-accounts", Scope::Box),
@@ -309,6 +330,9 @@ pub(crate) const SCOPES: &[(&str, &str, Scope)] = &[
     ("GET", "/api/v1/stats/recordings/{id}", Scope::Host),
     ("DELETE", "/api/v1/stats/recordings/{id}", Scope::Host),
     ("GET", "/api/v1/status", Scope::Host),
+    // The desk host's own Steam: what may be synced into it, and the map of what was.
+    ("GET", "/api/v1/steam/entries", Scope::Host),
+    ("PUT", "/api/v1/steam/entries", Scope::Host),
     ("GET", "/api/v1/store/catalog", Scope::ProfileExec),
     ("POST", "/api/v1/store/install", Scope::ProfileExec),
     ("GET", "/api/v1/store/installed", Scope::ProfileExec),

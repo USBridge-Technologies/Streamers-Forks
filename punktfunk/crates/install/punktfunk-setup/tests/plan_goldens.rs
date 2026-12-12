@@ -2,7 +2,7 @@
 //!
 //! Regenerate with `UPDATE_GOLDEN=1 cargo test -p punktfunk-setup`.
 //!
-//! Goldens embed `data/platforms.json` install lines. An edit there must fail this suite
+//! Goldens embed `packaging/platforms.json` install lines. An edit there must fail this suite
 //! until the golden is accepted — that is the drift alarm.
 //!
 //! Named `trap_*` tests assert on the command list, not the rendering, so they stay
@@ -27,6 +27,7 @@ fn fresh(id: &str, family: Family) -> Facts {
         Family::Apt if id == "ubuntu" => "ubuntu",
         Family::Apt => "debian",
         Family::Dnf => "fedora",
+        Family::Zypper => "opensuse",
         Family::Sysext => "bazzite",
         Family::Pacman if id == "omarchy" => "omarchy",
         Family::Pacman => "arch",
@@ -79,7 +80,7 @@ fn fresh(id: &str, family: Family) -> Facts {
 
 fn installed(id: &str, family: Family, channel: Channel) -> Facts {
     let pkgs = match family {
-        Family::Dnf => vec!["punktfunk", "punktfunk-web", "punktfunk-scripting"],
+        Family::Dnf | Family::Zypper => vec!["punktfunk", "punktfunk-web", "punktfunk-scripting"],
         Family::Sysext => vec![],
         _ => vec!["punktfunk-host", "punktfunk-web", "punktfunk-scripting"],
     };
@@ -131,7 +132,7 @@ fn render(facts: &Facts, choices: &Choices) -> String {
         .execute(&plan, facts, choices)
         .expect("a dry run cannot fail");
     if choices.action == Action::Uninstall {
-        report::uninstall_outro(&ui);
+        report::uninstall_outro(&ui, choices.delete_data);
     } else {
         report::verify(&ui, &run, facts, choices, &outcome, opts);
     }
@@ -152,6 +153,11 @@ fn fresh_installs() {
     check("arch-fresh", &fresh("arch", Family::Pacman), &pins());
     check("debian-fresh", &fresh("debian", Family::Apt), &pins());
     check("fedora-fresh", &fresh("fedora", Family::Dnf), &pins());
+    check(
+        "opensuse-fresh",
+        &fresh("opensuse-tumbleweed", Family::Zypper),
+        &pins(),
+    );
     check("bazzite-couch", &fresh("bazzite", Family::Sysext), &pins());
     check("omarchy-fresh", &fresh("omarchy", Family::Pacman), &pins());
     check("steamos-fresh", &fresh("steamos", Family::Steamos), &pins());
@@ -172,6 +178,11 @@ fn fresh_installs_on_canary() {
     check(
         "fedora-fresh-canary",
         &fresh("fedora", Family::Dnf),
+        &canary,
+    );
+    check(
+        "opensuse-fresh-canary",
+        &fresh("opensuse-tumbleweed", Family::Zypper),
         &canary,
     );
     check(
@@ -226,6 +237,11 @@ fn channel_switches_in_both_directions() {
     check(
         "fedora-switch-to-stable",
         &installed("fedora", Family::Dnf, Channel::Canary),
+        &to_stable,
+    );
+    check(
+        "opensuse-switch-to-stable",
+        &installed("opensuse-tumbleweed", Family::Zypper, Channel::Canary),
         &to_stable,
     );
     check(
@@ -314,6 +330,11 @@ fn uninstalls() {
         &un,
     );
     check(
+        "opensuse-uninstall",
+        &installed("opensuse-tumbleweed", Family::Zypper, Channel::Stable),
+        &un,
+    );
+    check(
         "arch-uninstall",
         &installed("arch", Family::Pacman, Channel::Stable),
         &un,
@@ -332,6 +353,16 @@ fn uninstalls() {
         "steamos-uninstall",
         &installed("steamos", Family::Steamos, Channel::Stable),
         &un,
+    );
+    // The seats go before the packages, the data after them.
+    let all = Pins {
+        delete_data: true,
+        ..un
+    };
+    check(
+        "debian-uninstall-delete-data",
+        &installed("debian", Family::Apt, Channel::Stable),
+        &all,
     );
 }
 
@@ -423,6 +454,11 @@ fn client_installs_per_family() {
             "fedora-client-only",
             fresh("fedora", Family::Dnf),
             "sudo dnf install punktfunk-client",
+        ),
+        (
+            "opensuse-client-only",
+            fresh("opensuse-tumbleweed", Family::Zypper),
+            "sudo zypper install punktfunk-client",
         ),
     ] {
         check(name, &facts, &client);
@@ -590,7 +626,7 @@ fn the_flatpak_line_is_carried_verbatim() {
 
 /// A bare re-run on a canary machine must never drag it to stable, and must leave the repo it
 /// already has alone. It still upgrades: that is how a fixed build reaches a box carrying an
-/// older one, and skipping it left an uninstall as the only way out.
+/// older one.
 #[test]
 fn trap_channel_follows_the_box_without_an_explicit_flag() {
     let facts = installed("arch", Family::Pacman, Channel::Canary);
@@ -658,9 +694,8 @@ fn trap_pacman_switch_uses_sy_then_s_and_never_syu() {
     );
 }
 
-/// The Omarchy report this came from: a box with everything installed got no package step at
-/// all, so a build carrying a fix could not reach it and an uninstall was the only way out.
-/// The db refresh has to survive too, or `-S` upgrades against a stale database.
+/// A box with everything installed still gets a package step, so a build carrying a fix reaches
+/// it. The db refresh has to survive too, or `-S` upgrades against a stale database.
 #[test]
 fn trap_a_complete_omarchy_box_still_refreshes_and_upgrades() {
     let facts = installed("omarchy", Family::Pacman, Channel::Canary);
@@ -688,6 +723,7 @@ fn trap_every_host_install_trusts_the_console_cert_after_the_start() {
     for (id, family) in [
         ("debian", Family::Apt),
         ("fedora", Family::Dnf),
+        ("opensuse-tumbleweed", Family::Zypper),
         ("arch", Family::Pacman),
         ("bazzite", Family::Sysext),
     ] {
@@ -729,7 +765,8 @@ fn trap_every_host_install_trusts_the_console_cert_after_the_start() {
     )));
 }
 
-/// Omarchy's libalpm hook aborts any transaction carrying both -S and -u.
+/// Omarchy's libalpm hook aborts a transaction that upgrades a package when pacman ran with
+/// both -S and -u.
 #[test]
 fn trap_omarchy_installs_with_sy_then_s_not_syu() {
     let cmds = plan_for(&fresh("omarchy", Family::Pacman), &pins()).commands();
@@ -921,7 +958,7 @@ fn the_hand_off_carries_every_row_it_used_to_ask_for() {
     assert!(handoff.contains("--groups=1"), "{handoff}");
 }
 
-/// The labels live in two files — the installer emits them, the script parses them — because the
+/// The flags live in two files — the installer emits them, the script parses them — because the
 /// script ships inside the host package and is not on disk when the settings screen is drawn.
 /// This is the seam that keeps the duplication honest.
 #[test]
@@ -950,7 +987,7 @@ fn trap_every_flag_the_installer_sends_is_one_the_script_accepts() {
     );
 }
 
-/// The smoke has to be able to decline the hand-off; the sh installer's question had no twin.
+/// The Omarchy smoke (`ci/omarchy/row.sh`) declines the hand-off; the generic wiring then runs.
 #[test]
 fn trap_the_hand_off_can_be_declined() {
     let declined = Pins {
@@ -1083,7 +1120,8 @@ fn trap_a_box_with_the_host_but_no_console_still_installs() {
     );
 }
 
-/// Linger defaults only for Bazzite and Nobara. Silverblue and Bluefin are workstations.
+/// The couch defaults follow `couch_box`, which is Bazzite and Nobara only. Silverblue and
+/// Bluefin are workstations.
 #[test]
 fn trap_couch_defaults_do_not_reach_a_workstation_image() {
     let couch = Choices::derive(&fresh("bazzite", Family::Sysext), &pins());
@@ -1166,8 +1204,7 @@ fn trap_a_ujust_box_uses_the_recipe_not_usermod() {
 }
 
 /// Every host platform's platforms.json lines must appear in the dry-run text, in the
-/// no-confirm form the run uses. This is D6's drift gate, moved into the crate that embeds
-/// the file.
+/// no-confirm form the run uses. This is the drift gate for the file the crate embeds.
 #[test]
 fn every_platforms_json_install_line_is_carried_verbatim() {
     let cases = [

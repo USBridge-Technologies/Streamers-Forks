@@ -64,9 +64,9 @@ use management::kde_output_configuration_v2::{
 };
 use management::kde_output_management_v2::KdeOutputManagementV2 as OutputManagement;
 
-/// Bind `min(advertised, MAX)`. Requests we issue are `since ≤ 3`; events we read are
-/// `since ≤ 18` (`priority`). Binding high and calling low stays in range on any KWin
-/// that advertises the globals.
+/// Bind `min(advertised, MAX)`. A request newer than v3 is gated on the bound version:
+/// [`REPLICATION_SOURCE_SINCE`], [`outputs::CUSTOM_MODES_SINCE`], [`STATED_TIMING_SINCE`]
+/// and the device `release` (v21).
 const MGMT_MAX: u32 = 22;
 const DEVICE_MAX: u32 = 24;
 /// `kde_output_device_registry_v2`. KWin ≥ 6.7 advertises this and no per-output
@@ -97,6 +97,37 @@ use crate::kwin::{CVT_H_GRANULARITY, MANAGED_PREFIX};
 /// arrived in v13. wayland-rs does not range-check requests, so sending one to a lower-version bind
 /// would be a protocol error that kills the connection — every call site gates on this.
 const REPLICATION_SOURCE_SINCE: u32 = 13;
+
+/// `kde_mode_list_v2.add_cvt` arrived in v22: a mode whose timing the client states.
+/// `add_mode` generates CVT timing instead, whose rounded pixel clock moves the rate off
+/// the one asked.
+const STATED_TIMING_SINCE: u32 = 22;
+
+/// `DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC`, the CVT reduced-blanking polarity.
+const STATED_TIMING_FLAGS: u32 = 0x1 | 0x8;
+
+/// The rate KWin derives from a modeline, in millihertz: `CvtModeline::refreshRate`.
+fn modeline_mhz(clock_khz: u64, htotal: u64, vtotal: u64) -> u64 {
+    (clock_khz * 1_000_000 / htotal + vtotal / 2) / vtotal
+}
+
+/// `(pixel clock in kHz, htotal, vtotal)` for `width`×`height` at exactly `mhz`. A clock
+/// is whole kilohertz, so the totals are searched for a pair KWin reads back as `mhz`.
+fn stated_timing(width: u32, height: u32, mhz: u32) -> Option<(u32, u32, u32)> {
+    let (first_h, first_v) = (u64::from(width) + 160, u64::from(height) + 32);
+    (first_v..first_v + 64)
+        .flat_map(|vtotal| (first_h..first_h + 64).map(move |htotal| (htotal, vtotal)))
+        .filter(|&(htotal, vtotal)| htotal <= 0xffff && vtotal <= 0xffff)
+        .find_map(|(htotal, vtotal)| {
+            let clock = (u64::from(mhz) * htotal * vtotal + 500_000) / 1_000_000;
+            let clock = u32::try_from(clock).ok().filter(|&c| c > 0)?;
+            (modeline_mhz(u64::from(clock), htotal, vtotal) == u64::from(mhz)).then_some((
+                clock,
+                htotal as u32,
+                vtotal as u32,
+            ))
+        })
+}
 
 /// The `source` value that means "this output mirrors nothing" — KWin's `applyMirroring` looks the
 /// source UUID up among the enabled outputs and treats an empty string as no replication at all.
@@ -142,6 +173,8 @@ struct DeviceState {
     /// Top-left in compositor logical space, from `geometry` — identifies a head when
     /// two share a size (`monitors::PhysicalMonitor`).
     position: (i32, i32),
+    /// `wl_output`'s transform, from `geometry`: an odd one turns the output a quarter.
+    transform: i32,
     make: Option<String>,
     model: Option<String>,
     /// `None` ⇒ the protocol's documented default of 1.
@@ -369,9 +402,15 @@ impl Dispatch<OutputDevice, u32> for State {
             DeviceEvent::Name { name } => entry.name = Some(name),
             DeviceEvent::Uuid { uuid } => entry.uuid = Some(uuid),
             DeviceEvent::Geometry {
-                x, y, make, model, ..
+                x,
+                y,
+                make,
+                model,
+                transform,
+                ..
             } => {
                 entry.position = (x, y);
+                entry.transform = transform;
                 entry.make = Some(make);
                 entry.model = Some(model);
             }
@@ -467,6 +506,10 @@ pub(crate) struct Session {
     queue: wayland_client::EventQueue<State>,
     state: State,
     next_sync: u32,
+    /// Each output's priority when this connection opened. A [`watch`] opens before our output
+    /// exists, so this is the player's order: once ours appears, KWin re-applies the setup it
+    /// stored for that set of outputs, with the order the host gave it on an earlier stream.
+    opened_priority: HashMap<ObjectId, u32>,
 }
 
 impl Session {
@@ -487,9 +530,9 @@ impl Session {
         opened
     }
 
-    /// Connect, bind management + every device, read each output, bounded by [`OP_BUDGET`].
-    /// KWin ≥ 6.7 advertises the device registry and no per-output `kde_output_device_v2`
-    /// globals; that is still KWin.
+    /// Connect, bind management + every device, read each output and note its priority,
+    /// bounded by [`OP_BUDGET`]. KWin ≥ 6.7 advertises the device registry and no per-output
+    /// `kde_output_device_v2` globals; that is still KWin.
     fn connect() -> Result<Session, Declined> {
         let conn =
             crate::session::wayland_connect().map_err(|e| Declined::NoWayland(e.to_string()))?;
@@ -501,6 +544,7 @@ impl Session {
             queue,
             state: State::default(),
             next_sync: 0,
+            opened_priority: HashMap::new(),
         };
         let deadline = Instant::now() + OP_BUDGET;
         if !s.sync_barrier(deadline) {
@@ -521,6 +565,10 @@ impl Session {
         if !announced {
             return Err(Declined::Barrier("output announcements"));
         }
+        let devices = s.state.devices.iter();
+        s.opened_priority = devices
+            .filter_map(|(id, d)| Some((id.clone(), d.priority?)))
+            .collect();
         Ok(s)
     }
 
@@ -626,17 +674,18 @@ impl Session {
         newest_named(at_size, our_name).cloned()
     }
 
-    /// Every addressable output as an [`outputs::Row`], beside the proxy that stages it.
+    /// Every addressable output as an [`outputs::Row`], beside the proxy that stages it. A
+    /// row's priority is the one the output had when this connection opened, if it was there.
     fn rows(&self, ours: &ObjectId) -> (Vec<outputs::Row>, Vec<OutputDevice>) {
         self.state
             .devices
-            .values()
-            .filter_map(|d| {
+            .iter()
+            .filter_map(|(id, d)| {
                 let proxy = d.proxy.clone()?;
                 let row = outputs::Row {
                     name: d.name.clone(),
                     enabled: d.enabled,
-                    priority: d.priority,
+                    priority: self.opened_priority.get(id).copied().or(d.priority),
                     rect: self.logical_rect(d),
                     mode: self.current_dims(d).map(mode_spec).unwrap_or_default(),
                     ours: &proxy.id() == ours,
@@ -707,6 +756,12 @@ fn mode_spec(dims: (u32, u32, u32)) -> String {
     format!("{}x{}@{}", dims.0, dims.1, hz)
 }
 
+/// The desktop size of a `(width, height)` mode at `scale` on an output turned a quarter.
+pub(super) fn turned((w, h): (u32, u32), scale: f64) -> (i32, i32) {
+    let side = |px: u32| crate::layout::desktop_extent(px.into(), scale);
+    (side(h), side(w))
+}
+
 /// Every head KWin reports, for [`crate::monitors::list`].
 ///
 /// Enumerate-only: no configuration is built. A device that never completed its
@@ -722,6 +777,9 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>, D
             let connector = d.name.clone()?;
             let dims = session.current_dims(d);
             Some(crate::monitors::PhysicalMonitor {
+                extent: dims
+                    .filter(|_| d.transform % 2 != 0)
+                    .map(|(w, h, _)| turned((w, h), d.scale.unwrap_or(1.0))),
                 managed: connector.starts_with(MANAGED_PREFIX),
                 description: crate::monitors::describe(
                     d.make.as_deref().unwrap_or(""),
@@ -795,7 +853,7 @@ pub(crate) fn apply_topology(
         tracing::warn!(
             source_uuid = ?ours.replication_source,
             our_prefix,
-            "KWin had our streamed output MIRRORING another screen (a stored kwinoutputconfig.json \
+            "KWin had our streamed output mirroring another screen (a stored kwinoutputconfig.json \
              replicationSource for this monitor set) — clearing it so the output is its own desktop"
         );
     }
@@ -830,7 +888,7 @@ pub(crate) fn apply_topology(
     } else {
         tracing::warn!(
             also_disabled = ?disabled,
-            "KWin output management: apply acked but the streamed output did NOT become the \
+            "KWin output management: apply acked but the streamed output did not become the \
              primary (priority read-back) — the desktop stays on another output"
         );
     }
@@ -838,14 +896,13 @@ pub(crate) fn apply_topology(
 }
 
 /// De-mirror the just-created virtual output without touching the rest of the
-/// topology — the `Extend`/`Auto` counterpart of the clear [`apply_topology`]
-/// folds into its own config.
+/// topology — the clear [`apply_topology`] folds into its own config, for an `Extend`
+/// placed by the `kscreen-doctor` fallback, which clears no mirror source
+/// ([`outputs::topology`]).
 ///
-/// Those topologies issue no other output-management calls: rearranging the
-/// user's screens is what they exist to avoid. A stored `replicationSource`
-/// is not an arrangement; it makes our output show a physical panel. Apply
-/// only when ours is actually mirroring; the ordinary session pays one
-/// bounded roundtrip on `sess` ([`watch`]) and no apply.
+/// A stored `replicationSource` is not an arrangement; it makes our output show a
+/// physical panel. Apply only when ours is actually mirroring; the ordinary session
+/// pays one bounded roundtrip on `sess` ([`watch`]) and no apply.
 pub(crate) fn clear_replication_source(
     sess: Option<&mut Session>,
     our_prefix: &str,
@@ -871,7 +928,7 @@ pub(crate) fn clear_replication_source(
     tracing::warn!(
         source_uuid = ?ours.replication_source,
         our_prefix,
-        "KWin had our streamed output MIRRORING another screen (a stored kwinoutputconfig.json \
+        "KWin had our streamed output mirroring another screen (a stored kwinoutputconfig.json \
          replicationSource for this monitor set) — clearing it so the output is its own desktop"
     );
     let config = sess.new_config();
@@ -916,6 +973,13 @@ pub(crate) fn actual_dims(
     Some((w, h, mhz, ours.scale.filter(|s| *s > 0.0).unwrap_or(1.0)))
 }
 
+/// Whether `sess` shows an output of ours besides `ours`; `None` when the list is unread.
+pub(crate) fn others_of_ours(sess: Option<&mut Session>, ours: &str) -> Option<bool> {
+    let sess = ready(sess, Op::List, Instant::now() + OP_BUDGET).ok()?;
+    let other = |n: &str| n != ours && n.starts_with(MANAGED_PREFIX);
+    Some((sess.state.devices.values()).any(|d| d.name.as_deref().is_some_and(other)))
+}
+
 /// The newest output named exactly `name`. On a connection opened before the create
 /// ([`watch`]) this is the one just created, even when a predecessor shares its name
 /// and, after KWin restored the stored mode, its size.
@@ -940,34 +1004,18 @@ fn repair_candidate<'a>(
     newest_named(dark, name).or_else(|| newest_named(lit, name))
 }
 
-/// The output [`set_position`] moves: the one carrying `uuid` when exactly one does, else
-/// [`newest_named`] `name`. A same-named predecessor shares our UUID while it lives.
-fn position_target<'a>(
-    devices: impl IntoIterator<Item = &'a DeviceState>,
-    name: &str,
-    uuid: Option<&str>,
-) -> Option<&'a DeviceState> {
-    let devices: Vec<&DeviceState> = devices.into_iter().collect();
-    let mut carrying = devices
-        .iter()
-        .filter(|d| uuid.is_some() && d.uuid.as_deref() == uuid);
-    match (carrying.next(), carrying.next()) {
-        (Some(only), None) => Some(only),
-        _ => newest_named(devices, name),
-    }
-}
-
-/// Install and select a `want_w`×`want_h`@`want_hz` custom mode on the virtual output
+/// Install and select a `want_w`×`want_h` custom mode at `want_mhz` on the virtual output
 /// named `our_prefix`, which sits at `at_w`×`at_h` right now — its sacrificial birth size,
 /// or wherever KWin's stored setup put it. Addressing it by a size it has already left
 /// resolves nothing. In-process replacement for `kscreen-doctor` `addCustomMode`.
 ///
-/// `set_custom_modes` hands KWin a one-entry list; KWin generates CVT timing
-/// (width may align down — [`CVT_H_GRANULARITY`]) and we then select it, which
-/// changes size and renegotiates the screencast (`kwin::create`). Runs on `sess`
-/// from [`watch`]. Returns the active mode read back (Hz rounded). `set_custom_modes`
-/// replaces the custom list; on a bind below v18 it is a protocol error, so [`gate`]
-/// declines first.
+/// `set_custom_modes` hands KWin a one-entry list. From v22 the entry states its timing
+/// ([`stated_timing`]) and runs at exactly `want_mhz`. Below, KWin generates CVT timing:
+/// the width may align down ([`CVT_H_GRANULARITY`]) and the rate lands near the ask.
+/// Selecting the mode changes size and renegotiates the screencast (`kwin::create`).
+/// Runs on `sess` from [`watch`]. Returns the active mode read back, in millihertz.
+/// `set_custom_modes` replaces the custom list; on a bind below v18 it is a protocol
+/// error, so [`gate`] declines first.
 pub(crate) fn set_custom_mode(
     sess: Option<&mut Session>,
     our_prefix: &str,
@@ -975,7 +1023,7 @@ pub(crate) fn set_custom_mode(
     at_h: u32,
     want_w: u32,
     want_h: u32,
-    want_hz: u32,
+    want_mhz: u32,
 ) -> Result<(u32, u32, u32), Declined> {
     let deadline = Instant::now() + OP_BUDGET;
     let sess = ready(sess, Op::CustomMode, deadline)?;
@@ -986,24 +1034,45 @@ pub(crate) fn set_custom_mode(
         .ok_or_else(unresolved)?;
     let our_key = our_proxy.id();
 
-    let want_mhz = want_hz.saturating_mul(1000);
-    // Exact height, width at/just-below the request (CVT alignment), refresh within
-    // 1 Hz — excludes the sacrificial 60 Hz birth mode.
+    let stated =
+        stated_timing(want_w, want_h, want_mhz).filter(|_| sess.version() >= STATED_TIMING_SINCE);
+    // Exact height, width at/just-below the request (CVT alignment). A generated mode is
+    // within 1 Hz, which excludes the sacrificial 60 Hz birth mode. A stated one is exact,
+    // which excludes a birth mode 0.06 Hz away.
+    let slack = if stated.is_some() { 0 } else { 1000 };
     let mode_matches = move |st: &State, mid: &ObjectId| -> bool {
         st.mode_dims.get(mid).is_some_and(|&(w, h, mhz)| {
             h == want_h
                 && w <= want_w
                 && want_w - w < CVT_H_GRANULARITY
-                && (mhz as i64 - want_mhz as i64).abs() <= 1000
+                && mhz.abs_diff(want_mhz) <= slack
         })
     };
 
-    // Full blanking, matching kscreen-doctor's `.full`.
     let mode_list = sess.new_mode_list();
-    mode_list.set_resolution(want_w, want_h);
-    mode_list.set_refresh_rate(want_mhz);
-    mode_list.set_reduced_blanking(0);
-    mode_list.add_mode();
+    match stated {
+        Some((clock, htotal, vtotal)) => mode_list.add_cvt(
+            clock,
+            want_w,
+            want_w + 48,
+            want_w + 80,
+            htotal,
+            0,
+            want_h,
+            want_h + 3,
+            want_h + 8,
+            vtotal,
+            1,
+            STATED_TIMING_FLAGS,
+        ),
+        // Full blanking, matching kscreen-doctor's `.full`.
+        None => {
+            mode_list.set_resolution(want_w, want_h);
+            mode_list.set_refresh_rate(want_mhz);
+            mode_list.set_reduced_blanking(0);
+            mode_list.add_mode();
+        }
+    }
     let config = sess.new_config();
     config.set_custom_modes(&our_proxy, &mode_list);
     let installed = sess.apply(&config, deadline);
@@ -1020,7 +1089,7 @@ pub(crate) fn set_custom_mode(
     };
     if !sess.pump_until(deadline, found) {
         return Err(Declined::Unresolved(format!(
-            "the generated {want_w}x{want_h}@{want_hz} mode"
+            "the {want_w}x{want_h} custom mode at {want_mhz} mHz"
         )));
     }
 
@@ -1069,17 +1138,46 @@ pub(crate) fn set_custom_mode(
         .get(&our_key)
         .and_then(|dev| sess.current_dims(dev))
         .ok_or_else(unresolved)?;
-    let hz = ((cmhz as f64) / 1000.0).round() as u32;
     tracing::info!(
         want_w,
         want_h,
-        want_hz,
+        want_mhz,
         active_w = cw,
         active_h = ch,
-        active_hz = hz,
+        active_mhz = cmhz,
+        stated = stated.is_some(),
         "KWin output management: custom mode installed + selected (in-process)"
     );
-    Ok((cw, ch, hz.max(1)))
+    Ok((cw, ch, cmhz.max(1000)))
+}
+
+/// Put our output, at `dims`, on exactly `want_mhz`, and answer the rate it runs. Only a
+/// KWin that takes stated timing can move it: any other keeps the rate it has. `None`
+/// when the output cannot be read.
+pub(crate) fn settle_rate(
+    mut sess: Option<&mut Session>,
+    our_prefix: &str,
+    dims: (u32, u32),
+    want_mhz: u32,
+) -> Option<u32> {
+    let (_, _, at, _) = actual_dims(sess.as_deref_mut(), our_prefix)?;
+    let states = sess
+        .as_deref()
+        .is_some_and(|s| s.version() >= STATED_TIMING_SINCE);
+    if at == want_mhz || !states {
+        return Some(at);
+    }
+    let (w, h) = dims;
+    match set_custom_mode(sess, our_prefix, w, h, w, h, want_mhz) {
+        Ok((_, _, mhz)) => Some(mhz),
+        Err(why) => {
+            tracing::warn!(
+                our_prefix, want_mhz, at_mhz = at, %why,
+                "KWin kept the output's rate — streaming at the one it runs"
+            );
+            Some(at)
+        }
+    }
 }
 
 /// Re-enable outputs by name at their captured `WxH@Hz` (teardown). `Ok` only if
@@ -1190,40 +1288,91 @@ pub(crate) fn enable_disabled_output(ours: &str) -> Option<String> {
     }
     tracing::info!(
         %name,
-        "KWin output management: KWin created our virtual output DISABLED and refused to stream \
+        "KWin output management: KWin created our virtual output disabled and refused to stream \
          it; enabled it — KWin persists that, so the retry's request comes back enabled"
     );
     Some(name)
 }
 
-/// Position our output `ours` at `(x, y)` on `sess`, the create's [`watch`]
-/// ([`position_target`]). A fresh connection could not tell ours from a predecessor:
-/// KWin ≥ 6.7 announces existing outputs in hash order.
-pub(crate) fn set_position(
+/// `moves`, plus every other output of `outputs` (each enabled output's name and place now)
+/// when the desktop must shift so that none sits left of or above 0. KWin refuses a negative
+/// position; the shift keeps every output's place relative to the others.
+fn non_negative(
+    outputs: &[(String, i32, i32)],
+    moves: &[(String, i32, i32)],
+) -> Vec<(String, i32, i32)> {
+    let moved = |n: &str| moves.iter().any(|(m, ..)| m == n);
+    let stay = outputs.iter().filter(|(n, ..)| !moved(n));
+    let all: Vec<&(String, i32, i32)> = moves.iter().chain(stay).collect();
+    let dx = all.iter().map(|o| o.1).min().unwrap_or(0).min(0);
+    let dy = all.iter().map(|o| o.2).min().unwrap_or(0).min(0);
+    if (dx, dy) == (0, 0) {
+        return moves.to_vec();
+    }
+    (all.into_iter())
+        .map(|(n, x, y)| (n.clone(), x.saturating_sub(dx), y.saturating_sub(dy)))
+        .collect()
+}
+
+/// Move each output named to its `(x, y)`, in one configuration on a fresh connection, the
+/// whole desktop shifted when one would sit at a negative place ([`non_negative`]). A name
+/// that is not on exactly one output there stays put, and the answer is `Unresolved` once the
+/// rest moved: two outputs share a name while a mode switch replaces one, and a fresh
+/// connection cannot tell them apart.
+pub(crate) fn place_outputs(moves: &[(String, i32, i32)]) -> Result<(), Declined> {
+    let mut sess = Session::connect()?;
+    let deadline = Instant::now() + OP_BUDGET;
+    let outputs: Vec<(String, i32, i32)> = (sess.state.devices.values())
+        .filter(|d| d.enabled)
+        .filter_map(|d| Some((d.name.clone()?, d.position.0, d.position.1)))
+        .collect();
+    let moves = non_negative(&outputs, moves);
+    let mut proxies = Vec::with_capacity(moves.len());
+    let mut unresolved = None;
+    for (name, x, y) in &moves {
+        let mut named = (sess.state.devices.values()).filter(|d| d.name.as_deref() == Some(name));
+        match (named.next(), named.next()) {
+            (Some(DeviceState { proxy: Some(p), .. }), None) => proxies.push((p.clone(), *x, *y)),
+            _ => unresolved = Some(name.clone()),
+        }
+    }
+    if !proxies.is_empty() {
+        let config = sess.new_config();
+        for (proxy, x, y) in &proxies {
+            config.position(proxy, *x, *y);
+        }
+        let ok = sess.apply(&config, deadline);
+        config.destroy();
+        if !ok {
+            return Err(Declined::Unconfirmed(sess.state.failure_reason.clone()));
+        }
+        tracing::info!(
+            ?moves,
+            "KWin output management: placed outputs (in-process)"
+        );
+    }
+    unresolved.map_or(Ok(()), |name| Err(Declined::Unresolved(name)))
+}
+
+/// Put our output `ours` at `scale` on `sess`, the create's [`watch`]. KWin files the scale
+/// under the output's name and brings it back on every later create.
+pub(crate) fn set_scale(
     sess: Option<&mut Session>,
     ours: &str,
-    uuid: Option<&str>,
-    x: i32,
-    y: i32,
+    scale: f64,
 ) -> Result<(), Declined> {
     let deadline = Instant::now() + OP_BUDGET;
-    let sess = ready(sess, Op::Position, deadline)?;
-    let proxy = position_target(sess.state.devices.values(), ours, uuid)
+    let sess = ready(sess, Op::Scale, deadline)?;
+    let proxy = newest_named(sess.state.devices.values(), ours)
         .and_then(|d| d.proxy.clone())
         .ok_or_else(|| Declined::Unresolved(ours.to_string()))?;
     let config = sess.new_config();
-    config.position(&proxy, x, y);
+    config.scale(&proxy, scale);
     let ok = sess.apply(&config, deadline);
     config.destroy();
     if !ok {
         return Err(Declined::Unconfirmed(sess.state.failure_reason.clone()));
     }
-    tracing::info!(
-        ours,
-        x,
-        y,
-        "KWin output management: placed output (in-process)"
-    );
     Ok(())
 }
 
@@ -1245,6 +1394,28 @@ fn find_mode(sess: &Session, dev: &DeviceState, spec: &str) -> Option<DeviceMode
 
 #[cfg(test)]
 mod tests {
+    /// A place left of or above 0 shifts the whole desktop; otherwise only the moves are sent.
+    #[test]
+    fn a_negative_place_shifts_the_whole_desktop() {
+        let o = |n: &str, x, y| (n.to_string(), x, y);
+        let outputs = [
+            o("DP-1", 0, 0),
+            o("Virtual-a", 2560, 0),
+            o("Virtual-b", 4480, 0),
+        ];
+        let right = [o("Virtual-b", 2560, 1440)];
+        assert_eq!(super::non_negative(&outputs, &right), right);
+        let left = [o("Virtual-b", -1920, 200)];
+        assert_eq!(
+            super::non_negative(&outputs, &left),
+            [
+                o("Virtual-b", 0, 200),
+                o("DP-1", 1920, 0),
+                o("Virtual-a", 4480, 0)
+            ]
+        );
+    }
+
     /// KWin < 6.7 announces each output as its own global and never sends `removed`; the
     /// registry's `global_remove` is the only word that the output is gone.
     #[test]
@@ -1292,6 +1463,155 @@ mod tests {
     fn replication_source_version_gate_matches_the_protocol() {
         assert_eq!(REPLICATION_SOURCE_SINCE, 13);
         const { assert!(MGMT_MAX >= REPLICATION_SOURCE_SINCE) };
+    }
+
+    /// Every rate a client asks lands to the millihertz, inside the modeline's 16-bit totals.
+    #[test]
+    fn stated_timing_reads_back_as_the_rate_asked() {
+        const { assert!(MGMT_MAX >= STATED_TIMING_SINCE) };
+        let sizes = [
+            (640, 360),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1600),
+            (7680, 4320),
+        ];
+        let rates = [
+            23_976, 29_970, 47_952, 59_940, 59_800, 60_000, 119_880, 120_000, 143_856, 239_760,
+        ];
+        for (w, h) in sizes {
+            for mhz in rates {
+                let (clock, htotal, vtotal) = stated_timing(w, h, mhz).expect("timing");
+                assert!(htotal > w && vtotal > h, "{w}x{h}@{mhz}");
+                assert!(htotal <= 0xffff && vtotal <= 0xffff, "{w}x{h}@{mhz}");
+                let got = modeline_mhz(clock.into(), htotal.into(), vtotal.into());
+                assert_eq!(got, u64::from(mhz), "{w}x{h}");
+            }
+        }
+    }
+
+    /// `PF_KWIN_OUTPUT=<name> PF_KWIN_MHZ=<rate>`: put that output of the live KWin, by
+    /// default the first it lists, on the rate and print what it reads back.
+    #[test]
+    #[ignore = "needs a live KWin; run with --ignored"]
+    fn live_kwin_runs_a_stated_rate() {
+        let first = || Some(list_monitors().ok()?.first()?.connector.clone());
+        let name = std::env::var("PF_KWIN_OUTPUT")
+            .ok()
+            .or_else(first)
+            .expect("an output");
+        let want: u32 = std::env::var("PF_KWIN_MHZ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(59_940);
+        let mut sess = watch();
+        let bound = sess.as_ref().map(Session::version);
+        let (w, h, at, _) = actual_dims(sess.as_mut(), &name).expect("output listed");
+        let ran = settle_rate(sess.as_mut(), &name, (w, h), want);
+        println!("bound={bound:?} {name} {w}x{h} at={at} want={want} ran={ran:?}");
+        assert_eq!(ran, Some(want));
+    }
+
+    /// Each head's name, KWin's raw priority and whether it is lit, lowest priority first.
+    fn live_priorities() -> Vec<(String, u32, bool)> {
+        let s = Session::connect().expect("KWin output management");
+        let mut heads: Vec<_> = (s.state.devices.values())
+            .filter_map(|d| Some((d.name.clone()?, d.priority?, d.enabled)))
+            .collect();
+        heads.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        heads
+    }
+
+    /// Make the head `primary` of a headless KWin's two the primary, as the display settings
+    /// do. Refuses a KWin with any other head: this runs on a test KWin only.
+    fn set_primary(primary: usize) -> String {
+        let mut s = Session::connect().expect("KWin output management");
+        let mut heads: Vec<(String, OutputDevice)> = (s.state.devices.values())
+            .filter_map(|d| Some((d.name.clone()?, d.proxy.clone()?)))
+            .collect();
+        heads.sort_by(|a, b| a.0.cmp(&b.0));
+        let headless = |n: &str| {
+            n.strip_prefix("Virtual-")
+                .is_some_and(|i| i.parse::<u32>().is_ok())
+        };
+        let names: Vec<&str> = heads.iter().map(|h| h.0.as_str()).collect();
+        assert!(
+            names.len() == 2 && names.iter().all(|n| headless(n)),
+            "{names:?}"
+        );
+        let config = s.new_config();
+        config.set_priority(&heads[primary].1, 1);
+        config.set_priority(&heads[1 - primary].1, 2);
+        assert!(s.apply(&config, Instant::now() + OP_BUDGET));
+        config.destroy();
+        heads.swap_remove(primary).0
+    }
+
+    /// An Exclusive stream as the host runs it: our output appears and takes the desktop, the
+    /// heads are re-enabled, our output goes. Between the two streams the player makes the
+    /// other head primary. While the heads are back and ours is still there, the player's
+    /// primary must lead them: Plasma keeps that order when ours goes. Needs
+    /// `kwin_wayland --virtual --output-count 2`.
+    #[test]
+    #[ignore = "needs a headless KWin with two heads; run with --ignored"]
+    fn live_kwin_exclusive_stream_gives_the_primary_back() {
+        use std::sync::atomic::AtomicBool;
+        let kwin = super::super::State::default;
+        for head in [1, 0] {
+            let primary = set_primary(head);
+            println!("{head} before: {:?}", live_priorities());
+            let pre_enabled = super::super::enabled_physicals();
+            let mut sess = watch();
+            let conn = crate::session::wayland_connect().expect("Wayland");
+            let mut queue = conn.new_event_queue();
+            let qh = queue.handle();
+            let _registry = conn.display().get_registry(&qh, ());
+            let mut state = kwin();
+            let stop = AtomicBool::new(false);
+            super::super::roundtrip_within(&conn, &mut queue, &mut state, &stop, 1, "registry")
+                .expect("registry");
+            let screencast = state.screencast.clone().expect("zkde_screencast");
+            let mode = super::super::POINTER_EMBEDDED;
+            let stream = screencast.stream_virtual_output(
+                "punktfunk-prio".into(),
+                1280,
+                720,
+                1.0,
+                mode,
+                &qh,
+                (),
+            );
+            super::super::roundtrip_within(&conn, &mut queue, &mut state, &stop, 2, "create")
+                .expect("create");
+            let mut restore = Vec::new();
+            let kind = TopologyKind::Exclusive;
+            let _ = outputs::topology(
+                sess.as_mut(),
+                "punktfunk-prio",
+                "Virtual-punktfunk-prio",
+                (1280, 720),
+                kind,
+                |p| restore = super::super::union_restore(p.to_vec(), &pre_enabled),
+            );
+            println!("{head} streaming: {:?}", live_priorities());
+            let _ = outputs::reenable(&restore);
+            let back = live_priorities();
+            println!("{head} restored: {back:?}");
+            stream.close();
+            let _ = conn.flush();
+            drop((queue, conn));
+            let heads: Vec<_> = back
+                .iter()
+                .filter(|h| !h.0.starts_with(MANAGED_PREFIX))
+                .collect();
+            assert_eq!(heads[0].0, primary, "while ours was up: {back:?}");
+            std::thread::sleep(Duration::from_secs(1));
+            let after = live_priorities();
+            println!("{head} after: {after:?}");
+            let lit: Vec<_> = after.iter().filter(|h| h.2).collect();
+            assert_eq!(lit.len(), 2, "{after:?}");
+            assert!(lit[0].0 == primary && lit[0].1 < lit[1].1, "{after:?}");
+        }
     }
 
     #[test]
@@ -1344,33 +1664,6 @@ mod tests {
         assert_eq!(ours.seq, 4);
 
         assert!(newest_named(&classic, "Virtual-punktfunk").is_none());
-    }
-
-    fn with_uuid(mut d: DeviceState, uuid: &str) -> DeviceState {
-        d.uuid = Some(uuid.to_string());
-        d
-    }
-
-    /// Mid-supersede the predecessor shares our name and UUID: the newest named moves. A
-    /// UUID one output alone carries addresses that one.
-    #[test]
-    fn a_shared_uuid_positions_the_newest_named_output() {
-        let shared = [
-            with_uuid(device("Virtual-punktfunk-1", 41, 1), "u"),
-            with_uuid(device("Virtual-punktfunk-1", 52, 2), "u"),
-            with_uuid(device("Virtual-punktfunk-12", 57, 3), "w"),
-        ];
-        let at = |uuid| position_target(&shared, "Virtual-punktfunk-1", uuid).map(|d| d.global);
-        assert_eq!(at(Some("u")), Some(52));
-        assert_eq!(at(None), Some(52));
-        assert_eq!(at(Some("gone")), Some(52));
-
-        let unique = [
-            with_uuid(device("Virtual-punktfunk-1", 0, 1), "u"),
-            with_uuid(device("Virtual-punktfunk-1", 0, 2), "v"),
-        ];
-        let ours = position_target(&unique, "Virtual-punktfunk-1", Some("u")).expect("resolved");
-        assert_eq!(ours.seq, 1);
     }
 
     fn disabled(mut d: DeviceState) -> DeviceState {

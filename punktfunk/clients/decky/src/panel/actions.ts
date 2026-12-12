@@ -19,6 +19,7 @@ import { toast } from "../lib/toast";
 import { removeGameShortcuts } from "../steam/game-shortcuts";
 import { lastGameStream, stopStream } from "../steam/launch";
 import { recreateShortcuts } from "../steam/shortcuts";
+import { actionSaid, endGameSaid } from "./model";
 
 // Recovery action for "the Punktfunk library entry vanished" — recreates the visible shortcut
 // and sweeps duplicate entries. Self-heal waits for the next mount; this works in-session.
@@ -69,7 +70,7 @@ export async function pressHost(action: "guide" | "qam"): Promise<void> {
   }
 }
 
-/** Wake a host and wait for it (up to 90 s), then rescan so its row reads online. */
+/** Wake a host and wait for it, then rescan so its row reads online. */
 export async function wakeHost(host: HostView): Promise<void> {
   toast(t("dial_waking", { host: host.name }));
   const r = await wake(host.ref).catch(() => null);
@@ -92,6 +93,8 @@ export function actionLabel(a: HostAction): string {
       return t("host_power_shutdown");
     case "host.restart":
       return t("host_power_restart_service");
+    case "host.update":
+      return t("hostaction_update");
     case "display.next":
       return t("hostaction_display_next");
     default:
@@ -107,12 +110,19 @@ export async function runHostAction(host: HostView, a: HostAction): Promise<void
     return;
   }
   const r = await runAction(host.ref, a.id).catch(() => null);
-  // The CLI's sentence says why it failed; its words follow the Deck's locale, not Steam's.
-  toast(
-    r?.ok
-      ? t("hostcard_action_sent_body", { host: host.name, action })
-      : r?.notice || t("hostcard_action_unavailable_body", { action }),
-  );
+  switch (actionSaid(r)) {
+    case "sent":
+      toast(t("hostcard_action_sent_body", { host: host.name, action }));
+      break;
+    case "failed":
+      toast(t("hostcard_action_failed", { action, reason: r?.reason ?? "" }));
+      break;
+    case "sentence":
+      toast(r?.notice ?? "");
+      break;
+    default:
+      toast(t("hostcard_action_unavailable_body", { action }));
+  }
 }
 
 /** This plugin's words for a Screen row: a role, an older host's own screen, else the host's
@@ -147,7 +157,7 @@ export async function pickHostScreen(host: HostView, row: ScreenRow): Promise<Sc
 }
 
 /** End the title the last game-page stream launched, then the stream — only once the host says
- *  the game is gone. A refusal keeps the stream and shows the host's sentence. */
+ *  the game is gone. A refusal keeps the stream and says why. */
 export async function endStreamedGame(): Promise<void> {
   const last = lastGameStream();
   if (!last) {
@@ -157,15 +167,33 @@ export async function endStreamedGame(): Promise<void> {
   if (r?.ok) {
     stopStream();
   }
-  // The CLI's own sentence leads when it sent one; its words are English.
-  const body =
-    r === null
-      ? t("decky_client_unreachable_end")
-      : r.notice ||
-        (r.ok
-          ? t("decky_game_ended", { title: last.title })
-          : r.error === "unresolved"
-            ? t("decky_end_game_unresolved")
-            : t("decky_end_game_failed"));
-  toast(body);
+  const title = last.title;
+  switch (endGameSaid(r)) {
+    case "ended":
+      toast(t("lib_end_game_done", { title }));
+      break;
+    case "not_running":
+      toast(t("lib_end_game_not_running", { title }));
+      break;
+    case "unsupported":
+      toast(t("lib_end_game_unsupported"));
+      break;
+    case "expired":
+      toast(t("lib_end_game_expired"));
+      break;
+    case "failed":
+      toast(t("lib_end_game_failed", { title, why: r?.reason ?? "" }));
+      break;
+    case "sentence":
+      toast(r?.notice ?? "");
+      break;
+    case "unreachable":
+      toast(t("decky_client_unreachable_end"));
+      break;
+    case "unresolved":
+      toast(t("decky_end_game_unresolved"));
+      break;
+    default:
+      toast(t("decky_end_game_failed"));
+  }
 }

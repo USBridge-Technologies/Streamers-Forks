@@ -258,13 +258,10 @@ mod tests {
     ];
 
     /// Pickers that list fewer options than the catalog, the ones they list in its order.
-    const SUBSET: &[(&str, &[&str])] = &[
-        (
-            "decoder",
-            &["auto", "native-vulkan", "native-vaapi", "software"],
-        ),
-        ("audio_format", &["opus", "lossless48", "lossless96"]),
-    ];
+    const SUBSET: &[(&str, &[&str])] = &[(
+        "decoder",
+        &["auto", "native-vulkan", "native-vaapi", "software"],
+    )];
 
     /// Pickers that list the catalog's options in another order: open rows in
     /// docs/settings.md.
@@ -306,7 +303,7 @@ mod tests {
             "screens" => strs(SCREENS),
             "present_priority" => strs(PRESENT_PRIORITIES),
             "smooth_buffer" => (0..SMOOTH_BUFFER_STEPS).map(|n| n.to_string()).collect(),
-            "codec" => strs(CODECS),
+            "codec" => CODECS.iter().map(|(v, _)| v.to_string()).collect(),
             "compositor" => strs(COMPOSITORS),
             "decoder" => strs(DECODERS),
             "touch_mode" => strs(TOUCH_MODES),
@@ -338,8 +335,8 @@ mod tests {
         }
     }
 
-    /// Rows with no catalog entry: this client's own variants and device pickers, and Host
-    /// screen, which only a preset holds.
+    /// Rows with no catalog entry: this client's own rows and device pickers, and Host screen,
+    /// which only a preset holds.
     const LOCAL: &[&str] = &[
         "fullscreen",
         "host_screen",

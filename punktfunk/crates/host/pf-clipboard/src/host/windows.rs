@@ -85,6 +85,10 @@ struct WinClip {
     fmt_jfif: u32,
     /// `"GIF"` atom — raw bytes so animation survives.
     fmt_gif: u32,
+    /// `ExcludeClipboardContentFromMonitorProcessing` and `CanIncludeInClipboardHistory`: the
+    /// marks of a secret copy ([`winfmt::concealed`]).
+    fmt_exclude: u32,
+    fmt_history: u32,
     /// Delayed-render wires. Synthesized `CF_DIB` picks the richest image among them.
     offered_wires: RefCell<Vec<String>>,
     /// Client offer waiting for the clipboard to free up, with its retries left.
@@ -106,10 +110,19 @@ impl WinClip {
         let _ = self.clip_tx.send(ClipEvent::Selection { mimes });
     }
 
+    /// The wire kinds the clipboard offers. A copy known to be secret offers none. A history mark
+    /// that can't be read while another app holds the clipboard offers the copy: `read` checks
+    /// it again.
     fn available_wire_mimes(&self) -> Vec<String> {
         // SAFETY: IsClipboardFormatAvailable has no preconditions and needs no open clipboard.
         let avail = |fmt: u32| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok();
         let mut out = Vec::new();
+        let secret = avail(self.fmt_exclude)
+            || (avail(self.fmt_history)
+                && open_clipboard_retry(self.own_hwnd).is_ok_and(|open| self.concealed(&open)));
+        if secret {
+            return out;
+        }
         if avail(CF_UNICODETEXT.0 as u32) {
             out.push(WIRE_TEXT.to_string());
         }
@@ -132,6 +145,16 @@ impl WinClip {
             out.push(WIRE_GIF.to_string());
         }
         out
+    }
+
+    /// Whether a password manager marked the open clipboard's copy secret. A history mark that
+    /// can't be read counts as secret.
+    fn concealed(&self, open: &ClipboardGuard) -> bool {
+        // SAFETY: IsClipboardFormatAvailable has no preconditions and needs no open clipboard.
+        let avail = |fmt: u32| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok();
+        let history = avail(self.fmt_history)
+            .then(|| clipboard_bytes(open, self.fmt_history, false).unwrap_or_default());
+        winfmt::concealed(avail(self.fmt_exclude), history.as_deref())
     }
 
     /// Drain `cmd_rx` into a `Vec` first so the `RefCell` borrow is gone before any command runs.
@@ -247,30 +270,12 @@ impl WinClip {
         if unsafe { GetClipboardOwner() }.unwrap_or_default().0 == self.own_hwnd.0 {
             anyhow::bail!("clipboard currently held by our own offer");
         }
-        // Only the copy holds the clipboard open; the conversion runs after it closes.
+        // Only the copy holds the clipboard open; the conversion runs after it closes. The secret
+        // check shares that open, so a secret copied after the offer is never read.
         let raw = {
-            let _open = open_clipboard_retry(self.own_hwnd)?;
-            // SAFETY: the clipboard is open until `_open` drops. GetClipboardData hands back a
-            // clipboard-owned HGLOBAL (we must NOT free it); GlobalLock/Size/Unlock are balanced and
-            // we copy exactly GlobalSize bytes out before the lock is released.
-            unsafe {
-                let handle = GetClipboardData(fmt).context("GetClipboardData")?;
-                let hg = HGLOBAL(handle.0);
-                let n = GlobalSize(hg);
-                // A bitmap is capped as the PNG it becomes: raw, a multi-monitor screenshot
-                // is over the cap.
-                if !via_dib {
-                    within_cap(n)?;
-                }
-                let p = GlobalLock(hg);
-                if p.is_null() {
-                    anyhow::bail!("GlobalLock failed");
-                }
-                let mut buf = vec![0u8; n];
-                std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), n);
-                let _ = GlobalUnlock(hg);
-                buf
-            }
+            let open = open_clipboard_retry(self.own_hwnd)?;
+            anyhow::ensure!(!self.concealed(&open), "clipboard copy is marked secret");
+            clipboard_bytes(&open, fmt, via_dib)?
         };
         let out = if via_dib {
             winfmt::dib_to_png(&raw).context("convert CF_DIB to PNG")?
@@ -401,15 +406,24 @@ impl WindowsClipboard {
         let fmt_png = register_format(w!("PNG"))?;
         let fmt_jfif = register_format(w!("JFIF"))?;
         let fmt_gif = register_format(w!("GIF"))?;
+        let fmt_exclude = register_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?;
+        let fmt_history = register_format(w!("CanIncludeInClipboardHistory"))?;
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<isize>>();
         let cw = Arc::clone(&current_wire);
         let join = std::thread::Builder::new()
             .name("punktfunk-clipboard-win".into())
             .spawn(move || {
-                pump_thread(
-                    clip_tx, cmd_rx, cw, fmt_html, fmt_rtf, fmt_png, fmt_jfif, fmt_gif, ready_tx,
-                )
+                let formats = [
+                    fmt_html,
+                    fmt_rtf,
+                    fmt_png,
+                    fmt_jfif,
+                    fmt_gif,
+                    fmt_exclude,
+                    fmt_history,
+                ];
+                pump_thread(clip_tx, cmd_rx, cw, formats, ready_tx)
             })
             .context("spawn windows clipboard thread")?;
 
@@ -538,6 +552,35 @@ fn open_clipboard_retry(hwnd: HWND) -> anyhow::Result<ClipboardGuard> {
     anyhow::bail!("open the clipboard: still held after {OPEN_RETRIES} tries")
 }
 
+/// `fmt`'s bytes from the open clipboard. `dib` caps a bitmap by what its decode can hold: raw,
+/// a multi-monitor screenshot is over the transfer cap.
+fn clipboard_bytes(_open: &ClipboardGuard, fmt: u32, dib: bool) -> anyhow::Result<Vec<u8>> {
+    // SAFETY: `_open` keeps the clipboard open for this call. GetClipboardData hands back a
+    // clipboard-owned HGLOBAL, never freed here. A non-null GlobalLock maps GlobalSize
+    // bytes until its GlobalUnlock; they are read once, into room reserved before the
+    // lock, so nothing between the two can fail.
+    unsafe {
+        let handle = GetClipboardData(fmt).context("GetClipboardData")?;
+        let hg = HGLOBAL(handle.0);
+        let n = GlobalSize(hg);
+        if dib {
+            winfmt::dib_within_cap(n)?;
+        } else {
+            within_cap(n)?;
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n)
+            .context("reserve the clipboard copy")?;
+        let p = GlobalLock(hg);
+        if p.is_null() {
+            anyhow::bail!("GlobalLock failed");
+        }
+        buf.extend_from_slice(std::slice::from_raw_parts(p.cast::<u8>(), n));
+        let _ = GlobalUnlock(hg);
+        Ok(buf)
+    }
+}
+
 /// A selection over [`CLIP_FETCH_CAP`] is an error, as on the Linux backends, never a truncation.
 fn within_cap(len: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -552,7 +595,7 @@ fn convert_from_win(wire: &str, raw: Vec<u8>) -> Vec<u8> {
         WIRE_TEXT => winfmt::text_from_utf16(&raw),
         WIRE_HTML => winfmt::html_from_cf(&raw),
         WIRE_RTF => winfmt::rtf_from_cf(&raw),
-        _ => raw, // PNG and unknown: identity
+        _ => raw, // PNG/JPEG/GIF and unknown: identity
     }
 }
 
@@ -560,7 +603,7 @@ fn convert_to_win(wire: &str, wire_bytes: &[u8]) -> Vec<u8> {
     match wire {
         WIRE_TEXT => winfmt::text_to_utf16(wire_bytes),
         WIRE_HTML => winfmt::html_to_cf(wire_bytes),
-        _ => wire_bytes.to_vec(), // RTF/PNG and unknown: identity
+        _ => wire_bytes.to_vec(), // RTF/PNG/JPEG/GIF and unknown: identity
     }
 }
 
@@ -608,13 +651,10 @@ fn pump_thread(
     clip_tx: ClipTx,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     current_wire: Arc<Mutex<Vec<String>>>,
-    fmt_html: u32,
-    fmt_rtf: u32,
-    fmt_png: u32,
-    fmt_jfif: u32,
-    fmt_gif: u32,
+    formats: [u32; 7],
     ready_tx: tokio::sync::oneshot::Sender<anyhow::Result<isize>>,
 ) {
+    let [fmt_html, fmt_rtf, fmt_png, fmt_jfif, fmt_gif, fmt_exclude, fmt_history] = formats;
     let hwnd = match create_window() {
         Ok(h) => h,
         Err(e) => {
@@ -638,6 +678,8 @@ fn pump_thread(
         fmt_png,
         fmt_jfif,
         fmt_gif,
+        fmt_exclude,
+        fmt_history,
         own_hwnd: hwnd,
     });
     let ptr = Box::into_raw(state);
@@ -697,8 +739,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     // SAFETY: `ptr` is the live Box<WinClip> leaked in pump_thread, owned by this (the only) message
-    // thread and freed only after the pump exits; the WndProc is not re-entered for this window, so
-    // `&*ptr` is a valid shared borrow.
+    // thread and freed only after the pump exits, so `&*ptr` is a valid shared borrow. A nested
+    // call (DestroyWindow sends WM_DESTROY) adds another; each mutable field is a RefCell/Mutex.
     let st = unsafe { &*ptr };
     match msg {
         WM_CLIPBOARDUPDATE => {

@@ -1,9 +1,8 @@
 // Bridge to the Python backend (main.py) + shared types.
 //
-// Every call here is a thin shell over the headless `punktfunk` CLI, so these types are the
-// CLI's JSON shapes rather than anything this plugin invents. That is deliberate: the plugin
-// used to model the client's stores itself and drifted from them with every field the client
-// added.
+// The calls under "The CLI shells" are thin shells over the headless `punktfunk` CLI, so their
+// types are the CLI's JSON shapes rather than anything this plugin invents. The plugin never
+// models the client's stores itself: it would drift from them with every field the client adds.
 
 import { callable } from "@decky/api";
 
@@ -25,6 +24,7 @@ export interface DiscoveredHost {
   addr: string;
   port: number;
   fp: string; // advertised cert fingerprint (lowercase hex); "" when not advertised
+  pq?: string; // the host's ML-DSA-87 fingerprint; "" from an older host, absent from an older client
   pair: string; // the HOST's policy: "required" | "optional"
   id: string; // the host's advertised stable id; "" when not advertised
   mgmt: number; // management-API port; 0 = not advertised
@@ -53,6 +53,7 @@ export interface SavedHost {
   addr: string;
   port: number;
   fp_hex: string; // "" for a placeholder saved by address with no pin yet
+  pq_pin?: string; // the ML-DSA-87 pin saved for the host; "" before a rollover, absent from an older client
   paired: boolean;
   mac: string[];
   os: string;
@@ -63,6 +64,8 @@ export interface SavedHost {
   profile?: Preset | null;
   pinned_profiles?: Preset[];
   online: boolean | null;
+  /** This device's own host. Absent from a client older than the field. */
+  local?: boolean;
 }
 
 /**
@@ -84,6 +87,17 @@ export interface CliResult {
   ok: boolean;
   error?: string;
   detail?: string;
+}
+
+/**
+ * What a verb that acts answered under `--json`: `outcome` is the CLI's id for what happened and
+ * `reason` its cause, in the CLI's own words. A client too old to send an id leaves `notice`, its
+ * sentence, which is English from a service.
+ */
+export interface Said {
+  outcome?: string;
+  reason?: string;
+  notice?: string;
 }
 
 export interface DiscoverResult extends CliResult {
@@ -121,7 +135,7 @@ export interface HostProfile {
   display_name: string;
   accent?: string | null;
   owner: boolean;
-  /** The one line under it: `Steam sign-in once`, `In use by Ben's Apple TV`. */
+  /** The one line under it: `Sign in to Steam on the first stream`, `In use by Ben's Apple TV`. */
   note?: string | null;
   /** Its picture as a data URL. A client older than this field sends none. */
   picture?: string | null;
@@ -138,7 +152,7 @@ export interface RunnerInfo {
   app_id: string; // flatpak app id
   exists: boolean;
   // Which client the backend resolved: the flatpak, a native install (.deb/rpm/sysext/AUR/nix),
-  // or none at all. Older backends send neither field — hence optional.
+  // or none at all. `runner_info` sends both; a missing `client_bin` reads as the flatpak.
   client_kind?: "flatpak" | "native" | "none";
   // Absolute path of the native binary; "" for flatpak. Passed to the wrapper as PF_CLIENT_BIN.
   client_bin?: string;
@@ -152,13 +166,16 @@ export interface UpdateInfo {
   channel: string; // "latest" (stable) | "canary"
   update_available: boolean; // a newer PLUGIN build is available
   // The CLIENT versions independently of this plugin, and how it updates depends on how it was
-  // installed. A flatpak is a per-user install `sudo flatpak update` never touches, compared by
-  // OSTree commit; every other install (.deb/.rpm/pacman/sysext/nix/source) is compared by the
-  // client itself against the signed per-channel manifest (`punktfunk-client --check-update`).
+  // installed. A flatpak is compared by OSTree commit, in the scope it is installed in (a
+  // system-wide `sudo flatpak update` misses a per-user install); every other install is
+  // compared by the client itself against the signed per-channel manifest
+  // (`punktfunk-client --check-update`).
   client_update_available: boolean;
   client_current: string; // installed client commit (flatpak) or version (native)
   client_latest: string; // newest client commit (flatpak) or version (native)
-  client_install: string; // "flatpak" | "apt" | "dnf" | "pacman" | "sysext" | "nix" | "source" | ""
+  // "flatpak" | "apt" | "dnf" | "zypper" | "pacman" | "rpm-ostree" | "sysext" |
+  // "steamos-source" | "nix" | "source" | "" (`InstallKind::as_str` in pf-update-check).
+  client_install: string;
   // Who can perform the update: "flatpak" (this plugin runs it), "helper" (the client drives the
   // packaged root helper), "none" (nothing here can — show `client_command`).
   client_applier: string;
@@ -181,9 +198,10 @@ export interface ShortcutArt {
   icon_path: string;
 }
 
-// ---- The four CLI shells --------------------------------------------------------------
+// ---- The CLI shells -------------------------------------------------------------------
 
-/** Browse the LAN over mDNS. Bounded by the CLI (3 s) plus a cold-start allowance. */
+/** Browse the LAN over mDNS. Bounded by the CLI's browse (`DISCOVER_DEFAULT_SECS`) plus a
+ *  cold-start allowance. */
 export const discover = callable<[], DiscoverResult>("discover");
 /** The saved hosts, probed for reachability, with profiles and pinned cards resolved. */
 export const hosts = callable<[], HostsResult>("hosts");
@@ -193,9 +211,9 @@ export const pair = callable<
   PairResult
 >("pair");
 /**
- * No-PIN pairing: wait (up to ~185 s) for the host's operator to approve this Deck, pinned to
- * `fp`, the advertised fingerprint `trustHost` saved. The address alone names both OS installs of
- * a dual-boot box. Never streams. On failure `detail` is a sentence for the user.
+ * No-PIN pairing: wait for the host's operator to approve this Deck (`REQUEST_ACCESS_TIMEOUT` in
+ * pf-client-core), pinned to `fp`, the advertised fingerprint `trustHost` saved. The address
+ * alone names both OS installs of a dual-boot box. Never streams.
  */
 export const requestAccess = callable<
   [addr: string, port: number, name: string, fp: string],
@@ -211,8 +229,8 @@ export const deviceCode = callable<
 >("device_code");
 /**
  * Step 1 of request access: save the host with its ADVERTISED fingerprint, pinned but unpaired.
- * The launch that follows pins the same fingerprint, which is the only thing standing between a
- * 185 s wait for approval and an impostor answering for the host. Idempotent; a host already
+ * The launch that follows pins the same fingerprint, which is the only thing standing between
+ * the wait for approval and an impostor answering for the host. Idempotent; a host already
  * saved under a DIFFERENT fingerprint comes back `refused` rather than being overwritten.
  */
 export const trustHost = callable<
@@ -242,12 +260,10 @@ export interface ActionsResult extends CliResult {
 
 /** The host's actions this Deck's access grants. A host that is off lists none. */
 export const actions = callable<[ref: string], ActionsResult>("actions");
-/** Run one by id. `notice` is the CLI's sentence either way. */
-export const runAction = callable<
-  [ref: string, actionId: string],
-  { ok: boolean; error?: string; notice?: string }
->("run_action");
-/** Wake a saved host and wait for it, up to 90 s. `unresolved`: no MAC is known. */
+/** Run one by id. `outcome` is `sent` or `failed`. */
+export const runAction = callable<[ref: string, actionId: string], CliResult & Said>("run_action");
+/** Wake a saved host and wait for it (`WAKE_TIMEOUT_SECS` in pf-client-core). `unresolved`: no
+ *  MAC is known. */
 export const wake = callable<[ref: string], CliResult>("wake");
 
 /** One row of the host's Screen section (`punktfunk screen <ref> --json`), as data to word. */
@@ -284,6 +300,54 @@ export const pickScreen = callable<[ref: string, rowId: string], ScreensResult>(
 export const runnerInfo = callable<[], RunnerInfo>("runner_info");
 export const shortcutArt = callable<[], ShortcutArt>("shortcut_art");
 
+// ---- This device's own host, through `punktfunk-host ctl steam` -------------------------
+
+/** One source of the host's library (`ROM Manager`) and how many titles it can sync. */
+export interface LocalSource {
+  id: string;
+  name: string;
+  games: number;
+}
+
+/** One title the host's library can launch: no launcher, no `steam:*`. `art` names the kinds the
+ *  host has: `portrait`, `hero`, `logo`, `header`. */
+export interface LocalEntry {
+  id: string;
+  title: string;
+  source: string;
+  platform?: string | null;
+  art: string[];
+}
+
+/** `GET /api/v1/steam/entries` as `ctl steam entries --json` prints it. */
+export interface LocalEntriesResult {
+  ok: boolean;
+  error?: string; // "host-unavailable" | "host-error"
+  steam_owns_desk?: boolean;
+  sources?: LocalSource[];
+  entries?: LocalEntry[];
+}
+
+/** The map the host keeps of what was synced: library id → 32-bit app id, and every other entry
+ *  the plugin made, so the host's library hides them. */
+export interface SteamMap {
+  version: 1;
+  entries: Record<string, number>;
+  own: number[];
+}
+
+/** This device's `punktfunk-host`; "" when there is none. */
+export const hostBin = callable<[], { path: string }>("host_bin");
+export const localEntries = callable<[], LocalEntriesResult>("local_entries");
+/** One image of a title, base64, `type` `png` | `jpg` | `gif` | `webp`. */
+export const localArt = callable<
+  [gameId: string, kind: string],
+  { ok: boolean; data?: string; type?: string; error?: string }
+>("local_art");
+export const localMap = callable<[steamMap: SteamMap], { ok: boolean; error?: string }>(
+  "local_map",
+);
+
 /**
  * A Steam game's own artwork, for the hidden shortcut that streams it: base64 images keyed like
  * `ShortcutArt`, each with a `<key>_type` of `jpg` | `png`, and the icon as bytes. Any piece
@@ -314,15 +378,15 @@ export const saveIcon = callable<
 >("save_icon");
 // Install the Steam Input layout (native touchscreen `ts_n` + gamepad passthrough) and point our
 // shortcut(s) at it, so the Deck touchscreen reaches the client as native touch with no manual
-// controller setup. Best-effort + idempotent; keyed by the shared shortcut NAME (both shortcuts
-// use the same name → the same lowercase configset key), so one call covers both.
+// controller setup. Best-effort + idempotent; keyed by the shortcut NAME (the two fixed
+// shortcuts share one name, so one call covers both; a per-game shortcut calls under its own).
 export const applyControllerConfig = callable<
   [name: string],
   { ok: boolean; applied?: string[]; errors?: string[]; accounts?: number; error?: string; detail?: string }
 >("apply_controller_config");
 export const killStream = callable<[], { ok: boolean }>("kill_stream");
-// Whether the streaming client's control socket exists (a stream/console client is up) —
-// gates the QAM panel's host-button section.
+// Whether the streaming client's control socket accepts a connection (a stream/console client
+// is up) — one of two signals behind the QAM panel's Streaming section (panel/model.ts).
 export const streamRunning = callable<[], { running: boolean }>("stream_running");
 // Press a HOST system button on the running stream: "guide" | "qam". The raw Steam/QAM
 // presses stay on the Deck by default (the client's Controllers settings), so this — and
@@ -331,14 +395,11 @@ export const hostAction = callable<[action: string], { ok: boolean; error?: stri
   "host_action",
 );
 // End a title this device launched on the host (`punktfunk end-game`). `ok` when it is gone;
-// `notice` is the CLI's sentence either way.
-export const endGame = callable<
-  [ref: string, gameId: string],
-  { ok: boolean; error?: string; notice?: string }
->("end_game");
+// `outcome` is `ended`, `not_running`, `unsupported`, `expired` or `failed`.
+export const endGame = callable<[ref: string, gameId: string], CliResult & Said>("end_game");
 export const checkUpdate = callable<[force: boolean], UpdateInfo>("check_update");
-// Update the client by whichever route its install supports: `flatpak update --user` for the
-// flatpak, `punktfunk-client --apply-update` (the packaged root helper) for a one-tap-capable
+// Update the client by whichever route its install supports: `flatpak update` in its scope for
+// the flatpak, `punktfunk-client --apply-update` (the packaged root helper) for a one-tap-capable
 // native install. Everything else comes back `ok: false, error: "manual"` with `command` — the
 // line to run by hand. A package-manager run can take minutes; the backend allows 15.
 export const updateClient = callable<

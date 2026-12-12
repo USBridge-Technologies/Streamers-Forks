@@ -3,7 +3,7 @@
 // a second connect path) and the app (`ContentView.onOpenURL`, which routes them into the existing
 // connect path). Keeping every side on one type means the wire format can't drift.
 //
-//   punktfunk://connect/<host-ref>[?fp=<64-hex>][&host=<addr[:port]>][&launch=<id>]
+//   punktfunk://connect/<host-ref>[?fp=<64-hex>][&pq=<64-hex>][&host=<addr[:port]>][&launch=<id>]
 //                                 [&preset=<ref>][&as=<profile>][&name=<label>]
 //
 // The invariant the grammar exists to keep: **a URL may only ever do what a click on an existing
@@ -16,10 +16,10 @@
 // `pf://` parses as an alias so a hand-typed or legacy link still works, but nothing ever *emits*
 // or registers it (design/client-deep-links.md §2).
 //
-// This is a port of `crates/client/pf-client-core/src/deeplink.rs`, and the two are held together by
-// `clients/shared/deeplink-vectors.json` — cases for every refusal code, run verbatim by
-// both test suites. Change one parser and the other's suite fails, which is the point: three
-// parsers that drift are three different security postures.
+// This is a port of `crates/client/pf-client-core/src/deeplink.rs`, and Rust, Kotlin and Swift are
+// held together by `clients/shared/deeplink-vectors.json` — cases for every refusal code, run
+// verbatim by all three test suites. Change one parser and the others' suites fail, which is the
+// point: three parsers that drift are three different security postures.
 
 import Foundation
 
@@ -37,7 +37,7 @@ public enum DeepLinkLimits {
 /// The default native port, as everywhere else in the clients.
 public let punktfunkDefaultPort: UInt16 = 9777
 
-/// What the URL asks for. `wake`/`browse` are reserved in the grammar and parse today; a front-end
+/// What the URL asks for. `wake`/`browse` are reserved in the grammar and parse; a front-end
 /// that hasn't implemented them refuses with a notice rather than silently connecting — the
 /// grammar is the contract, per-platform support is not.
 public enum DeepLinkRoute: String, Equatable, Sendable {
@@ -73,11 +73,11 @@ public enum DeepLinkError: Error, Equatable, Sendable {
     case controlChar
     /// A parameter past its cap; carries the parameter name.
     case paramTooLong(String)
-    /// `fp=` that isn't 64 hex characters.
+    /// `fp=` or `pq=` that isn't 64 hex characters.
     case badFingerprint
     /// `host=` that isn't `addr[:port]` with a parsable port.
     case badHostParam
-    /// `launch=` outside the printable, shell-safe id charset the host and Decky agree on.
+    /// `launch=` outside the charset `isSafeLaunchID` accepts.
     case badLaunchID
 
     /// The stable code shared with the Rust/Kotlin ports and the vector file.
@@ -97,8 +97,8 @@ public enum DeepLinkError: Error, Equatable, Sendable {
         }
     }
 
-    /// A sentence for the notice a refusing front-end shows. Deliberately names the failing
-    /// reference: a shortcut that can't honor what it asked for says so instead of streaming with
+    /// A sentence for the notice a refusing front-end shows, naming the part of the link that
+    /// failed where it can: a shortcut that can't be honored says so instead of streaming with
     /// the wrong settings.
     public var message: String {
         switch self {
@@ -125,6 +125,8 @@ public struct DeepLink: Equatable, Sendable {
     public var hostRef: String
     /// Expected host certificate fingerprint, lowercase hex (64 chars).
     public var fp: String?
+    /// Expected ML-DSA-87 certificate fingerprint of the host, lowercase hex (64 chars).
+    public var pq: String?
     /// Recovery address for a stable id that no longer resolves (store wiped, reinstall).
     public var host: DeepLinkAddress?
     /// A store-qualified library id (`steam:570`) for the host to launch on arrival.
@@ -133,19 +135,20 @@ public struct DeepLink: Equatable, Sendable {
     public var preset: String?
     /// The host profile to play as (id, or a unique name): this connect only, never saved.
     public var asProfile: String?
-    /// Display label for the unknown-host confirmation sheet (external emitters).
+    /// Display label for the unknown-host notice (external emitters).
     public var name: String?
 
     public static let scheme = "punktfunk"
 
     public init(
-        route: DeepLinkRoute = .connect, hostRef: String, fp: String? = nil,
+        route: DeepLinkRoute = .connect, hostRef: String, fp: String? = nil, pq: String? = nil,
         host: DeepLinkAddress? = nil, launch: String? = nil, preset: String? = nil,
         asProfile: String? = nil, name: String? = nil
     ) {
         self.route = route
         self.hostRef = hostRef
         self.fp = fp
+        self.pq = pq
         self.host = host
         self.launch = launch
         self.preset = preset
@@ -164,6 +167,7 @@ public struct DeepLink: Equatable, Sendable {
             separator = "&"
         }
         if let fp { push("fp", fp) }
+        if let pq { push("pq", pq) }
         if let host {
             let text: String
             if host.port == punktfunkDefaultPort {
@@ -206,17 +210,23 @@ public struct DeepLink: Equatable, Sendable {
         DeepLink(route: .browse, hostRef: host.uuidString)
     }
 
+    /// The desktop tile's library id (`pf-client-core`'s `DESKTOP_ID`). A store reference never
+    /// starts with a NUL, and the parser refuses one.
+    public static let desktopID = "\u{0}desktop"
+
     /// The self-emitted form for a saved host: id first (address-independent), with the address
-    /// and pin alongside so the link degrades to a confirmation sheet instead of a dead click when
-    /// the record is gone ("Copy link", and any shortcut written from a card).
+    /// and pins alongside so a link whose record is gone still finds the host at that address,
+    /// behind a confirmation, or names it in a notice ("Copy link", and any shortcut written from
+    /// a card). The desktop tile is no title: its link is the host's.
     public static func forHost(
         _ host: StoredHost, launch: String? = nil, preset: String? = nil
     ) -> DeepLink {
         DeepLink(
             hostRef: host.id.uuidString,
             fp: host.pinnedSHA256.map(Self.hexLower),
+            pq: host.pqPin.map { Self.hexLower($0.sha256) },
             host: DeepLinkAddress(host.address, host.port),
-            launch: (launch?.isEmpty ?? true) ? nil : launch,
+            launch: (launch?.isEmpty ?? true) || launch == desktopID ? nil : launch,
             preset: (preset?.isEmpty ?? true) ? nil : preset)
     }
 
@@ -295,11 +305,9 @@ public struct DeepLink: Equatable, Sendable {
             // must not be able to override the first.
             switch key {
             case "fp" where link.fp == nil:
-                let fp = value.lowercased()
-                guard fp.count == 64, fp.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
-                    throw DeepLinkError.badFingerprint
-                }
-                link.fp = fp
+                link.fp = try fingerprint(value)
+            case "pq" where link.pq == nil:
+                link.pq = try fingerprint(value)
             case "host" where link.host == nil:
                 guard let parsed = parseAddressPort(value) else { throw DeepLinkError.badHostParam }
                 link.host = parsed
@@ -340,11 +348,14 @@ public struct DeepLink: Equatable, Sendable {
 
     // MARK: - Resolution
 
-    /// True when this link's `fp` contradicts what we have pinned for that host — the link is
-    /// stale or lying, and the only safe answer is a hard refusal (design §3.1).
+    /// True when this link's `fp` or `pq` contradicts what we have pinned for that host — the
+    /// link is stale or lying, and the only safe answer is a hard refusal (design §3.1).
     public func pinConflict(with host: StoredHost) -> Bool {
-        guard let fp, let pin = host.pinnedSHA256 else { return false }
-        return fp.lowercased() != Self.hexLower(pin)
+        func differs(_ link: String?, _ pin: Data?) -> Bool {
+            guard let link, let pin else { return false }
+            return link.lowercased() != Self.hexLower(pin)
+        }
+        return differs(fp, host.pinnedSHA256) || differs(pq, host.pqPin?.sha256)
     }
 
     /// Resolve this link's host reference against the local store, in the documented order:
@@ -397,8 +408,8 @@ public struct DeepLink: Equatable, Sendable {
         /// `host=` recovery parameter. A link may not act on a guess, so this one waits for the
         /// user's confirmation; past that it is the `.known` path exactly.
         case confirm(StoredHost)
-        /// No record, but the link says where to dial: the confirmation sheet's input, from which
-        /// the normal pairing flow proceeds under the user's eyes. Never an auto-connect.
+        /// No record, but the link says where to dial. `DeepLinkRouter` turns it into a notice that
+        /// names the target, never a connect.
         case unknown(address: String, port: UInt16, name: String?, fp: String?)
         /// The name matched more than one saved host — refuse with a notice, never guess.
         case ambiguous
@@ -454,10 +465,10 @@ public struct DeepLink: Equatable, Sendable {
         return DeepLinkAddress(head, port)
     }
 
-    /// The launch-id charset the whole product already agrees on: printable, non-space ASCII with
-    /// no shell metacharacters (Decky rides ids through Steam launch options as an env token, so a
-    /// quote or a backtick genuinely breaks something downstream). Validation only — the id is
-    /// opaque and the host matches it verbatim against its own library.
+    /// The launch-id charset the Rust, Kotlin and Swift parsers share: printable, non-space ASCII
+    /// without `"`, `'`, `\`, `$` or a backtick. Decky rides ids through Steam launch options as
+    /// an env token and applies its own, narrower allowlist. Validation only — the id is opaque
+    /// and the host matches it verbatim against its own library.
     static func isSafeLaunchID(_ id: String) -> Bool {
         // `"`, `'`, `\`, `$`, backtick — spelled as bytes because a Swift literal holding all five
         // is its own little escaping puzzle, and this list must read exactly like the Rust one.
@@ -507,6 +518,15 @@ public struct DeepLink: Equatable, Sendable {
             }
         }
         return out
+    }
+
+    /// A certificate fingerprint: 64 hex digits, case folded.
+    private static func fingerprint(_ value: String) throws -> String {
+        let hex = value.lowercased()
+        guard hex.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw DeepLinkError.badFingerprint
+        }
+        return hex
     }
 
     static func hexLower(_ data: Data) -> String {

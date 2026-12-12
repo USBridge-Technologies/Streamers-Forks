@@ -54,6 +54,8 @@ pub enum Plane {
     Gamestream,
     /// `punktfunk/1` from a browser, over WebTransport.
     Web,
+    /// No stream: a title the box's own client started on the box's own screen.
+    Local,
 }
 
 impl Plane {
@@ -63,6 +65,7 @@ impl Plane {
             Plane::Native => "native",
             Plane::Gamestream => "gamestream",
             Plane::Web => "web",
+            Plane::Local => "local",
         }
     }
 }
@@ -144,15 +147,16 @@ pub struct SessionRef {
 /// ([`punktfunk_core::client::PunktfunkEndReason`]) so both ends name the same end the
 /// same way. The bytes match that ABI where the two overlap.
 ///
-/// [`Self::StoppedByOperator`] and [`Self::Stolen`] are the ones a client cannot see: the
-/// host closes them as code 0, which every client reads as `host_ended`.
+/// [`Self::StoppedByOperator`] from a console stop and [`Self::Stolen`] close as code 0, which
+/// every client reads as `host_ended`. A `stopped_by_operator` after an access expiry, an
+/// unpair, a power action or a closed profile closes with a typed reject code the client names.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum SessionEndReason {
     /// The client hung up — its Stop, or its process went away.
     Local = 1,
-    /// The launched game exited and the session followed it (`APP_EXITED`).
+    /// The launched game exited and the session followed it (`APP_EXITED_CLOSE_CODE`).
     GameExited = 2,
     /// The stream loop finished cleanly.
     HostEnded = 3,
@@ -275,12 +279,12 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<BitrateSpan>,
     /// Access units the send thread put on the wire. Absent when the video loop
-    /// never reached its tail — the `host_error` case.
+    /// never reached its tail — the `host_error` case — and on GameStream.
     #[schema(value_type = u64, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames_sent: Option<u64>,
     /// Frames the capturer's encode pool refused. Absent on a capturer that does not
-    /// count them (everything but the Windows IDD push path).
+    /// count them (everything but the Windows IDD-push and WGC paths), and on GameStream.
     #[schema(value_type = u64, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames_dropped: Option<u64>,
@@ -460,7 +464,7 @@ pub enum EventKind {
     },
     #[serde(rename = "library.changed")]
     LibraryChanged {
-        /// `"manual"`, or a provider id.
+        /// `"manual"`, a provider id, or `"box"` when a door's copy of the owner's library moves.
         source: String,
     },
     /// Once per discovered version; a steady "newer exists" does not re-fire on every refresh.
@@ -517,6 +521,10 @@ pub enum EventKind {
     HostStarted { version: String, gamestream: bool },
     #[serde(rename = "host.stopping")]
     HostStopping,
+    /// The machine is about to sleep. A hook that holds this kind finishes first, for as long
+    /// as the OS waits: 5 s on Linux unless raised, about 2 s on Windows, 30 s on macOS.
+    #[serde(rename = "host.sleeping")]
+    HostSleeping,
 }
 
 impl EventKind {
@@ -551,6 +559,7 @@ impl EventKind {
             EventKind::ActionInvoked { .. } => "action.invoked",
             EventKind::HostStarted { .. } => "host.started",
             EventKind::HostStopping => "host.stopping",
+            EventKind::HostSleeping => "host.sleeping",
         }
     }
 }
@@ -598,7 +607,8 @@ impl EventKind {
             | EventKind::StoreChanged
             | EventKind::SettingsChanged { .. }
             | EventKind::HostStarted { .. }
-            | EventKind::HostStopping => None,
+            | EventKind::HostStopping
+            | EventKind::HostSleeping => None,
         }
     }
 
@@ -696,6 +706,16 @@ pub struct Subscription {
     pub dropped: bool,
     /// Live tail. A slow consumer sees `RecvError::Lagged`.
     pub rx: broadcast::Receiver<HostEvent>,
+    /// The newest seq issued when the subscription was taken; the live tail starts after it.
+    pub newest: u64,
+}
+
+impl HostEvent {
+    /// A `library.changed` this host raised for its own library, not a seat's: all a paired
+    /// device hears of the bus (`GET /library/changes`).
+    pub(crate) fn own_library_change(&self) -> bool {
+        self.seat.is_none() && matches!(self.kind, EventKind::LibraryChanged { .. })
+    }
 }
 
 pub struct EventBus {
@@ -771,7 +791,15 @@ impl EventBus {
             catch_up,
             dropped,
             rx,
+            newest: ring.next_seq.saturating_sub(1),
         }
+    }
+
+    /// The newest seq issued so far. A list built after reading it holds every change up to
+    /// it: each writer saves before it emits.
+    pub fn newest(&self) -> u64 {
+        let ring = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        ring.next_seq.saturating_sub(1)
     }
 }
 
@@ -862,8 +890,7 @@ mod tests {
         assert!(sub.rx.try_recv().is_err());
     }
 
-    /// The reporter's requirement, asserted rather than documented: the host names an end
-    /// with the byte the client already decodes from the QUIC close.
+    /// The host names an end with the byte the client already decodes from the QUIC close.
     #[test]
     fn the_end_reason_bytes_are_the_clients_own() {
         use punktfunk_core::client::PunktfunkEndReason as Client;
@@ -1071,6 +1098,33 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
             r#"{"seq":6,"ts_ms":1700000000000,"schema":1,"kind":"game.exited","game":{"title":"Big Picture","client":"","plane":"gamestream"},"reason":"terminated"}"#
+        );
+
+        // The desk's own launch: `local`, and no device behind it.
+        let ev = HostEvent {
+            seq: 6,
+            ts_ms: 1_700_000_000_000,
+            schema: 1,
+            seat: None,
+            kind: EventKind::GameRunning {
+                game: GameRefPayload {
+                    app: Some("steam:570".into()),
+                    title: "Dota 2".into(),
+                    store: Some("steam".into()),
+                    client: "desk".into(),
+                    fingerprint: None,
+                    plane: Plane::Local,
+                    preset: None,
+                    profile: Some(ProfileRef {
+                        id: "0f0f0f0f0f0f".into(),
+                        display_name: "Owner".into(),
+                    }),
+                },
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"seq":6,"ts_ms":1700000000000,"schema":1,"kind":"game.running","game":{"app":"steam:570","title":"Dota 2","store":"steam","client":"desk","plane":"local","profile":{"id":"0f0f0f0f0f0f","display_name":"Owner"}}}"#
         );
 
         // Every field the summary claims, in order. The console card reads this shape, so a
@@ -1600,6 +1654,7 @@ mod tests {
                 none,
             ),
             (EventKind::HostStopping, none),
+            (EventKind::HostSleeping, none),
         ];
         for (kind, want) in &rows {
             let got = [
@@ -1619,7 +1674,7 @@ mod tests {
     /// Stats recordings store the plane as text, and must spell it as the events do.
     #[test]
     fn plane_text_matches_the_wire() {
-        for plane in [Plane::Native, Plane::Gamestream, Plane::Web] {
+        for plane in [Plane::Native, Plane::Gamestream, Plane::Web, Plane::Local] {
             assert_eq!(serde_json::to_value(plane).unwrap(), plane.as_str());
         }
     }

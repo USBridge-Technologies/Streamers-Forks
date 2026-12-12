@@ -1,11 +1,11 @@
-//! Runs the REAL `punktfunk` binary and pins its self-documentation contract: help goes
-//! to stdout and exits 0, an unknown verb refuses on stderr with the not-found code.
+//! Runs the REAL `punktfunk` binary and pins its contract: help goes to stdout and exits 0,
+//! an unknown verb refuses on stderr with the not-found code, and the store verbs work
+//! against a scratch config dir.
 //!
 //! This exists so CI *executes* the shipped binary at least once per platform. A binary
-//! that compiles but is the wrong program passes every build/clippy/fmt gate — that is
-//! exactly how 0.22.0 shipped a stub as `punktfunk-session` — and only a gate that runs
-//! the thing catches the class. The help paths are the right probe: they touch no config
-//! stores and no network, so they are safe on any runner.
+//! that compiles but is the wrong program passes every build/clippy/fmt gate, and only a
+//! gate that runs the thing catches the class. The help paths are the right probe: they
+//! touch no config stores and no network, so they are safe on any runner.
 #![cfg(any(target_os = "linux", windows))]
 
 use std::process::Command;
@@ -176,7 +176,8 @@ fn hosts_added_by_eight_processes_at_once_all_land() {
         assert!(add.wait().expect("wait for punktfunk").success());
     }
     let saved = std::fs::read_to_string(store.join("client-known-hosts.json")).expect("the store");
-    assert_eq!(saved.matches("\"addr\"").count(), 8, "{saved}");
+    let file: serde_json::Value = serde_json::from_str(&saved).expect("the store parses");
+    assert_eq!(file["hosts"].as_array().map(Vec::len), Some(8), "{saved}");
 
     std::fs::remove_dir_all(&store).ok();
 }
@@ -279,8 +280,9 @@ fn hosts_list_prints_one_line_per_saved_host() {
 }
 
 /// `hosts list --json`: the keys a panel reads, the preset and its pins resolved against the
-/// catalog (a dangling pin drops out), the pre-rename `profile` keys mirroring them, and
-/// `online` null when nothing was probed.
+/// catalog (a dangling pin drops out), the pre-rename `profile` keys mirroring them,
+/// `online` null when nothing was probed, `local` false for a host loopback never answers as,
+/// and `pq_pin` empty until a connect learns the host's ML-DSA-87 pin.
 #[test]
 fn hosts_list_json_resolves_presets_and_keeps_the_old_keys() {
     let store = scratch_store(
@@ -306,6 +308,7 @@ fn hosts_list_json_resolves_presets_and_keeps_the_old_keys() {
             "addr": "10.0.0.5",
             "port": 9777,
             "fp_hex": "aa",
+            "pq_pin": "",
             "paired": true,
             "mac": ["aa:bb:cc:dd:ee:ff"],
             "os": "linux",
@@ -316,6 +319,7 @@ fn hosts_list_json_resolves_presets_and_keeps_the_old_keys() {
             "profile": preset,
             "pinned_profiles": [preset],
             "online": null,
+            "local": false,
         }]})
     );
     std::fs::remove_dir_all(&store).ok();

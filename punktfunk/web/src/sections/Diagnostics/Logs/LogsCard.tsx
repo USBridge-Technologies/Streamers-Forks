@@ -8,8 +8,10 @@ import {
 	Share2,
 	Trash2,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
 	type FC,
+	memo,
 	type ReactNode,
 	useEffect,
 	useMemo,
@@ -17,6 +19,7 @@ import {
 	useState,
 } from "react";
 import { DocsLink } from "@/components/docs-link";
+import { ROW, ROW_EXIT } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -70,10 +73,10 @@ export interface SourceChoice {
 /**
  * The log viewer: one pane, one timeline, every producer on it.
  *
- * The source control is **multi-select**, which is the whole point rather than a detail. The old
- * `All | Host | Plugins` strip could only ever isolate one producer, so the question that actually
- * brings someone here — "the client stalled at 12:03:47; what was the host doing?" — had no view
- * at all. Any combination is now expressible, and Host + one device is the interesting one.
+ * The source control is **multi-select**, which is the whole point rather than a detail. The
+ * question that brings someone here — "the client stalled at 12:03:47; what was the host doing?"
+ * — needs two producers on one timeline. Any combination is expressible, and Host + one device
+ * is the interesting one.
  *
  * A line that does not parse still renders (see `rows.ts`), and the level/search filters treat an
  * unparsed row as level-less rather than hiding it: a filter must never be the reason a log looks
@@ -116,7 +119,8 @@ export const LogsCard: FC<{
 	isLoading,
 	onRetry,
 }) => {
-	const [minLevel, setMinLevel] = useState<MinLevel>("DEBUG");
+	// INFO first: a host at debug fills the pane with transport frames. DEBUG is one pick away.
+	const [minLevel, setMinLevel] = useState<MinLevel>("INFO");
 	const [search, setSearch] = useState("");
 	const listRef = useRef<HTMLDivElement>(null);
 
@@ -131,9 +135,9 @@ export const LogsCard: FC<{
 		return rows.filter(
 			(r) =>
 				selected.has(r.source) &&
-				// An unparsed row has no level to rank. Ranking it as 0 would hide it behind any
-				// filter above DEBUG, which is the one outcome a fail-soft parser must not produce —
-				// so it is always in range and only the text search can exclude it.
+				// An unparsed row has no level to rank. Ranking it as 0 would hide it behind every
+				// level filter (DEBUG is rank 1), which is the one outcome a fail-soft parser must
+				// not produce — so it is always in range and only the text search can exclude it.
 				(r.level === "" || (RANK[r.level] ?? 0) >= min) &&
 				(q === "" ||
 					r.msg.toLowerCase().includes(q) ||
@@ -146,22 +150,21 @@ export const LogsCard: FC<{
 	const shareLabel = shareMode === "share" ? m.logs_share() : m.logs_copy();
 	const nothingSelected = selected.size === 0;
 	// "No plugin output" has a specific, actionable cause that the generic "adjust the filter" line
-	// actively misdirects from: the runner is a separate service and is opt-in on Linux, so the
-	// usual reason for an empty Plugins view is that it simply isn't running. Only worth saying
-	// when plugins are the ONLY thing being looked at — otherwise the emptiness is not about them.
+	// actively misdirects from: the runner is a separate service, so the usual reason for an empty
+	// Plugins view is that it isn't installed or isn't running. Only worth saying when plugins are
+	// the ONLY thing being looked at — otherwise the emptiness is not about them.
 	const onlyPlugins = selected.size === 1 && selected.has(PLUGINS_SOURCE);
 
 	// Keep the tail in view while following.
 	//
 	// Keyed on the newest RENDERED key, not on `visible.length`: `visible` is `matched.slice(-SHOW)`,
-	// so once the filter matches SHOW rows its length is pinned at SHOW forever. The effect then
-	// stopped re-running and follow-mode quietly stopped following — exactly when the log is busy
-	// enough to need it. The newest key keeps changing for as long as lines arrive.
+	// so once the filter matches SHOW rows its length is pinned at SHOW and the effect would stop
+	// re-running, exactly when the log is busy enough to need it. The newest key keeps changing
+	// for as long as lines arrive.
 	const newestVisible = visible.at(-1)?.key ?? "";
 	// NOTE: biome flags `newestVisible` as an unnecessary dependency (it is not read in the body) and
 	// offers to remove it. Do NOT take that fix — it is a TRIGGER, the signal that new lines arrived.
-	// Removing it reinstates the bug this replaced: the effect stops re-running and follow-mode
-	// quietly stops following. The same warning was here before, on `visible.length`.
+	// Removing it stops the effect re-running, and follow-mode quietly stops following.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: newestVisible is a deliberate trigger, not a read — see the note above; removing it stops follow-mode from following.
 	useEffect(() => {
 		if (!follow) return;
@@ -171,9 +174,7 @@ export const LogsCard: FC<{
 
 	return (
 		<Card>
-			{/* No CardHeader here, and that no longer needs saying: CardContent keeps its top inset
-			    unless something precedes it. This card used to restore it by hand at both
-			    breakpoints. */}
+			{/* No CardHeader here: CardContent keeps its top inset unless something precedes it. */}
 			<CardContent className="flex flex-col gap-3">
 				{/* The card names itself under the page's "Troubleshooting" heading. Follow sits
 				    beside it; the rest of what acts on the whole log is in ⋯. */}
@@ -248,9 +249,12 @@ export const LogsCard: FC<{
 				</div>
 				{/* The one place that teaches "your devices can send their logs here". */}
 				{devicesEmpty && (
-					<p className="-mt-1 text-xs text-muted-foreground">
+					<motion.p
+						variants={ROW}
+						className="-mt-1 text-xs text-muted-foreground"
+					>
 						{m.logs_devices_empty()}
-					</p>
+					</motion.p>
 				)}
 
 				<div className="flex items-center gap-2">
@@ -280,32 +284,45 @@ export const LogsCard: FC<{
 						</SelectContent>
 					</Select>
 				</div>
-				{dropped && (
-					<p role="status" className="text-xs text-muted-foreground">
-						{m.logs_dropped()}
-					</p>
-				)}
+				<AnimatePresence>
+					{dropped && (
+						<motion.p
+							key="dropped"
+							variants={ROW}
+							exit={ROW_EXIT}
+							role="status"
+							className="text-xs text-muted-foreground"
+						>
+							{m.logs_dropped()}
+						</motion.p>
+					)}
+				</AnimatePresence>
 
 				{/* A failing poll while lines are already on screen keeps them there — during a host
 				    restart the last lines before it went away are the interesting ones — but says so,
 				    instead of letting a frozen view read as a quiet host. */}
-				{error != null && rows.length > 0 && (
-					<p
-						role="status"
-						className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-					>
-						{m.logs_stalled()}
-					</p>
-				)}
+				<AnimatePresence>
+					{error != null && rows.length > 0 && (
+						<motion.p
+							key="stalled"
+							variants={ROW}
+							exit={ROW_EXIT}
+							role="status"
+							className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+						>
+							{m.logs_stalled()}
+						</motion.p>
+					)}
+				</AnimatePresence>
 
 				<div
 					ref={listRef}
 					className="max-h-[65vh] overflow-auto rounded-md border bg-card/40 p-2 font-mono text-xs leading-5"
 				>
 					{visible.length === 0 ? (
-						// An empty list has four quite different causes and used to render one sentence
-						// for all of them: the host is quiet, the request failed, it hasn't answered yet,
-						// or every source is switched off.
+						// An empty list has four quite different causes, each worded apart: the host is
+						// quiet, the request failed, it hasn't answered yet, or every source is switched
+						// off.
 						<div className="p-2">
 							{error ? (
 								<div className="space-y-2 font-sans">
@@ -335,33 +352,7 @@ export const LogsCard: FC<{
 							)}
 						</div>
 					) : (
-						visible.map((r) => (
-							<div key={r.key} className="whitespace-pre-wrap break-words">
-								<span className="text-muted-foreground">{fmtTime(r.ts)} </span>
-								<span
-									className={cn(
-										"font-medium",
-										LEVEL_CLASS[r.level] ?? "text-muted-foreground",
-									)}
-								>
-									{r.level.padEnd(5)}{" "}
-								</span>
-								{/* Only device rows are tagged. Absence of a tag reads as "this host",
-								    and stamping every host line would double the noise in the common
-								    case where no bundle is loaded at all. */}
-								{/* Theme-aware, unlike LEVEL_CLASS above: one fixed mid shade is legible on
-								    exactly one of the two palettes, and this tag is the thing that has
-								    to stay readable for a merged view to be worth having. Checked in
-								    both themes, not inferred. */}
-								{r.device && (
-									<span className="text-violet-600 dark:text-violet-400">
-										[{r.device}]{" "}
-									</span>
-								)}
-								<span className="text-muted-foreground">{r.target} </span>
-								<span>{r.msg}</span>
-							</div>
-						))
+						visible.map((r) => <LogLine key={r.key} r={r} />)
 					)}
 				</div>
 
@@ -370,6 +361,37 @@ export const LogsCard: FC<{
 		</Card>
 	);
 };
+
+/**
+ * One log line. Memoised on its row: a poll adds a few rows and keeps the others as the same
+ * objects (`hostRows` caches them), so only the new lines render.
+ */
+const LogLine = memo(({ r }: { r: Row }) => (
+	<div className="whitespace-pre-wrap break-words">
+		<span className="text-muted-foreground">{fmtTime(r.ts)} </span>
+		<span
+			className={cn(
+				"font-medium",
+				LEVEL_CLASS[r.level] ?? "text-muted-foreground",
+			)}
+		>
+			{r.level.padEnd(5)}{" "}
+		</span>
+		{/* Only device rows are tagged. Absence of a tag reads as "this host",
+		    and stamping every host line would double the noise in the common
+		    case where no bundle is loaded at all. */}
+		{/* Theme-aware, unlike LEVEL_CLASS above: one fixed mid shade is legible on
+		    exactly one of the two palettes, and this tag is the thing that has
+		    to stay readable for a merged view to be worth having. */}
+		{r.device && (
+			<span className="text-violet-600 dark:text-violet-400">
+				[{r.device}]{" "}
+			</span>
+		)}
+		<span className="text-muted-foreground">{r.target} </span>
+		<span>{r.msg}</span>
+	</div>
+));
 
 const fmtTime = (ts: number): string => {
 	const d = new Date(ts);

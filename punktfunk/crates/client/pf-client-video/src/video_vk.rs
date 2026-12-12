@@ -11,8 +11,9 @@
 /// on the queue the presenter shares with the decode lane.
 ///
 /// The presenter has one graphics-family queue; the pump submits decode/CSC
-/// to it from another thread. Unsynchronized `vkQueueSubmit` is intermittent
-/// `VK_ERROR_DEVICE_LOST`. Lock/unlock stay for callbacks; [`QueueLock::guard`] is RAII.
+/// to it from another thread. `vkQueueSubmit` needs the queue externally synchronized; a
+/// race is undefined and can lose the device. Lock/unlock stay for callbacks;
+/// [`QueueLock::guard`] is RAII.
 pub struct QueueLock {
     locked: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
@@ -140,7 +141,7 @@ impl Drop for QueueLockGuard<'_> {
 ///
 /// The bundle exists with or without Vulkan Video: `video_decode` gates that
 /// rung while vendor and import facts keep answering either way. Plain integers:
-/// this crate has no ash. Handles stay valid for the owner's lifetime, which
+/// this module names no ash type. Handles stay valid for the owner's lifetime, which
 /// outlives every session pump.
 #[derive(Clone)]
 pub struct VulkanDecodeDevice {
@@ -152,7 +153,7 @@ pub struct VulkanDecodeDevice {
     /// PCI vendor of the presenter's physical device (0x10DE NVIDIA, 0x1002 AMD,
     /// 0x8086 Intel) — drives [`Self::prefer_vulkan_first`].
     pub vendor_id: u32,
-    /// Driver device-name string (logged on admission refusal).
+    /// Driver device-name string (logged when a `native-vulkan` pin is refused).
     pub device_name: String,
     /// The presenter's graphics+present family.
     pub graphics_qf: u32,
@@ -165,24 +166,26 @@ pub struct VulkanDecodeDevice {
     /// verbatim into pinned create-info, so they must match reality.
     pub instance_extensions: Vec<std::ffi::CString>,
     pub device_extensions: Vec<std::ffi::CString>,
-    /// Features enabled at device creation (reported via `device_features`).
+    /// Features enabled at device creation.
     pub f_sampler_ycbcr: bool,
     pub f_timeline_semaphore: bool,
     pub f_synchronization2: bool,
     /// Vulkan Video decode is usable (queue + extensions + features). The bundle
     /// exists without it; gate the Vulkan rung on this, not on `Some`.
     pub video_decode: bool,
-    /// PyroWave decode is usable (Vulkan 1.3 + `shaderInt16` / 8-bit storage /
-    /// subgroup size control). Gates the `CODEC_PYROWAVE` advertisement.
+    /// PyroWave decode is usable: the owner checked the device against what its lane needs.
+    /// Gates the `CODEC_PYROWAVE` advertisement.
     pub pyrowave_decode: bool,
     /// Feature facts the pyrowave pinned create-info reconstruction mirrors
     /// so it can share this `VkDevice`.
     pub f_shader_int16: bool,
     pub f_storage_buffer8: bool,
+    pub f_storage_buffer16: bool,
     pub f_subgroup_size_control: bool,
     pub f_compute_full_subgroups: bool,
     pub f_shader_float16: bool,
-    /// `VkPhysicalDeviceProperties::apiVersion` of the presenter's device.
+    /// `VkPhysicalDeviceProperties::apiVersion` of the presenter's device, or the lower
+    /// version its instance asked for.
     pub api_version: u32,
     /// Queue families the device was created with (one queue each, priority 1.0). Mirrored by reconstruction.
     pub queue_families: Vec<u32>,
@@ -253,7 +256,8 @@ pub(crate) const VENDOR_AMD: u32 = 0x1002;
 impl VulkanDecodeDevice {
     /// Should `auto` try Vulkan Video before VAAPI / D3D11VA on this device?
     ///
-    /// NVIDIA and AMD: yes. NVIDIA has no usable VAAPI; VanGogh VAAPI chroma-fringes.
+    /// NVIDIA and AMD: yes. NVIDIA ships no VAAPI driver of its own; AMD decodes faster on
+    /// Vulkan Video, and VanGogh's VAAPI import fringes chroma.
     /// Elsewhere the platform rung gets the first turn. D3D11VA keeps it. VAAPI is
     /// `verified: false`, so it never precedes a usable Vulkan rung, and on Linux this
     /// decides only whether that yield is logged.

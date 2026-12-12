@@ -3,16 +3,18 @@
 //
 // Units:
 // - **Plugins** — a file whose default export is a [`PluginDef`] (`definePlugin`), from the
-//   scripts dir or an installed `punktfunk-plugin-*` package. Supervised: a failure restarts
+//   scripts dir or an installed plugin package. Supervised: a failure restarts
 //   it with capped exponential backoff; a clean return completes it. The Effect `main` shape
 //   runs with the `PunktfunkHost` layer provided and is interrupted STRUCTURALLY on shutdown
 //   (scoped finalizers run — release the preset, deregister cleanly); the async-fn shape gets
 //   a connected facade client whose close is guaranteed by the same scope.
 // - **Bare scripts** — any other `.ts`/`.js` file in the scripts dir: importing it IS the run
-//   (top-level await). One-shot: completion logs, failure logs — no restart (a bare script's
-//   background work is invisible to supervision; export a plugin to be supervised).
+//   (top-level await). A clean import completes it with no restart (a bare script's background
+//   work is invisible to supervision; export a plugin to be supervised). An import that throws
+//   is retried like a plugin's failure.
 //
-// Trust model (RFC §9.4): a unit is code the operator chose to run — no sandbox is pretended.
+// Trust model (RFC §9.4): a loose script is code the operator chose to run — no sandbox is
+// pretended for it. With the sandbox on, a plugin package runs only inside its own sandbox.
 // The same sshd rule as hooks applies on BOTH platforms: a unit file a non-privileged principal
 // could have written is refused loudly (mode bits on Unix, owner + DACL on Windows).
 import {
@@ -22,9 +24,10 @@ import {
 	Exit,
 	Fiber,
 	Schedule,
-	type Scope,
+	Scope,
 } from "effect";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PunktfunkHost } from "./client.js";
@@ -32,9 +35,18 @@ import { discoverUnits } from "./discover.js";
 import { layer as hostLayer } from "./effect.js";
 import { type ConnectOptions, configDir } from "./config.js";
 import { connect, type PluginDef, type Punktfunk } from "./index.js";
-import { grantedRoots, type PluginManifest, sandboxProbe } from "./sandbox.js";
-import { pluginToken, runSandboxed } from "./runner-linux.js";
+import {
+	grantedPorts,
+	grantedRoots,
+	optionalBinds,
+	type PluginManifest,
+	readGrants,
+	sandboxProbe,
+} from "./sandbox.js";
+import { reapAll } from "./reaper-macos.js";
+import { type BindByFd, pluginToken, probeBindFd, runSandboxed } from "./runner-linux.js";
 import { defaultLog, type LogSink, type RunnerLogLevel } from "./runner-log.js";
+import { runSeatbelt } from "./runner-macos.js";
 import { runInContainer, runInOwnProcess } from "./runner-windows.js";
 
 export interface RunnerOptions {
@@ -49,12 +61,15 @@ export interface RunnerOptions {
 	connect?: ConnectOptions;
 	/** Restart backoff base (test seam). Default 1 s, capped at 60 s, jittered. */
 	restartBase?: Duration.Input;
-	/** `"off"` runs plugins in-process. Default: `PUNKTFUNK_PLUGIN_SANDBOX` on Linux, off elsewhere. */
+	/**
+	 * `"off"` runs plugins unsandboxed. Default: `sandboxMode()` on Linux, Windows and macOS, off
+	 * elsewhere.
+	 */
 	sandbox?: "on" | "off";
 	/**
 	 * With the sandbox off, still give each plugin that declared a manifest a process of its
-	 * own. Default: on Windows, where no sandbox exists yet and a plugin's crash must not take
-	 * the others down. The Linux sandbox is already a process.
+	 * own. Default: on Windows, so one plugin's crash cannot take the others down. A sandbox is
+	 * already a process.
 	 */
 	ownProcess?: boolean;
 	/** The pinned fetch the sandbox proxy forwards with (test seam). */
@@ -72,6 +87,12 @@ export interface RunnerOptions {
 	leaseSettle?: Duration.Input;
 	/** Whether this box can build a sandbox (test seam). Default `sandboxProbe`. */
 	sandboxProbe?: () => { ok: true } | { ok: false; reason: string };
+	/**
+	 * Which Linux sandboxes bind a folder inside a plugin's write grant or `/tmp` by handle. Unset,
+	 * the runner's trial at start answers ({@link probeBindFd}); with `sandboxProbe` given, as in a
+	 * test, it stays unset, and those bind by name.
+	 */
+	bindByFd?: BindByFd;
 	/** Run one sandbox attempt without spawning bwrap (test seam). */
 	sandboxRun?: (
 		unit: Unit,
@@ -142,8 +163,8 @@ const client = (own: ConnectOptions | undefined) =>
 /**
  * The lease behind the store's "running", held while a plugin runs: a plugin with no page has no
  * other, and over a page the host only extends it. The settle keeps a plugin that dies at start
- * from reading as running. The host's TTL is 90 s, so a killed plugin drops out by itself. A
- * lease that can't be held never stops the plugin.
+ * from reading as running. The host's `LEASE_TTL` (plugin_host/registry.rs) expires a killed
+ * plugin by itself. A lease that can't be held never stops the plugin.
  */
 const holdLease = (
 	acquire: Effect.Effect<Punktfunk, unknown, Scope.Scope>,
@@ -182,13 +203,18 @@ const attemptUnit = (
 	log: LogSink,
 ): Effect.Effect<"plugin" | "script", unknown> =>
 	Effect.gen(function* () {
-		// A plugin that declared a manifest runs in its own sandbox, in its own process. A loose
-		// script is the operator's own code and stays here, as does everything on a box that
-		// cannot sandbox — with the reason said out loud at startup, never silently.
+		// A plugin that declared a manifest runs in its own sandbox, in its own process. With the
+		// sandbox off it gets a process of its own only under `ownProcess`; a loose script is the
+		// operator's own code and stays here.
 		const id = unit.manifest?.id ?? unit.name;
 		if (unit.manifest && options.sandbox !== "off") {
-			const run =
-				options.sandboxRun ?? (process.platform === "win32" ? runInContainer : runSandboxed);
+			const native =
+				process.platform === "win32"
+					? runInContainer
+					: process.platform === "darwin"
+						? runSeatbelt
+						: runSandboxed;
+			const run = options.sandboxRun ?? native;
 			return yield* leased(unit, id, options, run(unit, unit.manifest, options, log));
 		}
 		if (unit.manifest && (options.ownProcess ?? process.platform === "win32")) {
@@ -250,8 +276,8 @@ export const describeFailure = (cause: Cause.Cause<unknown>): string => {
 };
 
 /**
- * A unit under supervision: plugins restart on failure (capped exponential backoff, jittered);
- * a clean completion ends the unit; bare scripts are one-shot either way. Never fails the
+ * A unit under supervision: a failure restarts it (capped exponential backoff, jittered); a
+ * clean completion ends it, which for a bare script is its import returning. Never fails the
  * runner — every outcome is logged.
  */
 export const superviseUnit = (
@@ -260,7 +286,6 @@ export const superviseUnit = (
 ): Effect.Effect<void> => {
 	const log = options.log ?? defaultLog;
 	// Exponential backoff, capped at 60 s (min-delay of the two schedules), then jittered.
-	// (v4 replaced `Schedule.union` with the array-form `Schedule.min`.)
 	const restart = Schedule.min([
 		Schedule.exponential(options.restartBase ?? "1 second"),
 		Schedule.spaced("60 seconds"),
@@ -324,25 +349,24 @@ export const runOneUnit = (
 	);
 };
 
-type FileStamp = { mtimeMs: number; size: number } | undefined;
-
-/** The grants file's rename-safe polling stamp; absence is a stable state too. */
-const grantFileStamp = (config: string): FileStamp => {
-	try {
-		const stat = fs.statSync(path.join(config, "plugin-run", "plugin-grants.json"));
-		return { mtimeMs: stat.mtimeMs, size: stat.size };
-	} catch {
-		return undefined;
-	}
+/**
+ * What a unit's sandbox reaches: the folders the operator granted, its ports on this computer,
+ * and which of its optional folders exist ({@link optionalBinds}). `grants` is the grants file
+ * read once by the caller, so every unit of a tick reads one snapshot.
+ */
+const grantKey = (config: string, unit: Unit, grants: Record<string, unknown>): string => {
+	const id = unit.manifest?.id ?? unit.name;
+	const roots = grantedRoots(config, id, grants);
+	const paths = { home: os.homedir(), configDir: config };
+	const present = unit.manifest
+		? optionalBinds(unit.manifest, paths, roots)
+				.map((bind) => bind.path)
+				.filter((p) => fs.existsSync(p))
+		: [];
+	return JSON.stringify([roots, grantedPorts(config, id, grants), present]);
 };
 
-const sameStamp = (a: FileStamp, b: FileStamp): boolean =>
-	a === undefined ? b === undefined : b !== undefined && a.mtimeMs === b.mtimeMs && a.size === b.size;
-
-const grantKey = (config: string, unit: Unit): string =>
-	JSON.stringify(grantedRoots(config, unit.manifest?.id ?? unit.name));
-
-/** Poll effective grants and replace only the supervisor whose roots changed. */
+/** Poll what each unit's sandbox reaches and replace only the supervisor whose access changed. */
 const watchGrantChanges = (
 	config: string,
 	units: Unit[],
@@ -350,20 +374,18 @@ const watchGrantChanges = (
 	options: RunnerOptions & { sandbox: "on" | "off" },
 	log: LogSink,
 ) => {
-	const grantKeys = new Map(units.map((unit) => [unit.name, grantKey(config, unit)]));
-	let stamp = grantFileStamp(config);
+	const first = readGrants(config);
+	const grantKeys = new Map(units.map((unit) => [unit.name, grantKey(config, unit, first)]));
 	return Effect.forever(
 		Effect.sleep(options.grantPollInterval ?? "2 seconds").pipe(
 			Effect.andThen(
 				Effect.gen(function* () {
-					const nextStamp = grantFileStamp(config);
-					if (sameStamp(stamp, nextStamp)) return;
-					stamp = nextStamp;
+					const grants = readGrants(config);
 					for (const unit of units) {
-						const nextKey = grantKey(config, unit);
+						const nextKey = grantKey(config, unit, grants);
 						if (grantKeys.get(unit.name) === nextKey) continue;
 						const id = unit.manifest?.id ?? unit.name;
-						log(`[runner] ${id}: folder access changed — restarting`);
+						log(`[runner] ${id}: access changed — restarting`);
 						const old = fibers.get(unit.name);
 						if (old) yield* Fiber.interrupt(old);
 						fibers.set(
@@ -387,8 +409,8 @@ export class SandboxRefused extends Error {}
 
 /**
  * The exit status for `SandboxRefused`: sysexits' EX_CONFIG. Every supervisor leaves the runner
- * stopped on it (`RestartPreventExitStatus=` in the systemd unit and the NixOS module, a clean
- * exit in `scripting-run.cmd`), because a restart would only probe the same box again.
+ * stopped on it (`RestartPreventExitStatus=` in the systemd units, which NixOS installs too;
+ * a clean exit in `scripting-run.cmd`), because a restart would only probe the same box again.
  */
 export const SANDBOX_REFUSED_EXIT = 78;
 
@@ -442,6 +464,10 @@ const sandboxRefusal = (
 	return new SandboxRefused(probe.reason);
 };
 
+/** `Effect.scoped`, with the scope's finalizers run at once rather than one after another. */
+const scopedParallel = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+	Effect.flatMap(Scope.make("parallel"), (scope) => Scope.use(self, scope));
+
 /** The process exit status for how `runner` ended. */
 export const runnerExitStatus = (exit: Exit.Exit<void, SandboxRefused>): number =>
 	Exit.isFailure(exit) && Cause.squash(exit.cause) instanceof SandboxRefused
@@ -452,7 +478,10 @@ export const runnerExitStatus = (exit: Exit.Exit<void, SandboxRefused>): number 
  * Discover and supervise every unit until interrupted. Sandboxed units are tracked separately:
  * a grants-file poll compares their effective roots and restarts only the plugin whose roots
  * changed. Every supervisor and the poller share this scope, so shutdown interrupts all of them
- * and runs their finalizers.
+ * at once and runs their finalizers: one after another, each sandbox's stop grace would add up.
+ * On a Mac it first ends every process an earlier runner's sandboxes left running (`reapAll`).
+ * On Linux, before the first plugin starts, it asks how a folder inside a write grant or `/tmp`
+ * binds ({@link probeBindFd}).
  *
  * Fails with `SandboxRefused` before anything starts when a plugin is installed and this box
  * builds no sandbox. With no plugin installed there is nothing to refuse, and scripts run.
@@ -461,10 +490,10 @@ export const runner = (
 	options: RunnerOptions = {},
 ): Effect.Effect<void, SandboxRefused> => {
 	const log = options.log ?? defaultLog;
-	return Effect.scoped(
+	return scopedParallel(
 		Effect.gen(function* () {
-			// bwrap is the Linux sandbox, an AppContainer the Windows one; macOS has neither.
-			const confines = process.platform === "linux" || process.platform === "win32";
+			// bwrap is the Linux sandbox, an AppContainer the Windows one, Seatbelt the macOS one.
+			const confines = ["linux", "win32", "darwin"].includes(process.platform);
 			const sandbox = options.sandbox ?? (confines ? sandboxMode() : "off");
 			if (sandbox === "off" && confines) {
 				log(
@@ -473,6 +502,8 @@ export const runner = (
 				);
 			}
 			const config = options.configDir ?? configDir();
+			// A Mac plugin's processes can outlive its runner: an uninstalled one's too.
+			if (process.platform === "darwin") reapAll(config, log);
 			const found = discoverUnits(options, log);
 			const refused = sandbox === "on" ? sandboxRefusal(found, config, options, log) : undefined;
 			if (refused) return yield* Effect.fail(refused);
@@ -491,7 +522,15 @@ export const runner = (
 				);
 			}
 
-			const supervised = { ...options, sandbox };
+			// Before the first plugin starts, so none binds by name while the trial runs.
+			const trial =
+				sandbox === "on" &&
+				process.platform === "linux" &&
+				!options.bindByFd &&
+				!options.sandboxProbe &&
+				units.some((unit) => unit.manifest);
+			const bindByFd = trial ? yield* Effect.promise(() => probeBindFd(log)) : options.bindByFd;
+			const supervised = { ...options, sandbox, ...(bindByFd ? { bindByFd } : {}) };
 			const fibers = new Map<string, Fiber.Fiber<void, never>>();
 			for (const unit of units) {
 				log(`[runner] starting ${unit.name} (${unit.file})`);

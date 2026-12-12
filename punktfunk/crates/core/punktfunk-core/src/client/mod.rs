@@ -9,7 +9,7 @@
 //! pump. Frames cross to the embedder on a bounded channel. Methods are safe from any
 //! single embedder thread.
 
-// Carve-out: thread ids and QoS pins, each with a `// SAFETY:` proof.
+// Carve-out: thread ids, QoS pins and the OS hostname, each with a `// SAFETY:` proof.
 // Host code never runs this module.
 #![allow(unsafe_code)]
 
@@ -32,10 +32,12 @@ use std::time::{Duration, Instant};
 mod control;
 pub(crate) mod frame_channel;
 pub mod health;
+pub mod library_watch;
 pub mod mgmt;
 mod pad_mouse;
 mod pad_touch;
 mod pairing;
+pub use self::pairing::PairedHost;
 mod planes;
 mod probe;
 mod pump;
@@ -46,11 +48,16 @@ pub mod sc1_ble;
 /// cbindgen:ignore
 pub mod sc2;
 mod screens;
+mod session_end;
+pub use self::session_end::{end_class, PunktfunkEndClass, Redial};
 use crate::rumble;
+/// cbindgen:ignore
+mod touch_surface;
 mod worker;
 
 pub use self::planes::AudioPacket;
 pub use self::probe::ProbeOutcome;
+pub use self::touch_surface::SurfaceTouch;
 pub use crate::reanchor::{FLUSH_COOLDOWN, NO_VIDEO_RETRY};
 
 #[cfg(feature = "l10n")]
@@ -102,10 +109,14 @@ pub(crate) fn client_label() -> String {
 pub use crate::discovery::join_host_port;
 
 /// The address to dial: an IP literal as written, else the name's first IPv4 answer (MagicDNS,
-/// `.local`). The client endpoint binds IPv4, so a v6 answer is the fallback only.
+/// `.local`), else its first IPv6 one. IPv4 goes first because a host may listen there alone.
 async fn dial_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
-    if let Ok(addr) = join_host_port(host, port).parse() {
-        return Ok(addr);
+    if let Ok(addr) = join_host_port(host, port).parse::<std::net::SocketAddr>() {
+        // `::ffff:a.b.c.d` is that IPv4 host, and an IPv4 socket dials it.
+        return Ok(match addr.ip().to_canonical() {
+            ip @ std::net::IpAddr::V4(_) => (ip, port).into(),
+            std::net::IpAddr::V6(_) => addr,
+        });
     }
     let mut first = None;
     for addr in tokio::net::lookup_host((host, port)).await? {
@@ -152,9 +163,9 @@ pub struct MicUplinkStats {
     pub dropped_stale: u64,
 }
 
-/// Requests (mode, keyframe, ~1.3 loss reports/s) plus key and text edges. 1024 holds one
-/// Android IME edit: up to 256 Backspace and 256 Delete taps, two edges each. Full means the
-/// control task is wedged — callers treat that as a closed session.
+/// Requests (mode, bitrate, probe, clock re-sync, clipboard) plus key and text edges. 1024
+/// holds one Android IME edit: up to 256 Backspace and 256 Delete taps, two edges each. Full
+/// means the control task is wedged — callers treat that as a closed session.
 const CTRL_QUEUE: usize = 1024;
 
 /// Client-wall unix seconds from a relative remaining; `0` stays `0` (permanent).
@@ -208,19 +219,6 @@ impl PunktfunkEndReason {
     pub fn is_normal(self) -> bool {
         !matches!(self, Self::HostError | Self::Lost)
     }
-
-    /// How long to wait before redial `attempt` (0-based) of a session that ended this way;
-    /// `None` once the schedule is spent, and for every ending but [`Self::Lost`]: a host
-    /// that closed the session meant it. Every shell redials on this one schedule.
-    pub fn redial_delay(self, attempt: u32) -> Option<Duration> {
-        const SCHEDULE_S: [u64; 5] = [0, 1, 2, 4, 8];
-        if self != Self::Lost {
-            return None;
-        }
-        SCHEDULE_S
-            .get(attempt as usize)
-            .map(|&s| Duration::from_secs(s))
-    }
 }
 
 #[cfg(feature = "quic")]
@@ -264,6 +262,14 @@ pub struct NativeClient {
     /// Pre-encoded 0xCC bytes ([`RichInput`] and [`crate::quic::PenBatch`]). Worker forwards;
     /// a new 0xCC kind never touches the pump.
     rich_input_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// Touchpad frames, unstamped; the touchpad task owns `seq` and the repeat.
+    touchpad_tx: tokio::sync::mpsc::UnboundedSender<crate::quic::TouchpadFrame>,
+    /// The surface and the pinch helper, which share the host pad. Held while queueing, so
+    /// frames reach the touchpad task in the order the state machine made them.
+    touch_sources: Mutex<touch_surface::TouchpadSources>,
+    /// The embedder's capture clock minus core's, wrapping, from its last stamped surface
+    /// update. Frames core stamps itself then share one timeline with the embedder's.
+    touch_clock_skew: AtomicU64,
     /// Touchpad contacts of controller-mouse pads, for the input task's pointer.
     pad_touch_tx: tokio::sync::mpsc::UnboundedSender<pad_touch::Contact>,
     /// Per wire pad: what of a Steam Controller 2's raw reports reaches the host.
@@ -279,6 +285,8 @@ pub struct NativeClient {
     pen_seq: AtomicU16,
     /// The host's offer. The pub fields below are copies of it, read by embedders.
     welcome: crate::quic::Welcome,
+    /// The native features in force (`ServerHello::features`).
+    features: crate::quic::v2::features::FeatureSet,
     pub host_caps: u8,
     pub host_caps2: u8,
     /// `0` when the host did not advertise a management port.
@@ -307,8 +315,11 @@ pub struct NativeClient {
     worker: Option<std::thread::JoinHandle<()>>,
     /// SHA-256 of the cert the host presented. A TOFU caller (`pin = None`) persists this.
     pub host_fingerprint: [u8; 32],
-    /// Host-resolved compositor. `Auto` = older host. Gamescope capture has no cursor, so
-    /// clients draw one locally by default.
+    /// What this connect changed of the host's ML-DSA-87 pin ([`ConnectParams::pq`]), for the
+    /// embedder to keep. `None`: nothing.
+    pub pq_pin: Option<PqPin>,
+    /// Host-resolved compositor. `Auto` = older host. Clients pin the capture mouse mode on a
+    /// Gamescope host.
     pub resolved_compositor: CompositorPref,
     /// Host-resolved virtual pad. `Auto` = older host (assume Xbox 360, no DualSense feedback).
     pub resolved_gamepad: GamepadPref,
@@ -343,7 +354,8 @@ pub struct NativeClient {
     /// (`0xD3`). A 48 kHz/16-bit lossless session and a 48 kHz Opus session agree on every
     /// other resolved value. [`quic::AUDIO_CODEC_AC3`] / [`quic::AUDIO_CODEC_EAC3`] (`0xD4`,
     /// only on a [`ConnectParams::audio_bitstreams`] ask) go to a passthrough sink undecoded.
-    /// Fixed for the session — the output device is open at one format.
+    /// The connect-time value. Under [`ConnectParams::reopens_audio`] the format can change
+    /// mid-stream; [`audio_format`](Self::audio_format) follows it.
     pub audio_codec: u8,
     /// Host-resolved sample rate. `48_000` for Opus and older hosts; a hi-res session may
     /// land lower than asked. Open the output device from THIS, never from the request.
@@ -392,8 +404,8 @@ impl NativeClient {
 /// Pin the calling thread to user-interactive QoS.
 ///
 /// Apple consumers drain planes on `.userInteractive` and block on the channels these
-/// workers feed. Default-QoS producers invert priority. Android uses nice −8; no-op
-/// elsewhere (no QoS scheduler).
+/// workers feed. Default-QoS producers invert priority. Android uses nice −8; elsewhere it
+/// runs the boost the embedder installed with `set_thread_boost`, if any.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn pin_thread_user_interactive() {
     // SAFETY: sets only the current thread's QoS class — always valid to call.
@@ -463,9 +475,9 @@ fn register_hot_tid(reg: &Mutex<Vec<i32>>) {
     }
 }
 
-/// Send an RFI and log it at info, the most Android keeps. `missing_shards` is what
-/// `first_frame` lacked past its parity when its tail arrived or a later frame overtook
-/// it; absent when none of it arrived.
+/// Send an RFI and log it at info, the lowest level the Android client's logger keeps.
+/// `missing_shards` is what `first_frame` lacked past its parity when its tail arrived or a
+/// later frame overtook it; absent when none of it arrived.
 fn send_rfi(shared: &ClientShared, first_frame: u32, last_frame: u32) -> Result<()> {
     shared.ask_rfi(first_frame, last_frame);
     let short = shared.short_frames.lock().unwrap().get(first_frame);
@@ -486,7 +498,8 @@ fn send_recovery(shared: &ClientShared, ask: RecoveryAsk) {
         RecoveryAsk::Rfi(first, last) => {
             let _ = send_rfi(shared, first, last);
         }
-        RecoveryAsk::Keyframe => shared.ask_keyframe(),
+        RecoveryAsk::Keyframe => shared.ask_keyframe(None),
+        RecoveryAsk::AnchorFailed(anchor) => shared.ask_keyframe(Some(anchor)),
         RecoveryAsk::StarvedKeyframe => shared.ask_starved_keyframe(),
         RecoveryAsk::None => {}
     }
@@ -548,7 +561,7 @@ fn os_hostname() -> Option<String> {
 fn advertised_client_caps(client_caps: u8, audio_rate_hz: u32, audio_bits: u8) -> u8 {
     // Non-zero = caller specified a format, not "differs from default". 48 kHz/16-bit is
     // both the default and the cheapest lossless rung; a "differs" rule would make it
-    // unreachable. [`ConnectParams::new`] leaves 0/0; the wire encodes 48 000/16 as absent.
+    // unreachable. [`ConnectParams::new`] leaves 0/0, which the host reads as 48 000/16.
     let hires = audio_rate_hz != 0 || audio_bits != 0;
     client_caps
         | crate::quic::CLIENT_CAP_AUDIO_RED
@@ -574,10 +587,24 @@ pub struct ConnectParams {
     /// ([`crate::render_scale::view`]): the host scales the picture to it before encoding.
     /// `None` encodes `mode`.
     pub view: Option<(u32, u32)>,
+    /// The size the picture has on this client's glass, in millimetres, width then height
+    /// ([`ClientHello::display_mm`](crate::quic::v2::hello::ClientHello::display_mm)). `None`
+    /// is unknown: the host keeps its own panel size.
+    pub display_mm: Option<(u16, u16)>,
+    /// The size of the whole monitor the picture is on, in millimetres, width then height
+    /// ([`ClientHello::monitor_mm`](crate::quic::v2::hello::ClientHello::monitor_mm)). `None`
+    /// is unknown: the host takes the picture for the whole monitor.
+    pub monitor_mm: Option<(u16, u16)>,
     pub compositor: CompositorPref,
     pub gamepad: GamepadPref,
     /// Encoder rate in kbps; `0` = host default, and the only value that arms ABR.
     pub bitrate_kbps: u32,
+    /// Automatic bitrate's ceiling in Mbit/s, for a device that can't take more. `None` or
+    /// zero reads `PUNKTFUNK_ABR_MAX_MBPS`.
+    pub abr_max_mbps: Option<u32>,
+    /// Automatic bitrate's capacity probe target in kbit/s. `None` or zero reads
+    /// `PUNKTFUNK_ABR_PROBE_KBPS`.
+    pub abr_probe_kbps: Option<u32>,
     /// PyroWave quality in hundredths of a bit per pixel
     /// ([`crate::quic::EXT_TAG_PYROWAVE_QUALITY`]); `0` leaves the host's own.
     pub pyrowave_bpp_x100: u16,
@@ -629,6 +656,9 @@ pub struct ConnectParams {
     pub pin: Option<[u8; 32]>,
     /// PEM cert + PKCS#8 key ([`endpoint::generate_identity`]); `None` = anonymous.
     pub identity: Option<(String, String)>,
+    /// This client's ML-DSA-87 identity and what it holds of the host's ML-DSA-87 pin. A held
+    /// pin is dialed only beside `pin`; a dial that presents `identity` offers this identity.
+    pub pq: Option<PqTrust>,
     /// Settings preset this dial names; the host shows it and hands it to hooks, the stream is
     /// unchanged. `None` names none.
     pub preset: Option<crate::quic::SessionPreset>,
@@ -678,6 +708,33 @@ pub struct ConnectParams {
 /// sooner: approval, a refusal, or its own timeout.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// This client's ML-DSA-87 identity and what it holds of one host's ML-DSA-87 pin.
+#[derive(Clone, Debug)]
+pub struct PqTrust {
+    /// PEM cert + PKCS#8 key ([`endpoint::generate_identity_mldsa87`]).
+    pub identity: (String, String),
+    /// The host's pin. `None`: a dial on P-256 offers this identity for the host to hold.
+    pub host_pin: Option<PqPin>,
+}
+
+/// A host's ML-DSA-87 certificate fingerprint as this client holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqPin {
+    /// The host answered this client's offer. A dial tries it first, and the host's P-256
+    /// certificate once when that fails.
+    Pending([u8; 32]),
+    /// A connect succeeded on it. It is the only certificate this host is dialed on.
+    Confirmed([u8; 32]),
+}
+
+impl PqPin {
+    pub fn fingerprint(self) -> [u8; 32] {
+        match self {
+            PqPin::Pending(fp) | PqPin::Confirmed(fp) => fp,
+        }
+    }
+}
+
 impl ConnectParams {
     /// A plain dial to `host:port` at (up to) `mode`, giving up after `timeout`.
     pub fn new(host: impl Into<String>, port: u16, mode: Mode, timeout: Duration) -> Self {
@@ -686,9 +743,13 @@ impl ConnectParams {
             port,
             mode,
             view: None,
+            display_mm: None,
+            monitor_mm: None,
             compositor: CompositorPref::Auto,
             gamepad: GamepadPref::Auto,
             bitrate_kbps: 0,
+            abr_max_mbps: None,
+            abr_probe_kbps: None,
             pyrowave_bpp_x100: 0,
             slices: 0,
             video_caps: 0,
@@ -709,6 +770,7 @@ impl ConnectParams {
             name: None,
             pin: None,
             identity: None,
+            pq: None,
             preset: None,
             probe_only: false,
             profile: None,
@@ -745,6 +807,7 @@ impl NativeClient {
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
         let (mic_tx, mic_rx) = tokio::sync::mpsc::channel::<(u32, u64, Vec<u8>)>(MIC_QUEUE);
         let (rich_input_tx, rich_input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (touchpad_tx, touchpad_rx) = tokio::sync::mpsc::unbounded_channel();
         let (pad_touch_tx, pad_touch_rx) =
             tokio::sync::mpsc::unbounded_channel::<pad_touch::Contact>();
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel::<CtrlRequest>(CTRL_QUEUE);
@@ -765,7 +828,7 @@ impl NativeClient {
         params.client_caps =
             advertised_client_caps(params.client_caps, params.audio_rate_hz, params.audio_bits);
         let shared_w = shared.clone();
-        let ctrl_tx_pump = ctrl_tx.clone(); // pump sends its report windows
+        let ctrl_tx_pump = ctrl_tx.clone(); // pump sends its bitrate, probe and re-sync asks
         let worker = std::thread::Builder::new()
             .name("punktfunk-client".into())
             .spawn(move || {
@@ -790,6 +853,7 @@ impl NativeClient {
                     input_rx,
                     mic_rx,
                     rich_input_rx,
+                    touchpad_rx,
                     pad_touch_rx,
                     ctrl_rx,
                     ctrl_tx: ctrl_tx_pump,
@@ -850,6 +914,9 @@ impl NativeClient {
             last_input_ms: AtomicU64::new(0),
             mic_tx,
             rich_input_tx,
+            touchpad_tx,
+            touch_sources: Mutex::default(),
+            touch_clock_skew: AtomicU64::new(0),
             pad_touch_tx,
             sc2: Mutex::default(),
             ctrl_tx,
@@ -857,6 +924,7 @@ impl NativeClient {
             next_xfer_id: AtomicU32::new(1),
             pen_seq: AtomicU16::new(0),
             welcome,
+            features: negotiated.features,
             host_caps: welcome.host_caps,
             host_caps2: welcome.host_caps2,
             mgmt_port: welcome.mgmt_port,
@@ -879,6 +947,7 @@ impl NativeClient {
                 && welcome.bitrate_kbps > 0,
             asked_444,
             host_fingerprint: negotiated.host_fingerprint,
+            pq_pin: negotiated.pq_pin,
             resolved_compositor: welcome.compositor,
             resolved_gamepad: welcome.gamepad,
             requested_gamepad,
@@ -917,28 +986,51 @@ impl NativeClient {
     /// Wake-on-LAN for exactly the machine that needs it. Two OS installs of a dual-boot box
     /// share one lease the same way.
     pub fn probe_identity(host: &str, port: u16, timeout: Duration) -> Option<[u8; 32]> {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let mut answer = None;
+        Self::probe_identity_then(host, port, timeout, |id| answer = id);
+        answer
+    }
+
+    /// [`Self::probe_identity`], handing the answer to `verdict` as soon as the handshake
+    /// resolves. The connection's close is already sent then; the drain after it, up to
+    /// 200 ms, still runs on this thread before the call returns.
+    pub fn probe_identity_then(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        verdict: impl FnOnce(Option<[u8; 32]>),
+    ) {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok()?;
+        else {
+            return verdict(None);
+        };
         let host = host.to_string();
         rt.block_on(async move {
-            let remote = dial_addr(&host, port).await.ok()?;
+            let Ok(remote) = dial_addr(&host, port).await else {
+                return verdict(None);
+            };
             // pin = None accepts any cert and records it. Failures are DNS / no route /
             // connect timeout.
-            let (ep, observed) = endpoint::client_pinned_with_identity(None, None);
-            let ep = ep.ok()?;
+            let (ep, observed) = endpoint::client_pinned_with_identity(None, None, remote.ip());
+            let Ok(ep) = ep else {
+                return verdict(None);
+            };
             let reachable = match ep.connect(remote, "punktfunk") {
                 Ok(connecting) => {
                     matches!(tokio::time::timeout(timeout, connecting).await, Ok(Ok(_)))
                 }
                 Err(_) => false,
             };
-            ep.close(0u32.into(), b"probe");
-            let _ = tokio::time::timeout(Duration::from_millis(200), ep.wait_idle()).await;
             // The slot is written by the cert verifier, so it is only meaningful once the
             // handshake completed: a refused or timed-out connect leaves whatever it had.
-            reachable.then(|| *observed.lock().unwrap()).flatten()
+            let id = reachable.then(|| *observed.lock().unwrap()).flatten();
+            ep.close(0u32.into(), b"probe");
+            // One turn of the runtime lets the connection's driver send the close.
+            tokio::task::yield_now().await;
+            verdict(id);
+            let _ = tokio::time::timeout(Duration::from_millis(200), ep.wait_idle()).await;
         })
     }
 
@@ -953,7 +1045,12 @@ impl NativeClient {
     /// to, so a rate change alone leaves its scale in place.
     pub fn request_mode(&self, mode: Mode) -> Result<()> {
         self.ctrl_tx
-            .try_send(CtrlRequest::Mode(mode, None))
+            .try_send(CtrlRequest::Mode(
+                mode,
+                None,
+                crate::quic::DisplaySize::Kept,
+                crate::quic::DisplaySize::Kept,
+            ))
             .map_err(|_| PunktfunkError::Closed)
     }
 
@@ -962,7 +1059,44 @@ impl NativeClient {
     pub fn request_mode_view(&self, mode: Mode, view: Option<(u32, u32)>) -> Result<()> {
         let view = view.unwrap_or((mode.width, mode.height));
         self.ctrl_tx
-            .try_send(CtrlRequest::Mode(mode, Some(view)))
+            .try_send(CtrlRequest::Mode(
+                mode,
+                Some(view),
+                crate::quic::DisplaySize::Kept,
+                crate::quic::DisplaySize::Kept,
+            ))
+            .map_err(|_| PunktfunkError::Closed)
+    }
+
+    /// A mode switch for a picture that changed size on the glass, as a resized window does.
+    /// `display_mm` is the size it has at `mode`, measured as [`ConnectParams::display_mm`]
+    /// is, and the host scales its desktop for it. `view` is [`Reconfigure::view`]: `None`
+    /// keeps the host's view while the size stays, a view the size of `mode` clears it.
+    /// Another mode on the same glass is [`Self::request_mode`]. The host keeps the monitor
+    /// size it holds: [`Self::request_mode_on_monitor`] states one.
+    ///
+    /// [`Reconfigure::view`]: crate::quic::Reconfigure::view
+    pub fn request_mode_sized(
+        &self,
+        mode: Mode,
+        view: Option<(u32, u32)>,
+        display_mm: crate::quic::DisplaySize,
+    ) -> Result<()> {
+        self.request_mode_on_monitor(mode, view, display_mm, crate::quic::DisplaySize::Kept)
+    }
+
+    /// [`Self::request_mode_sized`] for a picture that may be on another monitor now, as a
+    /// window moved there is. `monitor_mm` is that whole monitor's size, measured as
+    /// [`ConnectParams::monitor_mm`] is: the host scales a window as it scales its monitor.
+    pub fn request_mode_on_monitor(
+        &self,
+        mode: Mode,
+        view: Option<(u32, u32)>,
+        display_mm: crate::quic::DisplaySize,
+        monitor_mm: crate::quic::DisplaySize,
+    ) -> Result<()> {
+        self.ctrl_tx
+            .try_send(CtrlRequest::Mode(mode, view, display_mm, monitor_mm))
             .map_err(|_| PunktfunkError::Closed)
     }
 
@@ -1027,11 +1161,14 @@ impl NativeClient {
     }
 
     /// The device's network path changed: an interface came up, went down or took over the
-    /// default route. Re-picks the socket's source address and sends the host a copy of the
-    /// last feedback, so it follows a roam within a round trip instead of a keep-alive.
+    /// default route. The host gets a copy of the last feedback, so it follows a roam within a
+    /// round trip instead of a keep-alive. On the shared socket that copy waits for the socket
+    /// to re-pick its source address once the path has settled: a VPN applying its settings
+    /// reports a change while its routes are still out.
     pub fn path_changed(&self) {
         if let Some(reconnect) = &*self.shared.reconnect.lock().unwrap() {
             reconnect();
+            return;
         }
         let fb = self.shared.feedback.lock().unwrap().again();
         self.shared.send_feedback(&fb);
@@ -1134,24 +1271,23 @@ impl NativeClient {
         self.shared.recovery.lock().unwrap().reset();
     }
 
+    /// Whether an intra-refresh wave heals the decoder in use; `true` until told otherwise.
+    /// `false` for one that shows nothing built on a damaged picture, or cannot take the
+    /// wave's pictures: the host then answers a loss it cannot anchor with a keyframe, and
+    /// a wave an older host still sends confirms nothing. Say it for each decoder opened.
+    pub fn set_wave_heals(&self, heals: bool) {
+        self.shared.feedback.lock().unwrap().no_wave(!heals);
+    }
+
     /// The freeze's arm count, `0` with none up. A move since the last look is a loss: a
     /// cadence loop re-anchors on it.
     pub fn recovery_arms(&self) -> u64 {
         self.shared.recovery.lock().unwrap().arms()
     }
 
-    /// Fold one event under the lock and send what it asks for. An embedder's `report`
-    /// makes the driver's gate live from the first one; the pump's tick then asks for it.
+    /// One embedder event through [`ClientShared::recovery_step`].
     fn recovery_step(&self, ev: RecoveryEvent, report: bool) -> recovery::RecoveryStep {
-        let step = {
-            let mut r = self.shared.recovery.lock().unwrap();
-            if report {
-                r.engage(self.shared.frames_dropped.load(Ordering::Relaxed));
-            }
-            r.step(ev, Instant::now())
-        };
-        send_recovery(&self.shared, step.ask);
-        step
+        self.shared.recovery_step(ev, report)
     }
 
     /// Unrecoverable AUs (FEC failed). Poll and [`request_keyframe`](Self::request_keyframe)
@@ -1217,6 +1353,12 @@ impl NativeClient {
         )
     }
 
+    /// [`end_class`] of this session: its end reason and typed close, read together. Ask once
+    /// [`is_session_ended`](Self::is_session_ended).
+    pub fn end_class(&self) -> PunktfunkEndClass {
+        end_class(self.end_reason(), self.end_reject())
+    }
+
     /// What the host said about that close, in its own words — already stripped of
     /// control characters and capped ([`worker::sanitize_reason`]).
     ///
@@ -1224,7 +1366,19 @@ impl NativeClient {
     /// [`end_reject`](Self::end_reject)'s own wording then. A host names what only it
     /// can know, a mis-set capture monitor being the case this exists for.
     pub fn end_reject_said(&self) -> Option<&str> {
-        self.shared.end_reject_said.get().map(String::as_str)
+        self.shared
+            .end_reject_said
+            .get()
+            .map(|said| said.reason.as_str())
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Everything the host said with that close: its sentence and, from a host that sent its
+    /// `Refused` frame, the message that sentence is with its values. `None` when it said
+    /// nothing. Word it by its id, and fall back to its sentence when this build lacks the
+    /// message.
+    pub fn end_reject_words(&self) -> Option<&crate::quic::Refused> {
+        self.shared.end_reject_said.get()
     }
 
     /// [`crate::reject::wake_redial_delay`] for how this session ended: its typed close, and
@@ -1346,6 +1500,7 @@ impl NativeClient {
         let mut s = self.hud.drain(&self.hud_counters());
         let m = self.mode();
         (s.width, s.height, s.refresh_hz) = (m.width, m.height, m.refresh_hz);
+        s.refresh_mhz = m.refresh_mhz;
         let f = self.video_format();
         s.codec = crate::hud::codec_label(f.codec).into();
         s.bit_depth = f.bit_depth;
@@ -1425,6 +1580,14 @@ impl NativeClient {
         acc.count += 1;
     }
 
+    /// Whether the decoder declares at least half again the pixel rate it is being fed: its
+    /// own capability figures over the stream's size and rate. Automatic ABR then reads a
+    /// decode latency near the frame period as the decoder's pipeline, not its load. Say it
+    /// again when the stream's size changes; never saying it is `false`.
+    pub fn report_decoder_spare(&self, spare: bool) {
+        self.shared.decoder_spare.store(spare, Ordering::Relaxed);
+    }
+
     /// Assemble video AUs in `memory` from the next frame on: a decoder that reads the AU where
     /// it lies lends its own ([`crate::au`]). Frames already assembled keep their memory.
     pub fn set_au_memory(&self, memory: Arc<dyn crate::au::AuMemory>) {
@@ -1437,8 +1600,6 @@ impl NativeClient {
         self.wants_decode
     }
 
-    /// Live encoder target (kbps), follows `BitrateChanged`. [`resolved_bitrate_kbps`] is the
-    /// frozen session-start value. `0` = old host that never reported one.
     /// The ABR windows that closed since the last call, oldest first.
     ///
     /// The controller's own record of what it judged and asked for, not a
@@ -1463,6 +1624,9 @@ impl NativeClient {
             .clone()
     }
 
+    /// Live encoder target (kbps), follows `BitrateChanged`.
+    /// [`resolved_bitrate_kbps`](Self::resolved_bitrate_kbps) is the frozen session-start
+    /// value. `0` = old host that never reported one.
     pub fn current_bitrate_kbps(&self) -> u32 {
         self.shared.live_bitrate_kbps.load(Ordering::Relaxed)
     }
@@ -1686,7 +1850,7 @@ impl NativeClient {
             .map_err(|_| PunktfunkError::Closed)
     }
 
-    /// Next audio packet. Drain on a dedicated thread — packets arrive every 5 ms.
+    /// Next audio packet. Drain on a dedicated thread — Opus packets arrive every 5 ms.
     pub fn next_audio(&self, timeout: Duration) -> Result<AudioPacket> {
         let pkt = pull(&self.planes.audio, timeout)?;
         if let Some(format) = pkt.new_format {
@@ -1774,7 +1938,9 @@ impl NativeClient {
         self.planes.rumble_sched.set_quirks(pad, quirks);
     }
 
-    /// DualSense HID-output (lightbar / LEDs / adaptive trigger). DualSense host backend only.
+    /// Pad HID output ([`HidOutput`]): DualSense lightbar / LEDs / adaptive triggers, the raw
+    /// reports a Steam Controller backend sends back for passthrough, and a virtual Switch Pro's
+    /// rumble reports.
     pub fn next_hidout(&self, timeout: Duration) -> Result<HidOutput> {
         pull(&self.planes.hidout, timeout)
     }
@@ -1852,8 +2018,10 @@ impl NativeClient {
 
     /// Queue one event. The input task drops a class the live grants refuse; the host
     /// enforces the same mask. A pad's arrival or removal restarts its SC2 filter. Player
-    /// input stamps [`Self::input_idle`]'s clock.
+    /// input stamps [`Self::input_idle`]'s clock. A move of a mouse's own counts
+    /// ([`crate::input::MOUSE_MOVE_COUNTS`]) gets its capture time here unless it brought one.
     pub fn send_input(&self, ev: &InputEvent) -> Result<()> {
+        let ev = &ev.with_counts_time(self.born.elapsed().as_micros() as u64);
         if ev.is_activity() {
             self.stamp_input();
         }
@@ -2064,9 +2232,19 @@ impl NativeClient {
         Ok(())
     }
 
-    /// Change scroll direction for this session at the shared outbound seam.
+    /// Change scroll direction for this session at the shared outbound seam. While it is on the
+    /// host's touchpad is not used ([`Self::host_presents_touchpad`]): turning it on lifts
+    /// whatever that pad holds.
     pub fn set_invert_scroll(&self, invert: bool) {
+        let mut sources = self.touch_sources.lock().unwrap();
         self.shared.scroll_invert.store(invert, Ordering::Relaxed);
+        if !invert {
+            return;
+        }
+        if let Some(lift) = sources.release() {
+            // A closed session has no pad left to lift.
+            let _ = self.queue_touchpad(self.stamp_now(lift));
+        }
     }
 
     pub fn invert_scroll(&self) -> bool {
@@ -2174,6 +2352,151 @@ impl NativeClient {
             .map_err(|_| PunktfunkError::Closed)
     }
 
+    /// The host presents touchpad frames as a touchpad of its own (`FEATURE_TOUCHPAD`), read
+    /// live. With the player's Invert scroll direction on, the client keeps its own scroll path,
+    /// so the host's touchpad is not used.
+    pub fn host_presents_touchpad(&self) -> bool {
+        touchpad_use(self.features, self.invert_scroll()).0
+    }
+
+    /// The host OS turns a tap on that touchpad into a click (`FEATURE_TOUCHPAD_TAPS`), read
+    /// live and never without [`Self::host_presents_touchpad`]. A source with no button of its
+    /// own then sends no clicks; otherwise it makes them and retracts its taps.
+    pub fn host_taps_click(&self) -> bool {
+        touchpad_use(self.features, self.invert_scroll()).1
+    }
+
+    /// The whole touchpad now (`0xCC/0x06`): every contact down, the button, the surface in
+    /// tenths of a millimetre (`0` unknown). Send one with no contacts when the source appears.
+    /// Core stamps `seq` and repeats the last frame every
+    /// [`TOUCHPAD_REPEAT_MS`](crate::quic::TOUCHPAD_REPEAT_MS) while a contact or the button is
+    /// down. Nothing leaves without the pointer grant. A touch surface uses
+    /// [`Self::touchpad_surface`] instead.
+    ///
+    /// `Unsupported` without [`Self::host_presents_touchpad`]; `InvalidArg` on more than
+    /// [`TOUCHPAD_MAX_CONTACTS`](crate::quic::TOUCHPAD_MAX_CONTACTS) contacts, an id above
+    /// [`TOUCHPAD_MAX_ID`](crate::quic::TOUCHPAD_MAX_ID) or one id twice.
+    pub fn send_touchpad(
+        &self,
+        button: bool,
+        width_dmm: u16,
+        height_dmm: u16,
+        contacts: &[crate::quic::TouchpadContact],
+    ) -> Result<()> {
+        let frame = crate::quic::TouchpadFrame::new(0, button, width_dmm, height_dmm, contacts)
+            .ok_or(PunktfunkError::InvalidArg(
+                "touchpad frame needs at most five contacts with distinct ids 0..=31",
+            ))?;
+        let mut sources = self.touch_sources.lock().unwrap();
+        self.touchpad_granted()?;
+        self.queue_touchpad(self.stamp_now(sources.raw(frame)))
+    }
+
+    /// Every touch on a touch surface now, `x`/`y` in `0.0..=1.0` of a surface `width_dmm` ×
+    /// `height_dmm` tenths of a millimetre. Core forwards up to `max_contacts` (`1..=5`) as
+    /// touchpad contacts; more touches, or `keep` (the client's OS or app claimed the
+    /// gesture), take a forwarded gesture back from the host. `retract_taps`: this source makes
+    /// its own clicks from taps, so a tap-like lift is doubted and the host does not click too.
+    /// Call it on every change, and once with no touches when the source appears. `time_us` is
+    /// the platform's capture time of these touches, monotonic, any epoch kept across calls;
+    /// `0` takes core's clock now. The host presents the frames at it.
+    ///
+    /// `true`: core owns this update; do not also turn these touches into pointer or scroll.
+    /// `false`: the gesture is the embedder's until an update with no touches, which is
+    /// `false` too. `Unsupported` like [`Self::send_touchpad`]; `InvalidArg` on a coordinate
+    /// that is not finite or one platform id twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn touchpad_surface(
+        &self,
+        touches: &[SurfaceTouch],
+        max_contacts: u8,
+        button: bool,
+        keep: bool,
+        retract_taps: bool,
+        width_dmm: u16,
+        height_dmm: u16,
+        time_us: u64,
+    ) -> Result<bool> {
+        let mut sources = self.touch_sources.lock().unwrap();
+        self.touchpad_granted()?;
+        if time_us != 0 {
+            let skew = time_us.wrapping_sub(self.born.elapsed().as_micros() as u64);
+            self.touch_clock_skew.store(skew, Ordering::Relaxed);
+        }
+        let time_us = touch_surface::capture_us(time_us, || self.touch_clock_us());
+        let (frames, forwarded) = sources.surface(
+            touches,
+            max_contacts,
+            button,
+            keep,
+            retract_taps,
+            width_dmm,
+            height_dmm,
+            time_us,
+        )?;
+        for frame in frames {
+            self.queue_touchpad(frame)?;
+        }
+        Ok(forwarded)
+    }
+
+    /// An OS pinch and rotation as two fingers on the host's touchpad
+    /// ([`crate::quic::pinch_frame`]): `scale` and `rotation` (radians, clockwise) are
+    /// cumulative since `Begin`; `End` lifts both. A `Begin` while a surface touch is down or
+    /// its gesture is kept is ignored, with all that follows it until the next `Begin`; a
+    /// surface touch ends a live pinch. Refused like [`Self::send_touchpad`], and `InvalidArg`
+    /// on a value that is not finite.
+    pub fn send_touchpad_pinch(
+        &self,
+        phase: crate::quic::PinchPhase,
+        scale: f32,
+        rotation: f32,
+    ) -> Result<()> {
+        if !scale.is_finite() || !rotation.is_finite() {
+            return Err(PunktfunkError::InvalidArg(
+                "pinch scale and rotation must be finite",
+            ));
+        }
+        let mut sources = self.touch_sources.lock().unwrap();
+        self.touchpad_granted()?;
+        match sources.pinch(phase, scale, rotation) {
+            Some(frame) => self.queue_touchpad(self.stamp_now(frame)),
+            None => Ok(()),
+        }
+    }
+
+    /// Core's clock for touchpad capture times, on the embedder's timeline once it has
+    /// stamped a surface update: a pinch and a touch then never read as two clocks to the host.
+    fn touch_clock_us(&self) -> u64 {
+        let skew = self.touch_clock_skew.load(Ordering::Relaxed);
+        (self.born.elapsed().as_micros() as u64).wrapping_add(skew)
+    }
+
+    fn stamp_now(&self, frame: crate::quic::TouchpadFrame) -> crate::quic::TouchpadFrame {
+        frame.stamped(crate::quic::touchpad_scan_time(self.touch_clock_us()))
+    }
+
+    /// Run under the `touch_sources` lock, so no frame passes it after
+    /// [`Self::set_invert_scroll`] lifts the pad.
+    fn touchpad_granted(&self) -> Result<()> {
+        if self.host_presents_touchpad() {
+            Ok(())
+        } else {
+            Err(PunktfunkError::Unsupported(
+                "host touchpad not granted, or scroll inverted",
+            ))
+        }
+    }
+
+    fn queue_touchpad(&self, frame: crate::quic::TouchpadFrame) -> Result<()> {
+        if frame.is_active() {
+            self.stamp_input();
+        }
+        self.touchpad_tx
+            .send(frame)
+            .map_err(|_| PunktfunkError::Closed)
+    }
+
     /// User stop: close with [`crate::quic::QUIT_CLOSE_CODE`] so the host skips keep-alive
     /// linger. A plain drop closes with code 0 and the host waits for reconnect.
     pub fn disconnect_quit(&self) {
@@ -2270,27 +2593,54 @@ mod end_reason_tests {
 }
 
 #[cfg(test)]
-mod redial_tests {
-    use super::PunktfunkEndReason;
+mod probe_tests {
+    use super::NativeClient;
+    use crate::quic::endpoint;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    /// Only a lost connection redials, five times, with the waits growing.
+    /// The verdict is the answering endpoint's identity, and the close is sent before it: the
+    /// host sees the connection end while the prober still sits in `verdict`. A port nobody
+    /// answers on reads `None`.
     #[test]
-    fn only_a_lost_session_redials() {
-        let lost = PunktfunkEndReason::Lost;
-        let waits: Vec<u64> = (0..)
-            .map_while(|a| lost.redial_delay(a))
-            .map(|d| d.as_secs())
-            .collect();
-        assert_eq!(waits, [0, 1, 2, 4, 8]);
-        for other in [
-            PunktfunkEndReason::None,
-            PunktfunkEndReason::Local,
-            PunktfunkEndReason::GameExited,
-            PunktfunkEndReason::HostEnded,
-            PunktfunkEndReason::HostError,
-        ] {
-            assert_eq!(other.redial_delay(0), None);
-        }
+    fn the_verdict_names_the_host_and_follows_the_close() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (cert, key) = endpoint::generate_identity().unwrap();
+        let alpns = [crate::quic::v2::registry::ALPN];
+        let (server, _socket) = rt
+            .block_on(async {
+                let addr = "127.0.0.1:0".parse().unwrap();
+                let certs = endpoint::host_certs_minting_mldsa87(&cert, &key).unwrap();
+                endpoint::server_shared(addr, certs, endpoint::DEFAULT_IDLE_TIMEOUT, &alpns)
+            })
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let host_side = rt.spawn(async move {
+            let conn = server.accept().await?.await.ok()?;
+            let closed = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+            Some((server, closed.is_ok()))
+        });
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let prober = std::thread::spawn(move || {
+            NativeClient::probe_identity_then("127.0.0.1", port, Duration::from_secs(2), |id| {
+                seen_tx.send(id).unwrap();
+                // The prober's runtime stands still here: nothing more leaves it.
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            })
+        });
+        let want = endpoint::fingerprint_of_pem(&cert).unwrap();
+        assert_eq!(seen_rx.recv().unwrap(), Some(want));
+        let closed = rt.block_on(host_side).unwrap().map(|(_, closed)| closed);
+        release_tx.send(()).unwrap();
+        prober.join().unwrap();
+        assert_eq!(closed, Some(true), "the host saw the close first");
+
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = gone.local_addr().unwrap().port();
+        drop(gone);
+        let miss = NativeClient::probe_identity("127.0.0.1", port, Duration::from_millis(300));
+        assert_eq!(miss, None);
     }
 }
 
@@ -2305,6 +2655,35 @@ mod expires_in_tests {
         assert_eq!(expires_in_secs(Some(100), 100), 1);
         assert_eq!(expires_in_secs(Some(50), 100), 1);
         assert_eq!(expires_in_secs(Some(u64::MAX), 0), u32::MAX);
+    }
+}
+
+/// Whether the host's touchpad is used, and whether its OS clicks on taps. The player's Invert
+/// scroll direction can't reach the host's own scrolling, so it turns both off.
+fn touchpad_use(features: crate::quic::v2::features::FeatureSet, invert: bool) -> (bool, bool) {
+    use crate::quic::v2::registry::{FEATURE_TOUCHPAD, FEATURE_TOUCHPAD_TAPS};
+    let used = features.has(FEATURE_TOUCHPAD) && !invert;
+    (used, used && features.has(FEATURE_TOUCHPAD_TAPS))
+}
+
+#[cfg(test)]
+mod touchpad_use_tests {
+    use super::touchpad_use;
+    use crate::quic::v2::features::FeatureSet;
+    use crate::quic::v2::registry::{FEATURE_TOUCHPAD, FEATURE_TOUCHPAD_TAPS};
+
+    #[test]
+    fn invert_scroll_turns_the_host_touchpad_off_and_back_on() {
+        let granted = FeatureSet::default()
+            .with(FEATURE_TOUCHPAD)
+            .with(FEATURE_TOUCHPAD_TAPS);
+        assert_eq!(touchpad_use(granted, false), (true, true));
+        assert_eq!(touchpad_use(granted, true), (false, false));
+        assert_eq!(touchpad_use(granted, false), (true, true), "and back");
+        let no_taps = FeatureSet::default().with(FEATURE_TOUCHPAD);
+        assert_eq!(touchpad_use(no_taps, false), (true, false));
+        let taps_alone = FeatureSet::default().with(FEATURE_TOUCHPAD_TAPS);
+        assert_eq!(touchpad_use(taps_alone, false), (false, false));
     }
 }
 
@@ -2376,7 +2755,60 @@ mod host_port_tests {
                 dial_addr("192.168.1.9", 9777).await.unwrap(),
                 at("192.168.1.9:9777")
             );
+            assert_eq!(
+                dial_addr("[fd00::1]", 9777).await.unwrap(),
+                at("[fd00::1]:9777")
+            );
+            assert_eq!(
+                dial_addr("::ffff:192.168.1.9", 9777).await.unwrap(),
+                at("192.168.1.9:9777"),
+                "a v4-mapped literal is its IPv4 host"
+            );
+            let zone = |a: std::net::SocketAddr| match a {
+                std::net::SocketAddr::V6(a) => a.scope_id(),
+                std::net::SocketAddr::V4(_) => 0,
+            };
+            assert_eq!(zone(dial_addr("fe80::1%3", 9777).await.unwrap()), 3);
+            // A named zone goes to the OS resolver, which gives its interface's index.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let lo = if cfg!(target_os = "linux") {
+                    "lo"
+                } else {
+                    "lo0"
+                };
+                let named = dial_addr(&format!("fe80::1%{lo}"), 9777).await.unwrap();
+                assert_ne!(zone(named), 0);
+            }
+            assert!(dial_addr("[fd00::1", 9777).await.is_err());
         });
+    }
+
+    /// A probe reads the certificate of the host answering on IPv6.
+    #[test]
+    fn a_probe_reaches_an_ipv6_host() {
+        use crate::quic::endpoint;
+        let Some(v6) = crate::quic::test_util::loopback_v6("a_probe_reaches_an_ipv6_host") else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (cert, key) = endpoint::generate_identity().unwrap();
+        let idle = std::time::Duration::from_secs(8);
+        let alpns = [crate::quic::v2::registry::ALPN];
+        let (host, _media) = {
+            let _in_rt = rt.enter();
+            let certs = endpoint::host_certs_minting_mldsa87(&cert, &key).unwrap();
+            endpoint::server_shared((v6, 0).into(), certs, idle, &alpns).unwrap()
+        };
+        let port = host.local_addr().unwrap().port();
+        rt.spawn(async move {
+            while let Some(incoming) = host.accept().await {
+                let _ = incoming.await;
+            }
+        });
+        let fp =
+            super::NativeClient::probe_identity("::1", port, std::time::Duration::from_secs(5));
+        assert_eq!(fp, Some(endpoint::fingerprint_of_pem(&cert).unwrap()));
     }
 
     #[test]

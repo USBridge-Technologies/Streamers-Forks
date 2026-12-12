@@ -21,9 +21,9 @@ pub(super) enum Applied {
     Dropped,
 }
 
-/// NVIDIA proprietary still fails `vkCreateSwapchainKHR` after a successful
-/// enumerate — it wants `vkAcquireDrmDisplayEXT`, which SDL's KMSDRM surface
-/// does not. Empty on other backends. `drm_card` is the knob's raw value.
+/// NVIDIA proprietary fails `vkCreateSwapchainKHR` under SDL's KMSDRM surface even after a
+/// successful enumerate; SDL never calls `vkAcquireDrmDisplayEXT`. Empty on other backends.
+/// `drm_card` is the knob's raw value.
 fn kmsdrm_swapchain_hint(drm_card: Option<&str>) -> String {
     let kmsdrm = std::env::var("SDL_VIDEODRIVER").is_ok_and(|v| v.eq_ignore_ascii_case("kmsdrm"));
     if !kmsdrm {
@@ -37,6 +37,20 @@ fn kmsdrm_swapchain_hint(drm_card: Option<&str>) -> String {
          and the driver is Mesa. NVIDIA's proprietary direct-display path is known to fail here \
          even as root with a display Vulkan can enumerate."
     )
+}
+
+/// How many swapchain images to ask for, between the surface's `min` and its `max`
+/// (0 = no limit). `replaces`: a newer present can replace one the compositor has yet to show.
+fn image_count(min: u32, max: u32, replaces: bool) -> u32 {
+    // One spare lets a present go out while the compositor holds its minimum. A replaced
+    // image is the next one free, and a compositor handed it straight back shows that frame
+    // a refresh late: a second spare keeps the acquire off it.
+    let asked = min + 1 + u32::from(replaces);
+    if max > 0 {
+        asked.min(max)
+    } else {
+        asked
+    }
 }
 
 impl Presenter {
@@ -304,10 +318,12 @@ impl Presenter {
         caps: &vk::SurfaceCapabilitiesKHR,
         extent: vk::Extent2D,
     ) -> vk::SwapchainCreateInfoKHR<'static> {
-        let mut min_images = caps.min_image_count + 1;
-        if caps.max_image_count > 0 {
-            min_images = min_images.min(caps.max_image_count);
-        }
+        let fifo = matches!(
+            self.present_mode,
+            vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+        );
+        let replaces = cfg!(target_os = "linux") && !fifo;
+        let min_images = image_count(caps.min_image_count, caps.max_image_count, replaces);
         // Present-id2/present-wait2 are asked for per swapchain, and so are engine stamps.
         let mut flags = vk::SwapchainCreateFlagsKHR::empty();
         if self.glass.id2() {
@@ -478,5 +494,17 @@ impl Presenter {
             }
             r => r,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_count;
+
+    #[test]
+    fn a_replacing_mode_asks_for_a_second_spare_image() {
+        assert_eq!(image_count(3, 0, false), 4);
+        assert_eq!(image_count(3, 0, true), 5);
+        assert_eq!(image_count(3, 4, true), 4);
     }
 }

@@ -1,5 +1,7 @@
 //! The plugin runner off Windows: a `punktfunk-scripting` wrapper found by rung, driven as a
-//! systemd USER unit on Linux. Other Unix hosts resolve the runner but cannot run it.
+//! systemd USER unit on Linux. On macOS it is the app bundle's, which the serving host runs as
+//! its child ([`crate::hostsys::companions`]). Other Unix hosts resolve the runner but cannot
+//! run it.
 //!
 //! On a person's own account the unit is their seat's instance of `punktfunk-scripting-seat@`,
 //! which reads the seat's config dir. The seat's host starts and stops it in their user manager
@@ -64,14 +66,26 @@ pub(super) fn runner_command() -> Result<(std::path::PathBuf, Vec<String>)> {
     let exe = std::env::current_exe().ok();
     let path_var = std::env::var("PATH").ok();
     let home = std::env::var("HOME").ok();
+    #[cfg(target_os = "macos")]
+    let bundle = crate::hostsys::companions::runner_payload();
+    #[cfg(not(target_os = "macos"))]
+    let bundle = None;
     resolve_runner_in(
         std::env::var("PUNKTFUNK_SCRIPTING").ok().as_deref(),
         exe.as_deref().and_then(std::path::Path::parent),
+        bundle,
         path_var.as_deref(),
         home.as_deref().map(std::path::Path::new),
         &|p| p.is_file(),
     )
-    .ok_or_else(|| anyhow::anyhow!("{RUNNER_MISSING}"))
+    .ok_or_else(|| {
+        let missing = if cfg!(target_os = "macos") {
+            RUNNER_MISSING_MACOS
+        } else {
+            RUNNER_MISSING
+        };
+        anyhow::anyhow!("{missing}")
+    })
 }
 
 /// Shared with [`runtime_status`] so CLI and console say the same thing.
@@ -81,14 +95,20 @@ pub(super) const RUNNER_MISSING: &str =
      `services.punktfunk.scripting`). If it is installed somewhere else, point PUNKTFUNK_SCRIPTING \
      at the punktfunk-scripting executable.";
 
-/// Rungs: `PUNKTFUNK_SCRIPTING` → beside the host → `PATH` → `/usr` → `~/.local`.
-/// Injected so tests do not mutate process env (races `getenv` in parallel).
+/// [`RUNNER_MISSING`] on macOS, where the app carries the runner.
+const RUNNER_MISSING_MACOS: &str =
+    "the plugin runner isn't installed — it comes inside Punktfunk Host, so reinstall the app";
+
+/// Rungs: `PUNKTFUNK_SCRIPTING` → beside the host → `bundle`, the macOS app's own pair →
+/// `PATH` → `/usr` → `~/.local`. Injected so tests do not mutate process env (races `getenv`
+/// in parallel).
 ///
 /// `PATH` is the only rung a Nix install can land on: `punktfunk-scripting` is its
 /// own derivation, neither beside the host nor under `/usr`.
 fn resolve_runner_in(
     env: Option<&str>,
     exe_dir: Option<&std::path::Path>,
+    bundle: Option<(std::path::PathBuf, std::path::PathBuf)>,
     path_var: Option<&str>,
     home: Option<&std::path::Path>,
     exists: &dyn Fn(&std::path::Path) -> bool,
@@ -108,6 +128,9 @@ fn resolve_runner_in(
     }
     if let Some(p) = exe_dir.map(|d| d.join(RUNNER_BIN)).filter(|p| exists(p)) {
         return Some((p, Vec::new()));
+    }
+    if let Some(cmd) = bundle.and_then(|(bun, runner)| pair(bun, runner)) {
+        return Some(cmd);
     }
     if let Some(p) = path_var
         .into_iter()
@@ -205,9 +228,9 @@ pub(super) fn disable() -> Result<()> {
     Ok(())
 }
 
-/// Shown while systemd restarts a runner that dies at start, and once it has stopped for good
-/// on a box with no sandbox. "Switched off" would send the operator to a switch that is on.
-#[cfg(target_os = "linux")]
+/// Shown while a runner that dies at start is restarted, and once it has stopped for good on a
+/// box with no sandbox. "Switched off" would send the operator to a switch that is on.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RUNNER_FAILING: &str =
     "The plugin runner isn't running. Troubleshooting → Plugins shows why.";
 
@@ -251,7 +274,56 @@ pub(super) fn runtime_status() -> RuntimeStatus {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The bundle's runner as the serving host supervises it: installed when the app carries it,
+/// enabled until switched off, running while the host's child is.
+#[cfg(target_os = "macos")]
+pub(super) fn runtime_status() -> RuntimeStatus {
+    use crate::hostsys::companions;
+    let installed = companions::runner_installed();
+    let enabled = companions::runner_enabled();
+    let running = companions::runner_running();
+    RuntimeStatus {
+        installed,
+        enabled,
+        running,
+        unit: "punktfunk-scripting",
+        principal: None,
+        detail: if !installed {
+            RUNNER_MISSING_MACOS.into()
+        } else if enabled && !running {
+            RUNNER_FAILING.into()
+        } else {
+            String::new()
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn enable() -> Result<()> {
+    crate::hostsys::companions::set_runner_enabled(true)?;
+    println!("Plugin runner enabled. Punktfunk Host runs it.");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn disable() -> Result<()> {
+    crate::hostsys::companions::set_runner_enabled(false)?;
+    println!("Plugin runner disabled. Punktfunk Host stops it.");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn restart_runtime() -> Result<()> {
+    crate::hostsys::companions::restart_runner()
+}
+
+/// The runner reads `PUNKTFUNK_PLUGIN_SANDBOX` from the environment its host gave it.
+#[cfg(target_os = "macos")]
+pub(super) fn runner_sandbox_off() -> bool {
+    crate::hostsys::companions::sandbox_off()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn runtime_status() -> RuntimeStatus {
     RuntimeStatus {
         installed: false,
@@ -338,9 +410,8 @@ pub(super) fn converge_runner_roots(
     _manifests: &std::collections::BTreeMap<String, manifest::PluginManifest>,
 ) -> Result<bool> {
     let unit = unit();
-    let mut hidden = hidden_roots(home);
+    let hidden = unit_hidden(home);
     let units = if person_switch().is_some() {
-        hidden.push(pf_seats::linux::STATE_DIR.into());
         let runtime = pf_host_config::session::runtime_dir()
             .context("find the runtime dir of the person's user manager")?;
         std::path::PathBuf::from(runtime).join("systemd/user")
@@ -358,6 +429,65 @@ pub(super) fn converge_runner_roots(
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["--no-block", "try-restart", unit])?;
     Ok(true)
+}
+
+/// Restarts the runner when a root its drop-in self-binds exists now but is missing from the
+/// runner's own view: systemd skips a `-` bind whose folder is missing at the unit's start.
+/// Returns the root it restarted for. A runner that isn't up, or a view this host can't read,
+/// restarts nothing. Each late root asks once: one still missing after its restart is a bind
+/// systemd refuses, and asking again would restart the runner every minute.
+#[cfg(target_os = "linux")]
+pub(super) fn restart_for_late_roots(
+    roots: &[access::RunnerRoot],
+    home: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let pid = systemctl_output(&["show", unit(), "-p", "MainPID", "--value"])
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .filter(|pid| *pid != 0);
+    let Some(pid) = pid else {
+        return Ok(None);
+    };
+    let view = std::path::PathBuf::from(format!("/proc/{pid}/root"));
+    let in_view = |p: &std::path::Path| view.join(p.strip_prefix("/").unwrap_or(p)).exists();
+    // The unit always binds its data dir: without it here, this host can't read the view.
+    if !in_view(&pf_paths::config_dir().join(super::RUNNER_DATA_DIR)) {
+        return Ok(None);
+    }
+    static ASKED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let late = late_roots(roots, &unit_hidden(home), |p| p.exists(), in_view);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|p| late.iter().any(|r| &r.path == p));
+    let Some(fresh) = late.iter().find(|r| !asked.contains(&r.path)) else {
+        return Ok(None);
+    };
+    run_systemctl(&["--no-block", "try-restart", unit()])?;
+    asked.push(fresh.path.clone());
+    Ok(Some(fresh.path.clone()))
+}
+
+/// Each root in `roots` the drop-in self-binds that is `on_disk` but not `in_view`.
+#[cfg(any(test, target_os = "linux"))]
+fn late_roots<'a>(
+    roots: &'a [access::RunnerRoot],
+    hidden: &[std::path::PathBuf],
+    on_disk: impl Fn(&std::path::Path) -> bool,
+    in_view: impl Fn(&std::path::Path) -> bool,
+) -> Vec<&'a access::RunnerRoot> {
+    roots
+        .iter()
+        .filter(|r| self_bound(r, hidden) && on_disk(&r.path) && !in_view(&r.path))
+        .collect()
+}
+
+/// What the runner's unit hides beyond its binds: [`hidden_roots`], and the seats' state for a
+/// person's seat runner.
+#[cfg(target_os = "linux")]
+fn unit_hidden(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut hidden = hidden_roots(home);
+    if person_switch().is_some() {
+        hidden.push(pf_seats::linux::STATE_DIR.into());
+    }
+    hidden
 }
 
 /// What `ProtectHome` hides: `/home` and `/root` (not just this `home`), each also as it
@@ -391,10 +521,7 @@ fn render_roots(roots: &[access::RunnerRoot], hidden: &[std::path::PathBuf]) -> 
         let Some(path) = r.path.to_str() else {
             continue;
         };
-        if path
-            .chars()
-            .any(|c| c.is_control() || c == '"' || c == '\'')
-        {
+        if !quotable(path) {
             tracing::warn!(
                 path,
                 cause = "a quote or control character in the name",
@@ -402,7 +529,7 @@ fn render_roots(roots: &[access::RunnerRoot], hidden: &[std::path::PathBuf]) -> 
             );
             continue;
         }
-        let key = match (hidden.iter().any(|h| r.path.starts_with(h)), r.write) {
+        let key = match (hides(hidden, &r.path), r.write) {
             (true, true) => "BindPaths",
             (true, false) => "BindReadOnlyPaths",
             (false, true) => "ReadWritePaths",
@@ -414,6 +541,26 @@ fn render_roots(roots: &[access::RunnerRoot], hidden: &[std::path::PathBuf]) -> 
     out
 }
 
+/// Whether [`render_roots`] can write `path` into the drop-in: no quote, no control character.
+#[cfg(any(test, target_os = "linux"))]
+fn quotable(path: &str) -> bool {
+    !path
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\'')
+}
+
+/// Whether the unit hides `path` unless the drop-in binds it.
+#[cfg(any(test, target_os = "linux"))]
+fn hides(hidden: &[std::path::PathBuf], path: &std::path::Path) -> bool {
+    hidden.iter().any(|h| path.starts_with(h))
+}
+
+/// Whether [`render_roots`] gives `r` a `-` self-bind, which systemd skips while `r` is missing.
+#[cfg(any(test, target_os = "linux"))]
+fn self_bound(r: &access::RunnerRoot, hidden: &[std::path::PathBuf]) -> bool {
+    r.path.to_str().is_some_and(quotable) && hides(hidden, &r.path)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(super) fn converge_runner_roots(
     _roots: &[access::RunnerRoot],
@@ -423,17 +570,17 @@ pub(super) fn converge_runner_roots(
     Ok(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn enable() -> Result<()> {
     bail!("the plugin runner is only available on Linux and Windows hosts")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn disable() -> Result<()> {
     bail!("the plugin runner is only available on Linux and Windows hosts")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn restart_runtime() -> Result<()> {
     bail!("the plugin runner is only available on Linux and Windows hosts")
 }
@@ -459,6 +606,7 @@ mod tests {
             resolve_runner_in(
                 None,
                 Some(beside),
+                None,
                 Some(nix.to_str().unwrap()),
                 None,
                 &exists
@@ -471,6 +619,7 @@ mod tests {
             resolve_runner_in(
                 Some("/nix/store/abc/bin/punktfunk-scripting"),
                 Some(beside),
+                None,
                 Some("/usr/bin"),
                 Some(home),
                 &exists
@@ -479,12 +628,12 @@ mod tests {
         );
         // Override is not existence-checked: a typo fails naming that path.
         assert_eq!(
-            resolve_runner_in(Some("/nope/pf"), Some(beside), None, None, &exists),
+            resolve_runner_in(Some("/nope/pf"), Some(beside), None, None, None, &exists),
             Some(("/nope/pf".into(), Vec::new()))
         );
         // Empty/whitespace is unset, not a path.
         assert_eq!(
-            resolve_runner_in(Some("  "), Some(beside), None, None, &exists),
+            resolve_runner_in(Some("  "), Some(beside), None, None, None, &exists),
             Some((beside.join(RUNNER_BIN), Vec::new()))
         );
         let exists = present(vec![beside.join(RUNNER_BIN), nix.join(RUNNER_BIN)]);
@@ -492,6 +641,7 @@ mod tests {
             resolve_runner_in(
                 None,
                 Some(beside),
+                None,
                 Some(nix.to_str().unwrap()),
                 None,
                 &exists
@@ -504,6 +654,7 @@ mod tests {
             resolve_runner_in(
                 None,
                 Some(Path::new("/nowhere")),
+                None,
                 Some(":/nope:/run/current-system/sw/bin"),
                 None,
                 &exists
@@ -517,6 +668,7 @@ mod tests {
             resolve_runner_in(
                 None,
                 Some(Path::new("/nowhere")),
+                None,
                 Some("/nope"),
                 None,
                 &exists
@@ -530,20 +682,26 @@ mod tests {
             .join("runner-cli.js");
         let exists = present(vec![bun.clone(), cli.clone()]);
         assert_eq!(
-            resolve_runner_in(None, None, None, None, &exists),
+            resolve_runner_in(None, None, None, None, None, &exists),
             Some((bun, vec![cli.to_string_lossy().into_owned()]))
         );
         // Half of that layout is not a rung — do not spawn bun with no script.
         let exists = present(vec![PathBuf::from(PACKAGED_BUN)]);
-        assert_eq!(resolve_runner_in(None, None, None, None, &exists), None);
+        assert_eq!(
+            resolve_runner_in(None, None, None, None, None, &exists),
+            None
+        );
 
         // SteamOS payload is user-scoped; reached only via HOME.
         let exists = present(vec![home.join(".local/bin").join(RUNNER_BIN)]);
         assert_eq!(
-            resolve_runner_in(None, None, None, Some(home), &exists),
+            resolve_runner_in(None, None, None, None, Some(home), &exists),
             Some((home.join(".local/bin").join(RUNNER_BIN), Vec::new()))
         );
-        assert_eq!(resolve_runner_in(None, None, None, None, &exists), None);
+        assert_eq!(
+            resolve_runner_in(None, None, None, None, None, &exists),
+            None
+        );
         let bun = home.join(".local/lib").join(RUNNER_BIN).join("bun");
         let cli = home
             .join(".local/share")
@@ -551,14 +709,30 @@ mod tests {
             .join("runner-cli.js");
         let exists = present(vec![bun.clone(), cli.clone()]);
         assert_eq!(
-            resolve_runner_in(None, None, None, Some(home), &exists),
+            resolve_runner_in(None, None, None, None, Some(home), &exists),
             Some((bun, vec![cli.to_string_lossy().into_owned()]))
         );
 
         let exists = present(vec![]);
         assert_eq!(
-            resolve_runner_in(None, Some(beside), Some("/nope"), Some(home), &exists),
+            resolve_runner_in(None, Some(beside), None, Some("/nope"), Some(home), &exists),
             None
+        );
+
+        // The macOS app's pair comes before PATH, and only whole.
+        let app = Path::new("/Applications/Punktfunk Host.app/Contents");
+        let pair = || Some((app.join("Helpers/bun"), app.join("Resources/runner-cli.js")));
+        let (bun, cli) = pair().unwrap();
+        let exists = present(vec![bun.clone(), cli.clone(), nix.join(RUNNER_BIN)]);
+        let path = Some(nix.to_str().unwrap());
+        assert_eq!(
+            resolve_runner_in(None, Some(beside), pair(), path, None, &exists),
+            Some((bun.clone(), vec![cli.to_string_lossy().into_owned()]))
+        );
+        let exists = present(vec![bun, nix.join(RUNNER_BIN)]);
+        assert_eq!(
+            resolve_runner_in(None, Some(beside), pair(), path, None, &exists),
+            Some((nix.join(RUNNER_BIN), Vec::new()))
         );
     }
 
@@ -613,6 +787,27 @@ mod tests {
             files: false,
             link: false,
         }
+    }
+
+    /// Only a self-bound root that is on disk but missing from the runner's view asks for a
+    /// restart: not one still missing, one already in view, one outside the hidden home, or one
+    /// the drop-in leaves out.
+    #[test]
+    fn a_self_bound_root_made_after_the_runner_started_is_late() {
+        let roots = [
+            root("/h/missing", false),
+            root("/h/seen", false),
+            root("/mnt/elsewhere", false),
+            root("/h/quo\"ted", false),
+            root("/h/made-later", false),
+        ];
+        let hidden = hidden_roots(Path::new("/h"));
+        let on_disk = |p: &Path| !p.ends_with("missing");
+        let in_view = |p: &Path| p.ends_with("seen");
+        let late = late_roots(&roots, &hidden, on_disk, in_view);
+        let late: Vec<&Path> = late.iter().map(|r| r.path.as_path()).collect();
+        assert_eq!(late, [Path::new("/h/made-later")]);
+        assert!(late_roots(&roots[..4], &hidden, on_disk, in_view).is_empty());
     }
 
     /// systemd reads `"-path"`, `:`, `%%` and `\\` back as the paths written here.

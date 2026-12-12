@@ -4,7 +4,7 @@
 //! the slot-RFI policy, the loss-recovery env knobs, and the PyroWave wire
 //! framing.
 //!
-//! Speaks `pf-frame` only, so the IddCx driver can host it through
+//! Speaks `pf-frame` and `pf-driver-proto` only, so the IddCx driver can host it through
 //! `pf-encode-win` without QUIC or GPU inventory. Backend selection stays in
 //! `pf-encode`. Evidence: `design/windows-video-plane-overhaul.md` §2.6.
 
@@ -14,6 +14,8 @@ pub mod knobs;
 pub use codec::*;
 mod au_wake;
 pub use au_wake::{AuWake, DoneWaiter};
+// Spent AU buffers, handed from the send side back to the encoders.
+pub mod au_pool;
 
 // `NVENCSTATUS` → cause for both direct-NVENC backends. Splits the two
 // opposite failures the driver reports as the same `INVALID_VERSION`.
@@ -44,6 +46,8 @@ pub mod parameter_sets;
 pub mod smoke_pattern;
 // How long AMF, QSV and Media Foundation wait for an AU, and how far a reset escalates.
 pub mod stall;
+// The rate budget an AMD firmware may carry unspent, and when to re-initialize for it.
+pub mod unspent;
 // Shared loss-recovery env knobs. Defaults and API clamps stay per-backend.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod policy;

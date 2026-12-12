@@ -22,6 +22,7 @@ mod datagram_task;
 mod handshake;
 mod input_task;
 mod rx_gap;
+mod touchpad_task;
 
 /// What the control task tells the data pump, in arrival order. The pump drains the channel
 /// once per iteration.
@@ -48,8 +49,8 @@ pub(super) type CtlSend = quinn::SendStream;
 pub(super) type CtlRecv = crate::quic::v2::io::FrameReader<quinn::RecvStream>;
 
 /// The client's connection. A datagram carries its kind; this adds and strips it, so every
-/// task keeps sending and reading the datagrams it always did. Everything else is the quinn
-/// connection underneath.
+/// task sends and reads the tag-led payload alone. Everything else is the quinn connection
+/// underneath.
 #[derive(Clone)]
 pub(super) struct ClientConn {
     conn: quinn::Connection,
@@ -79,14 +80,15 @@ impl ClientConn {
         }
     }
 
-    /// The next datagram the session logic reads; a kind it takes nothing from is skipped.
+    /// The payload of the next datagram the session logic reads, sharing quinn's buffer; a kind
+    /// it takes nothing from is skipped.
     pub(super) async fn read_datagram(
         &self,
-    ) -> std::result::Result<Vec<u8>, quinn::ConnectionError> {
+    ) -> std::result::Result<impl std::ops::Deref<Target = [u8]>, quinn::ConnectionError> {
         loop {
             let b = self.conn.read_datagram().await?;
             if let Some(p) = crate::quic::v2::dgram::client_payload(&b) {
-                return Ok(p.to_vec());
+                return Ok(b.slice_ref(p));
             }
         }
     }
@@ -126,6 +128,7 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         input_rx,
         mut mic_rx,
         mut rich_input_rx,
+        touchpad_rx,
         pad_touch_rx,
         ctrl_rx,
         ctrl_tx,
@@ -205,7 +208,7 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         )
         .min(stream_cap_kbps)
     });
-    // ABR encode-threshold unit ([`BitrateController::encode_thresholds`]). Negotiated
+    // ABR encode-threshold unit (`abr::verdict::encode_thresholds`). Negotiated
     // refresh, not the request still sitting in `shared.mode` (60-for-120 must score at 60).
     let refresh_hz = welcome.mode.refresh_hz;
     // Feedback datagrams leave on this connection from any thread that asks.
@@ -302,6 +305,12 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         }
     });
 
+    tokio::spawn(touchpad_task::run(
+        conn.clone(),
+        touchpad_rx,
+        shared.clone(),
+    ));
+
     // ABR encode signal ([`EncodeLatAcc`]): datagram task samples 0xCF; pump drains a window mean.
     let encode_lat = Arc::new(Mutex::new(super::frame_channel::EncodeLatAcc::default()));
     let (events_tx, events) = std::sync::mpsc::channel();
@@ -356,8 +365,8 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
             // Mid-session typed close (access expiry, …) beside the coarse reason, same order.
             // The host's sentence lands before the code: a reader that sees the code must
             // not find the text still missing.
-            if let Some((r, said)) = reject_from_close(&conn) {
-                if !said.is_empty() {
+            if let Some((r, said)) = reject_from_close(&conn).await {
+                if !said.reason.is_empty() || !said.reason_id.is_empty() {
                     let _ = shared.end_reject_said.set(said);
                 }
                 shared
@@ -378,6 +387,8 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         encode_lat,
         bitrate_kbps,
         resolved_bitrate_kbps,
+        abr_max_mbps: params.abr_max_mbps,
+        abr_probe_kbps: params.abr_probe_kbps,
         negotiated_codec,
         bit_depth,
         chroma_format,

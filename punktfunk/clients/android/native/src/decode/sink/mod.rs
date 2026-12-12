@@ -47,12 +47,12 @@ pub(super) trait Sink {
     /// The sink paces against the vsync clock (every sink but the SurfaceView arrival path).
     fn needs_clock(&self) -> bool;
 
-    /// Route one pass's decoded outputs, in pts order. `shows` folds each through core's freeze
-    /// and must see every output, even one newest-wins discards.
+    /// Route one pass's decoded outputs, in pts order, draining `ready`. `shows` folds each
+    /// through core's freeze and must see every output, even one newest-wins discards.
     fn on_outputs(
         &mut self,
         ctx: &Ctx,
-        ready: Vec<OutputReady>,
+        ready: &mut Vec<OutputReady>,
         shows: &mut dyn FnMut(u64) -> bool,
     ) -> Routed;
 
@@ -117,7 +117,7 @@ pub(super) fn cushion_tail() -> bool {
 pub(super) fn select(
     asc: Option<AscSink>,
     opts: &DecodeOptions,
-    refresh_hz: u32,
+    source_mhz: u32,
     window: &NativeWindow,
     color: &ColorInfo,
 ) -> Box<dyn Sink> {
@@ -136,12 +136,20 @@ pub(super) fn select(
             PresentPriority::Smooth { buffer } => format!("smoothness, buffer {buffer}"),
         }
     );
+    // Where a release is aimed on the callback grid, the display's stated latch lead is the
+    // submit margin: the first refresh SurfaceFlinger can still make is that far off.
+    let seed_ns = match opts.panel_hz {
+        hz if hz > 0 => 1_000_000_000 / i64::from(hz),
+        _ => crate::present::FALLBACK_PERIOD_NS,
+    };
+    let grid_lead_ns = super::vsync::aims_on_grid().then(|| opts.grid.lead_on(seed_ns));
     Box::new(SurfaceViewSink::timeline(
         window,
         color,
         priority,
-        refresh_hz,
+        source_mhz,
         opts.panel_hz,
+        grid_lead_ns,
     ))
 }
 

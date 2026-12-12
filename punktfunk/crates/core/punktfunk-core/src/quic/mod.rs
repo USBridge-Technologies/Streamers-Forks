@@ -21,6 +21,9 @@ mod datagram;
 mod handshake;
 mod pairing;
 mod pen;
+/// The C surface is `punktfunk-ffi`'s own touchpad types, not these.
+/// cbindgen:ignore
+mod touchpad;
 mod wire;
 
 /// The `punktfunk/2` codecs (ALPN `pkf2`). Ungated like the v1 vocabulary: the browser speaks it too.
@@ -56,13 +59,14 @@ pub use datagram::*;
 pub use handshake::*;
 pub use pairing::*;
 pub use pen::*;
+pub use touchpad::*;
 
 // Close codes + [`RejectReason`] live in `crate::reject` (ungated: the error enum
 // names them even without `quic`) and re-export here next to QUIT/APP_EXITED.
 pub use crate::reject::*;
 
 // `quic` as well as `test`: this hands out `quinn` endpoints, and `endpoint` above is
-// feature-gated. Gated on `test` alone it broke `cargo test -p punktfunk-core`, which
-// resolves default features and has no quinn.
+// feature-gated. Gated on `test` alone, `cargo test -p punktfunk-core` would not build:
+// it resolves default features, which have no quinn.
 #[cfg(all(test, feature = "quic"))]
 pub(crate) mod test_util;

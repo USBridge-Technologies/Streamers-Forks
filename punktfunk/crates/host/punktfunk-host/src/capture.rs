@@ -8,7 +8,7 @@
 use anyhow::Result;
 
 pub use pf_frame::{CapturedFrame, OutputFormat};
-// Named only by the GameStream media path and the Linux pyrowave plumbing below.
+// Named only by the GameStream media path and the Linux modifier plumbing below.
 // Off both, a native-only Windows build would trip -D warnings.
 #[cfg(any(target_os = "linux", feature = "gamestream"))]
 pub use pf_frame::PixelFormat;
@@ -46,6 +46,35 @@ fn encoder_modifiers(
             })
             .collect()
     })
+}
+
+/// Ask the box's fused-convert verdict and packed-RGB modifiers on a helper thread, so a first
+/// session's probe runs while its display comes up. The session's own ask waits on that probe's
+/// lock instead of starting a second. Once per process, and only where [`zero_copy_policy`]
+/// would probe: direct-SDK NVENC off the VA plane (`hdr_cuda_ok`) with the raw lane on.
+#[cfg(target_os = "linux")]
+pub(crate) fn prewarm_fused_convert(encoder: &std::sync::Arc<crate::encode::Resolved>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !encoder.hdr_cuda_ok()
+        || !pf_zerocopy::nvenc_raw_enabled()
+        || STARTED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let encoder = encoder.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pf-fused-probe".into())
+        .spawn(move || {
+            if encoder.nvenc_raw_dmabuf_ok() {
+                for fourcc in [pf_zerocopy::drm::XR24, pf_zerocopy::drm::AR24] {
+                    pf_zerocopy::fused_convert_modifiers(fourcc);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "fused convert probe thread did not start");
+    }
 }
 
 /// Encode route and per-fourcc import verdicts for one Linux capture session, read off the
@@ -88,6 +117,7 @@ fn zero_copy_policy(
         nvenc_raw_dmabuf: encoder.nvenc_raw_dmabuf_ok(),
         gamescope_tiled: false,
         encoder_modifiers,
+        planar_modifiers: None,
     }
 }
 
@@ -134,23 +164,26 @@ pub fn open_portal_monitor(
 /// implementation so the facade takes two arguments. `codec` and `encoder` are the session's
 /// codec and encode resolution — Linux reads them for the zero-copy policy and the gamescope
 /// tiled offer, other platforms ignore them; `encoder` is owned because the direct-capture
-/// policy runs lazily. `kwin`/`gamescope` carry PipeWire producer contracts node ids and
+/// policy runs lazily. `producer` (Linux) carries the PipeWire producer contract node ids and
 /// remote fds cannot reveal. `stream_hz` is the wire rate, which a display created at a
 /// multiple of it cannot tell the capture. `screen` is the session's screen the output shows,
 /// `0` the first: absolute input for it aims at this head. `gamescope_cursor` reads the
 /// pointer from the output's nested Xwaylands (Linux; ignored elsewhere). `mirrored` is a
 /// session that streams a host monitor, whose capture worker encodes for it (Windows).
+/// `framing` is the encoder's: a macOS mirror's stream scales the head to its fitted size.
 pub(crate) struct VirtualCaptureRequest {
     pub output: OutputFormat,
     pub codec: Option<crate::encode::Codec>,
     pub encoder: std::sync::Arc<crate::encode::Resolved>,
     pub capture: crate::session_plan::CaptureBackend,
-    pub kwin: bool,
-    pub gamescope: bool,
+    #[cfg(target_os = "linux")]
+    pub producer: pf_capture::Producer,
     pub stream_hz: u32,
     pub screen: u8,
     pub gamescope_cursor: bool,
     pub mirrored: bool,
+    #[cfg(target_os = "macos")]
+    pub framing: Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))>,
 }
 
 /// A live output's metadata without its keepalive: what [`capture_virtual_output`] needs to
@@ -160,6 +193,7 @@ pub(crate) struct VirtualCaptureRequest {
 pub(crate) struct OutputLease {
     node_id: u32,
     preferred_mode: Option<(u32, u32, u32)>,
+    refresh_mhz: Option<u32>,
     ownership: pf_vdisplay::DisplayOwnership,
     pool_gen: Option<u64>,
     output_name: Option<String>,
@@ -170,11 +204,14 @@ pub(crate) struct OutputLease {
 
 #[cfg(target_os = "linux")]
 impl OutputLease {
-    /// `None` on the portal path: its remote fd cannot be re-derived from the metadata.
+    /// `None` on the portal path, live or deferred: a portal's fd cannot be re-derived from the
+    /// metadata.
     pub(crate) fn of(vout: &crate::vdisplay::VirtualOutput) -> Option<OutputLease> {
-        vout.remote_fd.is_none().then(|| OutputLease {
+        let portal = vout.remote_fd.is_some() || vout.deferred_cast.is_some();
+        (!portal).then(|| OutputLease {
             node_id: vout.node_id,
             preferred_mode: vout.preferred_mode,
+            refresh_mhz: vout.refresh_mhz,
             ownership: vout.ownership,
             pool_gen: vout.pool_gen,
             output_name: vout.output_name.clone(),
@@ -196,6 +233,7 @@ impl OutputLease {
             node_id: self.node_id,
             remote_fd: None,
             preferred_mode: self.preferred_mode,
+            refresh_mhz: self.refresh_mhz,
             keepalive,
             ownership: self.ownership,
             reused_gen: None,
@@ -205,14 +243,16 @@ impl OutputLease {
             input_output: self.input_output,
             seat: self.seat,
             pid: self.pid,
+            deferred_cast: None,
         }
     }
 }
 
 /// Capturer from an already-created [`crate::vdisplay::VirtualOutput`], which it owns. A
 /// named output is offered to direct capture first; `pf_capture::open_virtual_output` picks.
-/// Direct capture probes its consumer; PipeWire probes only level-21 gamescope and
-/// non-gamescope PyroWave. Ordinary KWin, Mutter, and older gamescope keep their LINEAR offer.
+/// Direct capture probes its consumer. On raw-dmabuf passthrough, PipeWire offers the
+/// encoder-proved tiled modifiers to level-21 gamescope, to any other producer's VAAPI encode,
+/// and to non-gamescope PyroWave; older gamescope keeps its LINEAR offer.
 /// The YUV it asks for or converts takes the session's range.
 #[cfg(target_os = "linux")]
 pub fn capture_virtual_output(
@@ -224,8 +264,7 @@ pub fn capture_virtual_output(
         codec,
         encoder,
         capture: _capture,
-        kwin,
-        gamescope,
+        producer,
         stream_hz,
         screen,
         gamescope_cursor,
@@ -244,7 +283,9 @@ pub fn capture_virtual_output(
     // The encoder modifier probe keys on bit depth: HDR and 10-bit SDR both ride
     // the packed 10-bit fourccs.
     let bit_depth = if want.hdr || want.ten_bit_sdr { 10 } else { 8 };
+    let gamescope = producer == pf_capture::Producer::Gamescope;
     let gamescope_tiled = gamescope && pf_vdisplay::gamescope_tiled_capture(None);
+    let planar_tiled = gamescope && pf_vdisplay::gamescope_tiled_planar_capture(None);
     // NVENC copies a producer's planar frame; an older gamescope composites it through system
     // RAM, which costs more than the conversion it saves. VAAPI keeps its own rule.
     let nv12_native = want.nv12_native
@@ -280,18 +321,21 @@ pub fn capture_virtual_output(
                 )
             }),
         });
+    // A compositor that sends a new cast's first frame only once the output renders is asked
+    // to render it while that frame is late.
+    let asks = pf_vdisplay::renders_on_request();
+    let render_request = vout.output_name.clone().filter(|_| asks).map(|name| {
+        Box::new(move || {
+            if let Err(e) = pf_vdisplay::request_render(&name) {
+                tracing::debug!(output = %name, error = %format!("{e:#}"), "render not requested");
+            }
+        }) as Box<dyn Fn() + Send>
+    });
     let seat = vout.seat.clone();
     let gamescope_cursor = gamescope_cursor.then(|| {
         std::sync::Arc::new(move || pf_vdisplay::gamescope_xwayland_cursor_targets(seat.as_deref()))
             as pf_capture::GamescopeCursorTargets
     });
-    let producer = if kwin {
-        pf_capture::Producer::Kwin
-    } else if gamescope {
-        pf_capture::Producer::Gamescope
-    } else {
-        pf_capture::Producer::Other
-    };
     pf_capture::open_virtual_output(
         vout.remote_fd,
         vout.node_id,
@@ -309,21 +353,33 @@ pub fn capture_virtual_output(
             stream_hz,
             gamescope_cursor,
             direct,
+            render_request,
+            deferred_cast: vout.deferred_cast,
             // gamescope has one stream for every session on its screen.
             share: gamescope && crate::vdisplay::policy::prefs().get().any_join(),
             ..Default::default()
         },
         // No route here. A wrong "foreign" only keeps the LINEAR offer.
-        move || pf_capture::ZeroCopyPolicy {
-            gamescope_tiled,
-            ..zero_copy_policy(
-                &encoder,
-                pyrowave,
-                nv12_native,
-                modifier_codec,
-                bit_depth,
-                hdr,
-            )
+        move || {
+            // What the encoder reads a producer's NV12/P010 from. An older gamescope lists
+            // LINEAR alone, so its offer keeps what is LINEAR.
+            let planar = codec.filter(|_| nv12_native).map(|codec| {
+                let mut offer = encoder.planar_capture_modifiers(codec, bit_depth, hdr);
+                offer.retain(|&m| m == 0 || planar_tiled);
+                offer
+            });
+            pf_capture::ZeroCopyPolicy {
+                gamescope_tiled,
+                planar_modifiers: planar,
+                ..zero_copy_policy(
+                    &encoder,
+                    pyrowave,
+                    nv12_native,
+                    modifier_codec,
+                    bit_depth,
+                    hdr,
+                )
+            }
         },
     )
 }
@@ -337,11 +393,14 @@ pub fn capture_virtual_output(
 /// Linux — it depends on the resolved compositor and the installed gamescope.
 ///
 /// Windows: IDD-push enables advanced colour, so the platform answer.
-/// Linux + gamescope: host knob, `packaging/gamescope` 10-bit BT.2020/PQ, a
-/// spawned (not attached-foreign) sub-mode, and no earlier virtual-output HDR
-/// downgrade latched. Hyprland and wlroots: direct capture of a head lit in
-/// BT.2020 PQ ([`direct_capture_hdr`], which asks `encoder`). Anything else on Linux is 8-bit;
-/// GNOME 50+ portal HDR is the GameStream plane (`gamestream::launch_hdr_capable`).
+/// macOS: the capture composes PQ from any display, so the display decides: a virtual one
+/// must take an HDR mode, a mirrored one is captured as it stands.
+/// The compositor's row says where the answer comes from. On Linux, our own build (gamescope):
+/// host knob, `packaging/gamescope` 10-bit BT.2020/PQ, a spawned (not attached-foreign)
+/// sub-mode, and no earlier virtual-output HDR downgrade latched. Direct capture (Hyprland,
+/// wlroots): a head lit in BT.2020 PQ ([`direct_capture_hdr`], which asks `encoder`). Anything
+/// else on Linux is 8-bit; GNOME 50+ portal HDR is the GameStream plane
+/// (`gamestream::launch_hdr_capable`).
 pub fn capturer_supports_hdr_for(
     compositor: Option<crate::vdisplay::Compositor>,
     gamescope_route: Option<&crate::vdisplay::GamescopeRoute>,
@@ -349,27 +408,30 @@ pub fn capturer_supports_hdr_for(
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use crate::vdisplay::Compositor;
         match compositor {
-            Some(Compositor::Gamescope) => {
+            Some(c) if c.hdr().is_own_build() => {
                 return pf_host_config::config().gamescope_hdr
                     && pf_vdisplay::gamescope_hdr_available(gamescope_route)
                     && !pf_capture::hdr_capture_failed(pf_capture::HdrSource::VirtualOutput);
             }
-            Some(c @ (Compositor::Hyprland | Compositor::Wlroots)) => {
+            Some(c) if c.hdr().captured_directly() => {
                 return direct_capture_hdr(encoder, c);
             }
             _ => {}
         }
     }
     let _ = (compositor, gamescope_route, encoder);
+    #[cfg(target_os = "macos")]
+    if !pf_vdisplay::hdr_displays() {
+        return false;
+    }
     pf_capture::capturer_supports_hdr()
 }
 
 /// Direct capture's HDR answer. A pinned head must already be lit in BT.2020 PQ (its
-/// `wp_color_management_v1` description); a Hyprland headless output is created in HDR
-/// by its backend. Needs an encoder that reads packed 10-bit RGB off a dmabuf, and no
-/// virtual-output latch from a rule or offer that did not take.
+/// `wp_color_management_v1` description); a headless output is in HDR where the row says
+/// its backend makes it so (Hyprland). Needs an encoder that reads packed 10-bit RGB off a
+/// dmabuf, and no virtual-output latch from a rule or offer that did not take.
 ///
 /// The compositor must advertise the globals an HDR capture binds: the portal a failed
 /// open falls back to is SDR, and the client already renders by the Welcome's colour.
@@ -390,22 +452,21 @@ fn direct_capture_hdr(
     }
     match pf_vdisplay::capture_monitor() {
         Some(head) => pf_capture::output_hdr(&head) == Some(true),
-        None => compositor == crate::vdisplay::Compositor::Hyprland,
+        None => compositor.hdr().headless_in_pq(),
     }
 }
 
-/// Does the source composite 10-bit SDR itself? Our gamescope from `+pfhdr26`, which offers
-/// its 10-bit formats under BT.709, and Windows composing the virtual display in SDR wide
-/// colour (FP16). Such a session needs no widening opt-in.
+/// Does the source composite 10-bit SDR itself? As the row says: our own gamescope build from
+/// `+pfhdr26`, which offers its 10-bit formats under BT.709, and a capturer that composes it,
+/// Windows composing the virtual display in SDR wide colour (FP16). Such a session needs no
+/// widening opt-in.
 pub fn capturer_delivers_sdr10_for(
     compositor: Option<crate::vdisplay::Compositor>,
     gamescope_route: Option<&crate::vdisplay::GamescopeRoute>,
 ) -> bool {
     match compositor {
-        Some(crate::vdisplay::Compositor::Gamescope) => {
-            pf_vdisplay::gamescope_sdr10_capture(gamescope_route)
-        }
-        Some(crate::vdisplay::Compositor::Windows) => pf_capture::capturer_delivers_sdr10(),
+        Some(c) if c.hdr().is_own_build() => pf_vdisplay::gamescope_sdr10_capture(gamescope_route),
+        Some(c) if c.hdr().sdr10_from_capturer() => pf_capture::capturer_delivers_sdr10(),
         _ => false,
     }
 }
@@ -414,7 +475,113 @@ pub fn capturer_delivers_sdr10_for(
 #[cfg(target_os = "windows")]
 pub(crate) use crate::windows::idd::{capture_virtual_output, open_driver_encoder};
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS: ScreenCaptureKit on the display the output stands for: a virtual display at its own
+/// mode, unscaled, or a mirrored head scaled by the stream to the encoder's fitted size
+/// ([`capture_size`]). Absolute input for screen `screen` aims at that display. The client
+/// draws the pointer only when the session forwards it.
+#[cfg(target_os = "macos")]
+pub fn capture_virtual_output(
+    vout: crate::vdisplay::VirtualOutput,
+    request: VirtualCaptureRequest,
+) -> Result<Box<dyn Capturer>> {
+    use anyhow::Context as _;
+    let VirtualCaptureRequest {
+        output,
+        // Encode resolution is other platforms' concern.
+        codec: _codec,
+        encoder: _encoder,
+        capture: _capture,
+        stream_hz,
+        screen,
+        gamescope_cursor: _gamescope_cursor,
+        mirrored,
+        framing,
+    } = request;
+    let display_id = vout
+        .cg_display
+        .context("the output names no display to capture")?;
+    let (w, h, _) = vout.preferred_mode.context("the display reports no mode")?;
+    let (width, height) = capture_size(mirrored, framing, (w, h));
+    if screen == 0 {
+        crate::inject::set_stream_display(Some(display_id));
+    } else {
+        crate::inject::set_screen_display(screen, Some(display_id));
+    }
+    pf_capture::open_display(pf_capture::DisplayCaptureOpts {
+        display_id,
+        width,
+        height,
+        stream_hz,
+        metadata_cursor: output.hw_cursor,
+        output,
+        keepalive: vout.keepalive,
+    })
+}
+
+/// The size a macOS stream delivers for a display whose own mode is `mode`: a mirrored head
+/// fitted whole to the encoder's view, so the encoder takes it unscaled; anything else, a
+/// virtual display among them, at the mode. Scaling here costs nothing on the encode path.
+#[cfg(any(target_os = "macos", test))]
+fn capture_size(
+    mirrored: bool,
+    framing: Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))>,
+    mode: (u32, u32),
+) -> (u32, u32) {
+    use punktfunk_core::video_fit::{Reframe, VideoFit};
+    match framing {
+        Some((VideoFit::Fit, view)) if mirrored => Reframe::plan(VideoFit::Fit, mode, view).out,
+        _ => mode,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_size;
+    use punktfunk_core::video_fit::{Reframe, VideoFit};
+
+    /// A mirror of a 1080p head is captured at the picture the encoder sends, the head whole
+    /// and unstretched, so the encoder frames nothing more; a view wider or taller than the
+    /// head leaves it at its own size for the client's bars.
+    #[test]
+    fn a_mirror_is_captured_at_the_encoders_size() {
+        let head = (1920, 1080);
+        for (view, want) in [
+            ((1280, 720), (1280, 720)),
+            ((960, 540), (960, 540)),
+            ((1440, 1080), (1440, 810)),
+            ((1920, 1200), (1920, 1080)),
+        ] {
+            let got = capture_size(true, Some((VideoFit::Fit, view)), head);
+            assert_eq!(got, want, "view {view:?}");
+            assert_eq!(
+                got.0 * head.1,
+                got.1 * head.0,
+                "{got:?} keeps the head's shape"
+            );
+            let framed = Reframe::plan(VideoFit::Fit, got, view);
+            assert!(
+                framed.is_full(),
+                "{view:?}: the encoder scales nothing more"
+            );
+        }
+        let wide = capture_size(true, Some((VideoFit::Fit, (1920, 1080))), (5120, 1440));
+        assert_eq!(wide, (1920, 540));
+    }
+
+    /// A virtual display, and a framing the stream can't take, open at the display's mode.
+    #[test]
+    fn a_virtual_display_opens_at_its_mode() {
+        let mode = (2560, 1440);
+        for framing in [None, Some((VideoFit::Fit, (1280, 720)))] {
+            assert_eq!(capture_size(false, framing, mode), mode);
+        }
+        let crop = Some((VideoFit::Crop, (1280, 720)));
+        assert_eq!(capture_size(true, crop, mode), mode);
+        assert_eq!(capture_size(true, None, mode), mode);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn capture_virtual_output(
     _vout: crate::vdisplay::VirtualOutput,
     request: VirtualCaptureRequest,
@@ -424,8 +591,6 @@ pub fn capture_virtual_output(
         codec: _codec,
         encoder: _encoder,
         capture: _capture,
-        kwin: _kwin,
-        gamescope: _gamescope,
         stream_hz: _stream_hz,
         screen: _screen,
         gamescope_cursor: _gamescope_cursor,

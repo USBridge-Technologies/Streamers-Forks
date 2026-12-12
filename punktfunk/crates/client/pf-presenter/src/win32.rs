@@ -11,11 +11,12 @@
 //! pin, so they are left alone.
 //!
 //! [`window_monitor`] names the monitor the window is on, the key the HDR volume
-//! lookup matches DXGI outputs against.
+//! lookup matches DXGI outputs against. [`window_edid`] reads that monitor's EDID and
+//! [`window_refresh_mhz`] its exact rate; [`display_edid`] reads any display's EDID.
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, HWND, LPARAM, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
@@ -60,6 +61,189 @@ pub(crate) fn window_monitor(window: &sdl3::video::Window) -> Option<isize> {
     // SAFETY: `hwnd` is SDL's live handle; the call only reads it and returns a monitor handle.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     (!monitor.is_null()).then_some(monitor as isize)
+}
+
+/// The exact rate of the monitor the window is on, in millihertz, off its active display
+/// path. SDL reads whole hertz here and guesses the fraction, so 59.80 Hz reads 59.94.
+/// `None` when Windows names no path for the monitor.
+pub(crate) fn window_refresh_mhz(window: &sdl3::video::Window) -> Option<u32> {
+    let rate = window_path(window)?.targetInfo.refreshRate;
+    let den = u64::from(rate.Denominator);
+    (den > 0).then(|| ((u64::from(rate.Numerator) * 1000 + den / 2) / den) as u32)
+}
+
+/// The EDID of the monitor the window is on: [`monitor_edid`].
+pub(crate) fn window_edid(window: &sdl3::video::Window) -> Option<Vec<u8>> {
+    // SAFETY: `hwnd` is SDL's live handle; the call only reads it and returns a monitor handle.
+    monitor_edid(unsafe { MonitorFromWindow(window_hwnd(window)?, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The EDID of the monitor that shows SDL display `display`: [`monitor_edid`].
+pub(crate) fn display_edid(display: &sdl3::video::Display) -> Option<Vec<u8>> {
+    // SAFETY: the SDL property lookups only read the display's property set.
+    let monitor = unsafe {
+        sdl3::sys::properties::SDL_GetPointerProperty(
+            sdl3::sys::video::SDL_GetDisplayProperties(display.to_ll()),
+            sdl3::sys::video::SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER,
+            std::ptr::null_mut(),
+        )
+    } as HMONITOR;
+    monitor_edid((!monitor.is_null()).then_some(monitor)?)
+}
+
+/// The EDID of `monitor`, as the registry holds it beside the monitor's device. `None` when
+/// Windows names no path or monitor device, or stores no EDID.
+fn monitor_edid(monitor: HMONITOR) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiOpenDevRegKey, SetupDiOpenDeviceInterfaceW, DICS_FLAG_GLOBAL, DIREG_DEV,
+        SP_DEVICE_INTERFACE_DATA, SP_DEVINFO_DATA,
+    };
+    use windows_sys::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, KEY_READ};
+    let path = monitor_path(monitor)?;
+    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    target.header.adapterId = path.targetInfo.adapterId;
+    target.header.id = path.targetInfo.id;
+    // SAFETY: the header states the packet's own type and size, and `target` outlives the call.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
+        return None;
+    }
+    let mut iface = SP_DEVICE_INTERFACE_DATA {
+        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+        ..Default::default()
+    };
+    let mut dev = SP_DEVINFO_DATA {
+        cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the set starts empty and is destroyed on every path. `monitorDevicePath` is a
+    // NUL-terminated array the call only reads; `iface` and `dev` are locals whose `cbSize`
+    // names their own size, so the set's one device is the monitor the path opened.
+    let key = unsafe {
+        let set = SetupDiCreateDeviceInfoList(std::ptr::null(), std::ptr::null_mut());
+        if set == INVALID_HANDLE_VALUE as isize {
+            return None;
+        }
+        let opened =
+            SetupDiOpenDeviceInterfaceW(set, target.monitorDevicePath.as_ptr(), 0, &mut iface) != 0
+                && SetupDiEnumDeviceInfo(set, 0, &mut dev) != 0;
+        let key = if opened {
+            SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ)
+        } else {
+            INVALID_HANDLE_VALUE
+        };
+        SetupDiDestroyDeviceInfoList(set);
+        key
+    };
+    if key == INVALID_HANDLE_VALUE || key.is_null() {
+        return None;
+    }
+    let value = w!("EDID");
+    let mut len = 0u32;
+    let mut edid = Vec::new();
+    // SAFETY: `key` is open until the close below. The first call only writes the size into
+    // `len`; the second writes at most `len` bytes into `edid`, which holds that many.
+    let rc = unsafe {
+        let mut rc = RegQueryValueExW(
+            key,
+            value,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if rc == 0 {
+            edid.resize(len as usize, 0);
+            rc = RegQueryValueExW(
+                key,
+                value,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                edid.as_mut_ptr(),
+                &mut len,
+            );
+        }
+        RegCloseKey(key);
+        rc
+    };
+    edid.truncate(len as usize);
+    (rc == 0).then_some(edid)
+}
+
+/// The active display path whose source is the monitor the window is on: [`monitor_path`].
+fn window_path(
+    window: &sdl3::video::Window,
+) -> Option<windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO> {
+    // SAFETY: `hwnd` is SDL's live handle; the call only reads it and returns a monitor handle.
+    monitor_path(unsafe { MonitorFromWindow(window_hwnd(window)?, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The active display path whose source is `monitor`. `None` when Windows names none.
+fn monitor_path(
+    monitor: HMONITOR,
+) -> Option<windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO> {
+    use windows_sys::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITORINFOEXW};
+    // SAFETY: MONITORINFOEXW is integers and a name array; all-zero is a valid value.
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `monitor` is a handle Windows gave out; a stale one fails the call. `info` is a
+    // local whose `cbSize` names the EX form, which starts with the MONITORINFO the call is
+    // typed for.
+    let named = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+    if named == 0 {
+        return None;
+    }
+    let (mut np, mut nm) = (0u32, 0u32);
+    // SAFETY: both counts are live locals the call fills.
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) } != 0
+        || np == 0
+    {
+        return None;
+    }
+    // SAFETY: both records are integers and unions of integers; all-zero is a valid value.
+    let (path, mode): (DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_MODE_INFO) =
+        unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    let mut paths = vec![path; np as usize];
+    let mut modes = vec![mode; nm as usize];
+    // SAFETY: each array holds the count passed beside it, and the call writes no more. The
+    // topology id is only written under `QDC_DATABASE_CURRENT`, so null is allowed here.
+    let rc = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    paths.truncate(np as usize);
+    paths.into_iter().find(|p| {
+        // SAFETY: the request packet is integers and a name array; all-zero is a valid value.
+        let mut name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
+        name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        name.header.adapterId = p.sourceInfo.adapterId;
+        name.header.id = p.sourceInfo.id;
+        // SAFETY: the header states the packet's own type and size, and `name` outlives the call.
+        let found = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0;
+        found && name.viewGdiDeviceName == info.szDevice
+    })
 }
 
 /// Resource ordinal 1 onto this HWND. No-op when the exe embeds no icon.

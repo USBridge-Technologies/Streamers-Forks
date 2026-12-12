@@ -15,9 +15,9 @@
 # the table. `PROVEN_BUCKET_WINDOWS` is in it and expected green: see
 # `KNOWN_GREEN`. `PROBE_AFTERMATH_WINDOWS` is mutated to 0 rather than to
 # another count: its budget binds only for a client that never gets its
-# picture back, and no scenario models one. `SHARD_WIRE_OVERHEAD` is the
-# packet header's size and `NO_SHARE_KBPS` a wire value, not decisions, so
-# neither is in the table.
+# picture back, and no scenario models one. `SHARD_WIRE_OVERHEAD` prices the
+# per-shard wire overhead and `NO_SHARE_KBPS` is a wire value, not decisions,
+# so neither is in the table.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
@@ -31,7 +31,7 @@ restore() { cp -R "$BACKUP/." "$DIR/"; }
 trap 'restore; rm -rf "$BACKUP"' EXIT INT TERM
 
 # Constants whose mutation the simulator cannot see, with the reason.
-# `proven_cur_kbps` is refreshed from the deciding window before the climb
+# `Proven::cur_kbps` is refreshed from the deciding window before the climb
 # gate reads it, and the utilisation gate guarantees that refreshed value
 # already licenses a step, so the bucket period only changes a step's size
 # in a window that is clean enough to climb and delivering less than the
@@ -63,6 +63,7 @@ DECODE_SEVERE_US|const DECODE_SEVERE_US: i64 = 45_000;|const DECODE_SEVERE_US: i
 DECODE_HOLD_PCT|const DECODE_HOLD_PCT: i64 = 80;|const DECODE_HOLD_PCT: i64 = 99;
 DECODE_RETREAT_PCT|const DECODE_RETREAT_PCT: i64 = 90;|const DECODE_RETREAT_PCT: i64 = 45;
 DECODE_WARMUP_WINDOWS|const DECODE_WARMUP_WINDOWS: u32 = 4;|const DECODE_WARMUP_WINDOWS: u32 = 0;
+PIPELINE_WINDOWS|const PIPELINE_WINDOWS: u32 = 4;|const PIPELINE_WINDOWS: u32 = 40;
 ANSWER_PCT|const ANSWER_PCT: i64 = 5;|const ANSWER_PCT: i64 = 50;
 RETREAT_DIV|const RETREAT_DIV: u32 = 8;|const RETREAT_DIV: u32 = 3;
 VERDICT_WINDOWS|const VERDICT_WINDOWS: u32 = 2;|const VERDICT_WINDOWS: u32 = 4;

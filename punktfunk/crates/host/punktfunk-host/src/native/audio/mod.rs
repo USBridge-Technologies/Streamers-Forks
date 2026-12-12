@@ -6,8 +6,9 @@
 //! client that passes it through to a receiver.
 //!
 //! The plane is chosen once at handshake and never switches: the client's output device is
-//! open at a fixed rate. [`native_encoder`] and [`audio_thread`] compile on linux/windows
-//! (libopus + a real capturer); other targets get the stub so a dev build streams video-only.
+//! open at a fixed rate. [`native_encoder`] and [`audio_thread`] build on every target (libopus
+//! is vendored); off Linux and Windows `pf_audio` has no capturer, so a dev build streams
+//! video only.
 //! Unlike GameStream this path has no FEC, so it uses constrained VBR rather than hard CBR —
 //! see [`native_encoder`].
 
@@ -112,6 +113,12 @@ const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// re-anchors. Chasing an old schedule after a stall would send a burst — the exact thing
 /// pacing exists to prevent — so past this point the debt is forgiven, not repaid.
 const PACE_REANCHOR: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long a stretch of capture with no hole in it times the capture clock. Arrival jitter at
+/// its two ends moves one estimate by jitter / window, and the next window takes it back.
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// How far a slot may stray from one nominal frame to follow the capture clock. Real clocks sit
+/// within ±100 ppm; past this the rate is wrong, and the hole and bonus rules carry it.
+const RATE_FOLLOW_PPM: u128 = 500;
 
 /// What the wire does in the slot [`Pacer::release`] was asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,17 +140,23 @@ struct Release {
     reanchored: bool,
 }
 
-/// The wall-clock send schedule. A capture quantum is not a frame: draining it into
-/// back-to-back datagrams bursts 4–5 frames then silence. One frame leaves per slot; a source
-/// behind the schedule is covered with silence once the hole reaches [`InfillPolicy::after`],
-/// or the schedule falls behind forever; a source ahead (backlog past one chunk plus one
-/// frame) sends a second frame in the same slot, so surplus drains at 2× instead of growing
-/// latency. Time is passed in.
+/// The send schedule. A capture quantum is not a frame: draining it into back-to-back datagrams
+/// bursts 4–5 frames then silence. One frame leaves per slot, and a slot lasts one frame of the
+/// capture clock ([`Pacer::follow_capture`]), so a capture clock off the host's neither holds
+/// surplus nor runs dry. A source behind the schedule is covered with silence once the hole
+/// reaches [`InfillPolicy::after`], or the schedule falls behind forever; a source ahead
+/// (backlog past one chunk plus one frame) sends a second frame in the same slot, so surplus
+/// drains at 2× instead of growing latency. Time is passed in.
 ///
 /// [`InfillPolicy::after`]: crate::audio::capture_policy::InfillPolicy::after
 struct Pacer {
     due: Option<std::time::Instant>,
+    /// One slot: `nominal` until a [`RATE_WINDOW`] has timed the capture clock.
     interval: std::time::Duration,
+    /// One frame at the plane's nominal rate.
+    nominal: std::time::Duration,
+    /// The current stretch of steady capture.
+    window: Option<RateWindow>,
     /// Interleaved samples in one protocol frame.
     frame_len: usize,
     infill: crate::audio::capture_policy::InfillPolicy,
@@ -154,6 +167,28 @@ struct Pacer {
     /// yet, and the wire clock has no anchor to continue from.
     sent_any: bool,
     bonus_taken: bool,
+}
+
+/// A stretch of capture timing the capture clock: `samples` interleaved samples since `start`.
+#[derive(Clone, Copy, Debug)]
+struct RateWindow {
+    start: std::time::Instant,
+    samples: usize,
+    /// How far the last on-time chunk arrived behind the samples counted at the slot in force.
+    on_time_lag_ns: i128,
+    /// The last chunk arrived half a chunk or more behind that.
+    behind: bool,
+}
+
+impl RateWindow {
+    fn new(start: std::time::Instant) -> RateWindow {
+        RateWindow {
+            start,
+            samples: 0,
+            on_time_lag_ns: 0,
+            behind: false,
+        }
+    }
 }
 
 impl Pacer {
@@ -168,6 +203,8 @@ impl Pacer {
         Pacer {
             due: None,
             interval,
+            nominal: interval,
+            window: None,
             frame_len,
             infill: crate::audio::capture_policy::InfillPolicy::new(frame_us),
             max_chunk: Default::default(),
@@ -193,9 +230,9 @@ impl Pacer {
         ready_at.saturating_duration_since(now).min(PACE_MAX_SLEEP)
     }
 
-    /// A capture chunk of `len` samples lasting `quantum`. `true` = the wire fell silent across
-    /// the hole it ends: the partial frame and the redundancy predecessor both describe audio
-    /// from before a discontinuity.
+    /// A capture chunk of `len` samples lasting `quantum`, which also times the capture clock.
+    /// `true` = the wire fell silent across the hole it ends: the partial frame and the
+    /// redundancy predecessor both describe audio from before a discontinuity.
     fn on_chunk(
         &mut self,
         now: std::time::Instant,
@@ -208,7 +245,52 @@ impl Pacer {
         // The graph's real buffer size, so the infill threshold is one chunk plus one frame and
         // never the middle of a legitimately long cycle.
         self.infill.note_quantum(quantum, now);
+        self.follow_capture(now, len, quantum);
         broke
+    }
+
+    /// Once [`RATE_WINDOW`] of steady capture has arrived, a slot lasts the time `frame_len` of
+    /// its samples took, within [`RATE_FOLLOW_PPM`] of nominal.
+    ///
+    /// A chunk half a chunk behind its samples is late; still behind on the next chunk, audio
+    /// was lost. Lost audio and a covered hole end the window and keep the slot: the audio lost
+    /// would read as a slow clock, and its lag stays for the hole rule to cover. A window
+    /// closes only on an on-time chunk, so a late capture wake moves no estimate. A window that
+    /// started on a late chunk would time the clock fast and leave the schedule ahead for good.
+    fn follow_capture(
+        &mut self,
+        now: std::time::Instant,
+        len: usize,
+        quantum: std::time::Duration,
+    ) {
+        let Some(mut w) = self.window else {
+            self.window = Some(RateWindow::new(now));
+            return;
+        };
+        w.samples += len;
+        let span = now.duration_since(w.start);
+        let counted = w.samples as u128 * self.interval.as_nanos() / self.frame_len as u128;
+        let lag = span.as_nanos() as i128 - counted as i128;
+        let behind = lag - w.on_time_lag_ns >= (quantum.as_nanos() / 2) as i128;
+        if behind && w.behind {
+            self.window = None;
+            return;
+        }
+        w.behind = behind;
+        if !behind {
+            w.on_time_lag_ns = lag;
+        }
+        if behind || span < RATE_WINDOW {
+            self.window = Some(w);
+            return;
+        }
+        let samples = (w.samples as u128).max(1);
+        let ns = (span.as_nanos() * self.frame_len as u128 + samples / 2) / samples;
+        let nominal = self.nominal.as_nanos();
+        let slack = nominal * RATE_FOLLOW_PPM / 1_000_000;
+        let ns = ns.clamp(nominal - slack, nominal + slack);
+        self.interval = std::time::Duration::from_nanos(ns as u64);
+        self.window = Some(RateWindow::new(now));
     }
 
     /// Start one wake's releases: at most one bonus frame per wake.
@@ -216,7 +298,8 @@ impl Pacer {
         self.bonus_taken = false;
     }
 
-    /// The slot due at `now`, with `queued` samples waiting. Consumes infill budget on silence.
+    /// The slot due at `now`, with `queued` samples waiting. Silence consumes infill budget and
+    /// restarts the capture-clock window.
     fn release(&mut self, now: std::time::Instant, queued: usize) -> Release {
         let mut late = std::time::Duration::ZERO;
         let mut reanchored = false;
@@ -241,12 +324,15 @@ impl Pacer {
             Slot::Wait
         } else {
             // The hole is the longer of the time since the last chunk (the graph stopped) and
-            // the schedule lag (the graph fed less than the wall clock).
+            // the schedule lag (the graph fed less than the schedule).
             let hole = now.duration_since(self.last_chunk_at).max(late);
             match self.infill.decide(hole) {
-                crate::audio::capture_policy::Infill::Silence => Slot::Silence {
-                    first: self.infill.covered() == self.infill.frame(),
-                },
+                crate::audio::capture_policy::Infill::Silence => {
+                    self.window = None;
+                    Slot::Silence {
+                        first: self.infill.covered() == self.infill.frame(),
+                    }
+                }
                 _ => Slot::Wait,
             }
         };
@@ -317,6 +403,8 @@ pub(super) struct PlaneArgs {
     /// Where a lossless plane that lost its rate announces its Opus successor.
     pub audio_epochs:
         Option<tokio::sync::mpsc::UnboundedSender<punktfunk_core::quic::v2::msg::AudioConfig>>,
+    /// The session runs `FEATURE_PCM_PARTS`: a PCM frame over one datagram leaves as parts.
+    pub pcm_parts: bool,
 }
 
 /// [`run_plane`] on the session's plane. A lossless plane whose capture loses its rate runs on
@@ -431,11 +519,9 @@ impl PlaneFormat {
             tracing::warn!(
                 promised_hz = self.rate_hz,
                 capture_hz = live_rate,
-                "the capture path changed rate under a session the hi-res gate had already \
-                 vetted — ending the lossless audio plane rather than sending samples under \
-                 a label that is not theirs (video continues). Reconnect: the gate re-runs \
-                 against the capture path as it now is, and resolves either the real rate or \
-                 Opus 48 kHz"
+                "the capture path changed rate under the lossless plane — ending it rather than \
+                 mislabel the samples; video continues, and audio goes on as 48 kHz Opus where \
+                 the client takes an audio change, else after a reconnect"
             );
             return false;
         }
@@ -539,8 +625,13 @@ pub(super) fn omur_config(
 /// is not a budget. Handshake already refuses the bits; this is the send-side lock.
 enum WireEnc {
     /// `payload` is sized exactly — `from_f32` appends, so it is cleared per frame. A 4 KB
-    /// Opus guess is too small for 96/24 at the longest rungs.
-    Pcm { bits: u8, payload: Vec<u8> },
+    /// Opus guess is too small for 96/24 at the longest rungs. `parts`: the client joins
+    /// `0xD5` parts, so a frame over one datagram is split, not refused.
+    Pcm {
+        bits: u8,
+        payload: Vec<u8>,
+        parts: bool,
+    },
     Opus {
         enc: crate::audio::OpusEnc,
         /// 4096 covers 7.1 HQ ≈ 1.3 KB at 5 ms.
@@ -567,16 +658,19 @@ enum WireEnc {
 impl WireEnc {
     /// No Opus encoder at all on the PCM or `0xD4` plane — there is nothing for it to do, and
     /// building one would make a libopus failure able to kill a session that does not use it.
+    /// `pcm_parts` is the session's `FEATURE_PCM_PARTS`.
     fn open(
         fmt: &PlaneFormat,
         plane: super::handshake::AudioPlane,
         budget: punktfunk_core::audio::AudioBudget,
+        pcm_parts: bool,
     ) -> Result<WireEnc> {
         if fmt.pcm {
             let bytes = pcm::frame_payload_bytes(fmt.rate_hz, fmt.bits, fmt.channels, fmt.frame_us);
             return Ok(WireEnc::Pcm {
                 bits: fmt.bits,
                 payload: Vec::with_capacity(bytes),
+                parts: pcm_parts,
             });
         }
         if fmt.bitstream() {
@@ -598,7 +692,8 @@ impl WireEnc {
         })
     }
 
-    /// `samples` as the datagrams of `seq` into `out`: one on Opus and PCM; on `0xD4` an access
+    /// `samples` as the datagrams of `seq` into `out`: one on Opus; on PCM one, or `0xD5` parts
+    /// when the frame is over `max_datagram` and the client joins them; on `0xD4` an access
     /// unit's parts, or none while omur fills its lookahead. An encode error writes none and is
     /// counted; PCM cannot fail. `false`: the unit does not fit 15 parts of `max_datagram`.
     fn datagrams(
@@ -609,14 +704,21 @@ impl WireEnc {
         max_datagram: usize,
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
+        use punktfunk_core::quic;
         out.clear();
         let (enc, buf, redundancy, prev, errs) = match self {
-            WireEnc::Pcm { bits, payload } => {
+            WireEnc::Pcm {
+                bits,
+                payload,
+                parts,
+            } => {
                 payload.clear();
                 pcm::from_f32(samples, *bits, payload);
-                out.push(punktfunk_core::quic::encode_audio_pcm_datagram(
-                    seq, pts_ns, payload,
-                ));
+                if *parts && quic::AUDIO_PCM_HEADER + payload.len() > max_datagram {
+                    let part = quic::encode_audio_pcm_part_datagram;
+                    return split_unit(part, seq, pts_ns, payload, max_datagram, out);
+                }
+                out.push(quic::encode_audio_pcm_datagram(seq, pts_ns, payload));
                 return true;
             }
             WireEnc::Bitstream {
@@ -650,7 +752,8 @@ impl WireEnc {
                 let (Some(unit), Some(unit_pts)) = (enc.pull(), held) else {
                     return true;
                 };
-                return split_unit(seq, unit_pts, unit.bytes, max_datagram, out);
+                let part = quic::encode_audio_bitstream_datagram;
+                return split_unit(part, seq, unit_pts, unit.bytes, max_datagram, out);
             }
             WireEnc::Opus {
                 enc,
@@ -704,10 +807,15 @@ impl WireEnc {
     }
 }
 
-/// `unit` as `0xD4` parts of near-equal size into `out`, each with `seq` and `pts_ns`.
+/// One part of a unit as its datagram: `(seq, pts_ns, index, count, bytes)`, the `0xD4` or
+/// `0xD5` encoder.
+type PartEncoder = fn(u32, u64, u8, u8, &[u8]) -> Vec<u8>;
+
+/// `unit` as `encode`'s parts of near-equal size into `out`, each with `seq` and `pts_ns`.
 /// `max_datagram` is net of the `punktfunk/2` kind byte ([`super::link::SessionLink`] takes
 /// it off). `false` when 15 parts cannot carry it.
 fn split_unit(
+    encode: PartEncoder,
     seq: u32,
     pts_ns: u64,
     unit: &[u8],
@@ -726,13 +834,34 @@ fn split_unit(
     let part = unit.len().div_ceil(parts);
     let count = unit.len().div_ceil(part) as u8;
     for (index, bytes) in unit.chunks(part).enumerate() {
-        out.push(punktfunk_core::quic::encode_audio_bitstream_datagram(
-            seq,
-            pts_ns,
-            index as u8,
-            count,
-            bytes,
-        ));
+        out.push(encode(seq, pts_ns, index as u8, count, bytes));
+    }
+    true
+}
+
+/// Sleep between checks of a full datagram buffer. Each check takes quinn's connection lock,
+/// which the driver needs to drain the buffer.
+const ROOM_POLL: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Whether the datagram buffer (`space`) has room for all of `parts`, checked again every
+/// [`ROOM_POLL`] for up to `wait`. The buffer evicts its oldest datagram once full, which after
+/// a back-to-back frame is a part of that frame, so on `false` the caller drops this frame
+/// whole.
+fn parts_have_room(
+    space: impl Fn() -> Option<usize>,
+    parts: &[Vec<u8>],
+    wait: std::time::Duration,
+) -> bool {
+    // Each part leaves under a one-byte kind and costs the buffer its own record; the room
+    // the connection reports is already net of one record.
+    let record = punktfunk_core::config::DATAGRAM_QUEUE_OVERHEAD;
+    let need = (parts.iter().map(|d| d.len() + 1 + record).sum::<usize>()).saturating_sub(record);
+    let t0 = std::time::Instant::now();
+    while space().is_some_and(|free| free < need) {
+        if t0.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(ROOM_POLL);
     }
     true
 }
@@ -749,6 +878,10 @@ struct Egress {
     last_departure: Option<std::time::Instant>,
     /// Datagrams the wire refused, for the session. Counted: PCM has no PLC to hide a drop.
     oversized_drops: u64,
+    /// Frames in parts the datagram buffer had no room for, for the session.
+    congested_drops: u64,
+    /// The last frame in parts found no room; until one fits, a frame checks once.
+    stalled: bool,
 }
 
 impl Egress {
@@ -760,6 +893,8 @@ impl Egress {
             window_at: std::time::Instant::now(),
             last_departure: None,
             oversized_drops: 0,
+            congested_drops: 0,
+            stalled: false,
         }
     }
 
@@ -783,7 +918,7 @@ impl Egress {
 
     /// One oversized frame, not the plane: `seq` advances so the client sees a gap and conceals
     /// it. Persistent means `audio_frame_us` was sized against a datagram budget this path
-    /// lacks (see MTU note in `handshake::negotiate`).
+    /// lacks (see `handshake::pcm_datagram`).
     fn refused(&mut self, fmt: &PlaneFormat, conn: &super::link::SessionLink) {
         self.oversized_drops += 1;
         if self.oversized_drops.is_power_of_two() {
@@ -796,6 +931,41 @@ impl Egress {
                 "audio datagram rejected as too large — dropping the frame and \
                  continuing (the session's negotiated audio frame does not fit this \
                  path's datagram size)"
+            );
+        }
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Whether a frame's `parts` fit the datagram buffer (`space`). The first frame of a stall
+    /// waits up to `interval` for room; while the buffer stays full, each later frame checks
+    /// once. One that does not fit is dropped through [`Self::congested`].
+    fn parts_fit(
+        &mut self,
+        space: impl Fn() -> Option<usize>,
+        parts: &[Vec<u8>],
+        interval: std::time::Duration,
+    ) -> bool {
+        let wait = if self.stalled {
+            std::time::Duration::ZERO
+        } else {
+            interval
+        };
+        self.stalled = !parts_have_room(space, parts, wait);
+        if self.stalled {
+            self.congested();
+        }
+        !self.stalled
+    }
+
+    /// A frame in parts the datagram buffer had no room for within one frame: the connection
+    /// is not draining. `seq` advances so the client sees a gap and conceals it.
+    fn congested(&mut self) {
+        self.congested_drops += 1;
+        if self.congested_drops.is_power_of_two() {
+            tracing::warn!(
+                count = self.congested_drops,
+                "no room in the datagram buffer for an audio frame's parts — dropping the \
+                 frame and continuing (the connection is not draining)"
             );
         }
         self.seq = self.seq.wrapping_add(1);
@@ -818,6 +988,7 @@ impl Egress {
             // Cumulative for the session (the rest of this line resets per window):
             // a total answers "did this ever happen". Zero on a healthy session.
             oversized_drops = self.oversized_drops,
+            congested_drops = self.congested_drops,
             "audio egress"
         );
         // Keep this session's `frame_us`. `Default` would zero it, and every
@@ -847,7 +1018,7 @@ fn run_plane(args: &PlaneArgs, plane: super::handshake::AudioPlane, seq_io: &mut
     let mut lease = CaptureLease::new(fmt.channels as u32, fmt.rate_hz, route);
     let stopped = || args.stop.load(Ordering::SeqCst);
     lease.open(&args.audio_cap, stopped);
-    let mut wire = match WireEnc::open(&fmt, plane, args.budget) {
+    let mut wire = match WireEnc::open(&fmt, plane, args.budget, args.pcm_parts) {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(
@@ -898,7 +1069,7 @@ fn run_plane(args: &PlaneArgs, plane: super::handshake::AudioPlane, seq_io: &mut
             break;
         }
         // Wake on a chunk or the next owed slot, whichever first. Waiting only on capture
-        // made a hole cost more than the audio it swallowed — see [`InfillPolicy`].
+        // would make a hole cost more than the audio it swallowed — see [`InfillPolicy`].
         let wake = pacer.wake_budget(std::time::Instant::now(), acc.len());
         let Some(chunk) = lease.next_chunk(Some(wake)) else {
             continue;
@@ -923,6 +1094,7 @@ fn run_plane(args: &PlaneArgs, plane: super::handshake::AudioPlane, seq_io: &mut
             // exactly what makes a fast clock unrecoverable and the sample-exact stamp mandatory.
             clock.reanchor(anchor);
         }
+        lease.recycle(chunk);
         pacer.wake();
         loop {
             let now = std::time::Instant::now();
@@ -972,8 +1144,16 @@ fn run_plane(args: &PlaneArgs, plane: super::handshake::AudioPlane, seq_io: &mut
             if datagrams.is_empty() && !refused {
                 continue;
             }
-            // Four `SendDatagramError` outcomes; only `ConnectionLost` ends the session. A
-            // `0xD4` unit's parts share `seq`: one refused part drops the rest of the unit.
+            // A PCM frame's parts queue together or not at all, within one frame's time.
+            if fmt.pcm
+                && datagrams.len() > 1
+                && !egress.parts_fit(|| args.conn.datagram_space(), &datagrams, fmt.interval)
+            {
+                datagrams.clear();
+                continue;
+            }
+            // Three `DatagramSend` outcomes; only `Unavailable` ends the audio plane. A
+            // unit's parts share `seq`: one refused part drops the rest of the unit.
             for d in datagrams.drain(..) {
                 match args.conn.send_datagram(d) {
                     super::link::DatagramSend::Sent => {}
@@ -1112,6 +1292,189 @@ mod tests {
         );
     }
 
+    /// What a drift replay measured: silence frames over the whole run, the rest over its
+    /// second half.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct DriftRow {
+        /// Time a frame waits after its last sample arrived.
+        mean_hold_us: u64,
+        max_hold_us: u64,
+        infills: u32,
+        bonuses: u32,
+        frames: u64,
+    }
+
+    /// The audio thread's wake loop on simulated time: 48 kHz stereo in `chunk`-sample chunks
+    /// from a capture clock `ppm` off the host's, paced into 5 ms frames for `secs`. `miss`: the
+    /// graph misses one cycle about every 30 s, and that chunk's audio is lost. `follow: false`
+    /// keeps every slot nominal, the fixed wall-clock grid. `late_every`, when not zero: the
+    /// capture thread wakes 7 ms late once every `late_every` chunks and 12 ms late every 150,
+    /// taking every chunk ready by then as one, and no audio is lost.
+    fn drift_replay(
+        chunk: usize,
+        ppm: i64,
+        secs: u64,
+        miss: bool,
+        follow: bool,
+        late_every: u64,
+    ) -> DriftRow {
+        const PER_SEC: u128 = 96_000;
+        let frame = 480;
+        let t0 = Instant::now();
+        let arrival = |k: u64| {
+            let ns = k as u128 * chunk as u128 * 1_000_000_000_000_000
+                / (PER_SEC * (1_000_000 + ppm) as u128);
+            t0 + Duration::from_nanos(ns as u64)
+        };
+        let quantum = Duration::from_nanos((chunk as u128 * 1_000_000_000 / PER_SEC) as u64);
+        let period = 30 * PER_SEC as u64 / chunk as u64;
+        let missed = |k: u64| miss && k > 0 && k % period == 0;
+        let wake_delay = |k: u64| match k {
+            _ if late_every == 0 => Duration::ZERO,
+            k if k % 150 == 75 => MS(12),
+            k if k % late_every == late_every / 2 => MS(7),
+            _ => Duration::ZERO,
+        };
+        let mut p = Pacer::new(5_000, frame, MS(5), t0);
+        // Each queued chunk's arrival and the samples left of it, oldest first.
+        let mut queue = std::collections::VecDeque::<(Instant, usize)>::new();
+        let (mut now, mut next, mut queued) = (t0, 0u64, 0usize);
+        let steady = t0 + Duration::from_secs(secs / 2);
+        let end = t0 + Duration::from_secs(secs);
+        let (mut row, mut held_ns) = (DriftRow::default(), 0u128);
+        while now < end {
+            if missed(next) {
+                next += 1;
+            }
+            let at = arrival(next) + wake_delay(next);
+            let wake = p.wake_budget(now, queued);
+            if at <= now + wake {
+                now = now.max(at);
+                let mut n = 1;
+                while arrival(next + n) <= at {
+                    n += 1;
+                }
+                next += n;
+                let len = chunk * n as usize;
+                let broke = p.on_chunk(now, len, quantum * n as u32);
+                if !follow {
+                    p.window = None;
+                }
+                if broke {
+                    queue.clear();
+                    queued = 0;
+                }
+                queue.push_back((now, len));
+                queued += len;
+            } else {
+                now += wake;
+            }
+            p.wake();
+            loop {
+                match p.release(now, queued).slot {
+                    Slot::Wait => break,
+                    Slot::Frame => {
+                        let (mut need, mut last) = (frame, now);
+                        while need > 0 {
+                            let (at, left) = queue.front_mut().unwrap();
+                            let take = need.min(*left);
+                            *left -= take;
+                            need -= take;
+                            last = *at;
+                            if *left == 0 {
+                                queue.pop_front();
+                            }
+                        }
+                        queued -= frame;
+                        if now >= steady {
+                            let hold = now - last;
+                            held_ns += hold.as_nanos();
+                            row.max_hold_us = row.max_hold_us.max(hold.as_micros() as u64);
+                            row.frames += 1;
+                            row.bonuses += u32::from(p.bonus_taken);
+                        }
+                    }
+                    Slot::Silence { .. } => {
+                        queue.clear();
+                        queued = 0;
+                        row.infills += 1;
+                    }
+                }
+                p.sent();
+            }
+        }
+        row.mean_hold_us = (held_ns / u128::from(row.frames.max(1)) / 1_000) as u64;
+        row
+    }
+
+    /// A capture clock 50 ppm off the host's either way, at a 5 ms and a 21 ms chunk, over 20
+    /// minutes: no silence, and frames wait no longer than on time plus the half millisecond the
+    /// first window lets build up. With a graph cycle missed every 30 s, an on-time clock paces
+    /// exactly as the fixed grid, so each miss's lag is covered as before; drift adds or saves
+    /// at most a few frames of silence on top, where the fixed grid moves it by twelve.
+    #[test]
+    fn a_drifting_capture_clock_neither_holds_surplus_nor_dips() {
+        for chunk in [480, 2048] {
+            let on_time = drift_replay(chunk, 0, 1200, false, true, 0);
+            assert_eq!(on_time.infills, 0, "{on_time:?}");
+            for ppm in [50, -50] {
+                let row = drift_replay(chunk, ppm, 1200, false, true, 0);
+                assert_eq!(row.infills, 0, "{chunk}/{ppm} ppm: {row:?}");
+                assert!(
+                    row.mean_hold_us <= on_time.mean_hold_us + 1_000,
+                    "{chunk}/{ppm} ppm: {row:?}, on time {on_time:?}"
+                );
+            }
+            let missing = drift_replay(chunk, 0, 1200, true, true, 0);
+            assert_eq!(
+                missing,
+                drift_replay(chunk, 0, 1200, true, false, 0),
+                "{chunk}"
+            );
+            for ppm in [50, -50] {
+                let row = drift_replay(chunk, ppm, 1200, true, true, 0);
+                assert!(
+                    row.infills.abs_diff(missing.infills) <= 3,
+                    "{chunk}/{ppm} ppm with misses: {row:?}, on time {missing:?}"
+                );
+            }
+        }
+    }
+
+    /// A Windows loopback in 10 ms packets whose capture thread wakes late now and then, with
+    /// no audio lost. A clock 50 ppm off is still followed: drift adds no silence and frames
+    /// wait no longer than with an on-time clock and the same late wakes.
+    #[test]
+    fn late_capture_wakes_still_follow_a_drifting_clock() {
+        let on_time = drift_replay(960, 0, 1200, false, true, 97);
+        for ppm in [50, -50] {
+            let row = drift_replay(960, ppm, 1200, false, true, 97);
+            assert!(
+                row.infills <= on_time.infills,
+                "{ppm} ppm: {row:?}, on time {on_time:?}"
+            );
+            assert!(
+                row.mean_hold_us <= on_time.mean_hold_us + 1_000,
+                "{ppm} ppm: {row:?}, on time {on_time:?}"
+            );
+        }
+    }
+
+    /// A late capture wake every 10 or 20 s on a clock that matches the host's. A window that
+    /// starts on a late chunk times the clock fast and leaves the schedule ahead for good, so
+    /// following must cost no more silence than the fixed grid with the same wakes.
+    #[test]
+    fn a_rare_late_capture_wake_leaves_no_lasting_lag() {
+        for every in [997, 1999] {
+            let row = drift_replay(960, 0, 1200, false, true, every);
+            let grid = drift_replay(960, 0, 1200, false, false, every);
+            assert!(
+                row.infills <= grid.infills,
+                "{every}: {row:?}, grid {grid:?}"
+            );
+        }
+    }
+
     /// An E-AC-3 5.1 unit leaves a frame late, in parts under one seq and the pts of the frame
     /// it codes. A broken continuity restarts that lag; 15 parts is the ceiling.
     #[test]
@@ -1134,7 +1497,7 @@ mod tests {
             redundancy: true,
             kbps: 0,
         };
-        let mut wire = WireEnc::open(&fmt, plane, budget).unwrap();
+        let mut wire = WireEnc::open(&fmt, plane, budget, false).unwrap();
         let unit_bytes = match &wire {
             WireEnc::Bitstream { config, .. } => config.frame_bytes(),
             _ => panic!("not the 0xD4 arm"),
@@ -1168,9 +1531,177 @@ mod tests {
             "a rebuilt encoder fills its lookahead again"
         );
 
-        assert!(!split_unit(0, 0, &au, 50, &mut out), "36 parts");
-        assert!(!split_unit(0, 0, &au, AUDIO_BITSTREAM_HEADER, &mut out));
+        let part: PartEncoder = punktfunk_core::quic::encode_audio_bitstream_datagram;
+        assert!(!split_unit(part, 0, 0, &au, 50, &mut out), "36 parts");
+        assert!(!split_unit(
+            part,
+            0,
+            0,
+            &au,
+            AUDIO_BITSTREAM_HEADER,
+            &mut out
+        ));
         assert!(out.is_empty());
+    }
+
+    /// The plane `resolve_audio_plane` grants 96 kHz/24-bit 5.1 to a client that joins parts.
+    fn parted_plane(max_datagram: usize) -> (PlaneFormat, super::super::handshake::AudioPlane) {
+        let plane = super::super::handshake::resolve_audio_plane(
+            true,
+            true,
+            96_000,
+            pcm::BITS_24,
+            6,
+            crate::audio::CaptureRate::Declared,
+            200_000,
+            Some(max_datagram),
+            true,
+        );
+        assert_eq!((plane.is_pcm(), plane.frame_us), (true, 2000));
+        (PlaneFormat::new(plane, 6), plane)
+    }
+
+    fn budget() -> punktfunk_core::audio::AudioBudget {
+        punktfunk_core::audio::AudioBudget {
+            tier: Default::default(),
+            redundancy: false,
+            kbps: 0,
+        }
+    }
+
+    /// A PCM frame over one datagram leaves as `0xD5` parts that join into the `0xD3`
+    /// payload. One that fits stays `0xD3`; without the client's bit nothing is split.
+    #[test]
+    fn a_pcm_frame_over_one_datagram_leaves_in_parts() {
+        use punktfunk_core::quic::{decode_audio_pcm_datagram, decode_audio_pcm_part_datagram};
+        const DGRAM: usize = 1433;
+        let (fmt, plane) = parted_plane(DGRAM);
+        let samples: Vec<f32> = (0..fmt.frame_len)
+            .map(|i| (i as f32 * 0.01).sin() * 0.5)
+            .collect();
+        let mut whole = Vec::new();
+        pcm::from_f32(&samples, pcm::BITS_24, &mut whole);
+        assert_eq!(whole.len(), 3456);
+
+        let mut wire = WireEnc::open(&fmt, plane, budget(), true).unwrap();
+        let mut out = Vec::new();
+        assert!(wire.datagrams(9, 77, &samples, DGRAM, &mut out));
+        assert_eq!(out.len(), 3);
+        let mut joined = Vec::new();
+        for (i, d) in out.iter().enumerate() {
+            assert!(d.len() <= DGRAM);
+            let (seq, pts, index, count, bytes) = decode_audio_pcm_part_datagram(d).unwrap();
+            assert_eq!((seq, pts, index as usize, count), (9, 77, i, 3));
+            joined.extend_from_slice(bytes);
+        }
+        assert_eq!(joined, whole, "the parts are the 0xD3 payload");
+
+        // A path that carries the frame whole gets the plain datagram.
+        assert!(wire.datagrams(10, 78, &samples, 4000, &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(decode_audio_pcm_datagram(&out[0]).unwrap().2, &whole[..]);
+
+        // An older client: one datagram, which the wire then refuses.
+        let mut plain = WireEnc::open(&fmt, plane, budget(), false).unwrap();
+        assert!(plain.datagrams(11, 79, &samples, DGRAM, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].len() > DGRAM);
+    }
+
+    /// Frames sent back to back over a real connection all leave whole: the sender waits for
+    /// buffer room, where the buffer would otherwise evict the frame before. Counted at the
+    /// sender: a datagram the network loses is not this test's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn back_to_back_parted_frames_all_leave() {
+        use punktfunk_core::quic::endpoint;
+        const FRAMES: u32 = 40;
+        let server = endpoint::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            (server, conn)
+        });
+        let client = endpoint::client_insecure().unwrap();
+        let _client_conn = client.connect(addr, "punktfunk").unwrap().await.unwrap();
+        let (_server, conn) = accept.await.unwrap();
+        let sender = conn.clone();
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let link = super::super::link::SessionLink::QuicV2(
+            conn.clone(),
+            Arc::new(super::super::link::V2Link::new(conn, socket)),
+        );
+
+        // The audio thread is a plain thread; so is this sender.
+        let queued = tokio::task::spawn_blocking(move || {
+            // A loaded test box drains slowly; the wait is the thing under test.
+            let wait = std::time::Duration::from_secs(30);
+            let max_datagram = link.max_datagram_size().unwrap();
+            let (fmt, plane) = parted_plane(max_datagram);
+            let mut wire = WireEnc::open(&fmt, plane, budget(), true).unwrap();
+            let silence = vec![0.0f32; fmt.frame_len];
+            let (mut out, mut queued) = (Vec::new(), 0u64);
+            for seq in 0..FRAMES {
+                assert!(wire.datagrams(seq, 0, &silence, max_datagram, &mut out));
+                assert!(out.len() > 1, "{max_datagram} B a datagram");
+                queued += out.len() as u64;
+                assert!(
+                    parts_have_room(|| link.datagram_space(), &out, wait),
+                    "the connection drains"
+                );
+                for d in out.drain(..) {
+                    assert!(matches!(
+                        link.send_datagram(d),
+                        super::super::link::DatagramSend::Sent
+                    ));
+                }
+            }
+            // Empty again: every part left, or was evicted. An empty buffer reports its size
+            // less one record, which also pins quinn's accounting the sizing relies on.
+            use punktfunk_core::config::{DATAGRAM_QUEUE_OVERHEAD, DATAGRAM_SEND_BUFFER};
+            let empty = Some(DATAGRAM_SEND_BUFFER - DATAGRAM_QUEUE_OVERHEAD);
+            let t0 = std::time::Instant::now();
+            while link.datagram_space() != empty {
+                assert!(t0.elapsed() < wait, "the connection drains");
+                std::thread::yield_now();
+            }
+            queued
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sender.stats().frame_tx.datagram,
+            queued,
+            "a part the buffer evicted never leaves"
+        );
+    }
+
+    /// A full datagram buffer is re-checked after a sleep, not in a spin, for one frame. While
+    /// it stays full each later frame checks once; a frame that fits ends the stall.
+    #[test]
+    fn a_full_datagram_buffer_costs_one_check_per_frame_once_stalled() {
+        use std::cell::Cell;
+        let (full, checks) = (Cell::new(true), Cell::new(0u32));
+        let space = || {
+            checks.set(checks.get() + 1);
+            Some(if full.get() { 0 } else { 1 << 20 })
+        };
+        let parts = vec![vec![0u8; 1200]; 3];
+        let wait = MS(50);
+        let mut egress = Egress::new(0, 2_000);
+        let frame = |e: &mut Egress| {
+            checks.set(0);
+            (e.parts_fit(space, &parts, wait), checks.get())
+        };
+        let (fit, n) = frame(&mut egress);
+        // A sleep never ends early: 50 ms of 100 µs steps is at most 500 more checks.
+        assert!(!fit && (2..=502).contains(&n), "{n} checks");
+        assert_eq!(frame(&mut egress), (false, 1), "stalled: one check");
+        full.set(false);
+        assert_eq!(frame(&mut egress), (true, 1));
+        full.set(true);
+        let (fit, n) = frame(&mut egress);
+        assert!(!fit && n >= 2, "a new stall waits again: {n} checks");
+        assert_eq!((egress.congested_drops, egress.seq), (3, 3));
     }
 
     /// The number this clock exists for, pinned exactly.

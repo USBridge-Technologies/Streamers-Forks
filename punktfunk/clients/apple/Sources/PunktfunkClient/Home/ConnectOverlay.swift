@@ -1,13 +1,13 @@
 // The unified "getting you connected" overlay — one look for BOTH phases of reaching a host, so the
 // user gets feedback the instant they pick one and it flows seamlessly into a wake if the host turns
 // out to be asleep. The Apple mirror of the Android client's `ConnectOverlay` and the shared console
-// UI's connect/wake takeover; it replaces the old centered-card `WakeOverlay`.
+// UI's connect/wake takeover.
 //
-//   - Connecting (`connectingHostName` non-nil): the dial is in flight. Shown immediately on activate
-//     so a host that takes a beat to answer no longer looks like nothing happened.
-//   - Waking (`waker.waking` non-nil): the dial failed on a sleeping host, so we're firing
-//     Wake-on-LAN and waiting for it to advertise again, escalating to a retry/cancel prompt on
-//     timeout.
+//   - Connecting (`connectingHostName` non-nil): the dial, or a slow profile ask before it, is in
+//     flight, so a host that takes a beat to answer still shows something happened.
+//   - Waking (`waker.waking` non-nil): a failed dial on a sleeping host, or an explicit Wake Host,
+//     is firing Wake-on-LAN and waiting for the host to answer, escalating to a retry/cancel prompt
+//     on timeout.
 //
 // A Liquid Glass modal over a dim scrim, among the app's other floating surfaces (the trust card,
 // the HUD). The console draws its own dial and wake wait, so this is the touch UI's.
@@ -20,12 +20,12 @@ import PunktfunkKit
 import SwiftUI
 
 struct ConnectOverlay: View {
-    /// Non-nil while a plain dial is in flight (the delegated-approval wait has its own prompt, so it
-    /// passes nil here). Drives the "Connecting…" phase.
+    /// Non-nil while a plain dial, or a slow profile ask before it, is in flight (the
+    /// delegated-approval wait has its own prompt, so it passes nil here). Drives "Connecting…".
     let connectingHostName: String?
     @ObservedObject var waker: HostWaker
-    /// Cancel a dial in flight — tears down the (uncancelable) connect and returns the UI; the late
-    /// result is discarded by SessionModel's connect guard.
+    /// Cancel what "Connecting…" covers and return the UI. A late answer, the dial's or the
+    /// profile list's, is dropped.
     var onCancelConnect: () -> Void
 
     private enum Phase {
@@ -33,8 +33,8 @@ struct ConnectOverlay: View {
         case waking(HostWaker.Waking)
     }
 
-    /// Waking takes precedence — it only ever exists after a dial has already failed, so a stray
-    /// overlap can't strand the "Connecting…" phase over a wake in progress.
+    /// Waking takes precedence, so a stray overlap can't strand the "Connecting…" phase over a
+    /// wake in progress.
     private var phase: Phase? {
         if let w = waker.waking { return .waking(w) }
         if let name = connectingHostName { return .connecting(name: name) }
@@ -58,6 +58,7 @@ struct ConnectOverlay: View {
             // Dark over its black scrim, whatever the system look.
             .environment(\.colorScheme, .dark)
             .transition(.opacity)
+            .accessibilityAddTraits(.isModal)
             #if os(iOS) || os(visionOS) || os(macOS) || os(tvOS)
             .background { ConnectControllerInput(waker: waker, onCancelConnect: onCancelConnect) }
             #endif
@@ -85,7 +86,9 @@ struct ConnectOverlay: View {
                 Text(L10n.dialConnectingDetail)
                     .font(.geist(bodySize, relativeTo: .caption))
                     .foregroundStyle(overlayFG.opacity(0.6))
-                Button(L10n.commonCancel) { onCancelConnect() }.buttonStyle(.bordered).padding(.top, 6)
+                Button(L10n.commonCancel) { onCancelConnect() }
+                    .buttonStyle(.bordered).padding(.top, 6)
+                    .shortcut(.cancelAction)
             case .waking(let w) where w.timedOut:
                 Image(systemName: "moon.zzz.fill")
                     .font(.system(size: 34))
@@ -98,8 +101,10 @@ struct ConnectOverlay: View {
                     .foregroundStyle(overlayFG.opacity(0.6))
                     .multilineTextAlignment(.center)
                 HStack(spacing: 12) {
-                    Button(L10n.commonCancel) { waker.cancel() }.buttonStyle(.bordered)
-                    Button(L10n.commonRetry) { waker.retry() }.glassProminentButtonStyle()
+                    Button(L10n.commonCancel) { waker.cancel() }
+                        .buttonStyle(.bordered).shortcut(.cancelAction)
+                    Button(L10n.commonRetry) { waker.retry() }
+                        .glassProminentButtonStyle().shortcut(.defaultAction)
                 }
                 .padding(.top, 6)
             case .waking(let w):
@@ -113,10 +118,25 @@ struct ConnectOverlay: View {
                 // A wake-only wait (no dial after) offers "Stop Waiting"; a wake-&-connect is "Cancel".
                 Button(w.connectsAfter ? L10n.commonCancel : L10n.dialStopWaiting) { waker.cancel() }
                     .buttonStyle(.bordered).padding(.top, 6)
+                    .shortcut(.cancelAction)
             }
         }
     }
 }
+
+#if os(tvOS)
+/// tvOS has no `KeyboardShortcut`; the overlay's call sites name these instead, and nothing binds.
+private enum OverlayKey { case cancelAction, defaultAction }
+
+private extension View {
+    func shortcut(_: OverlayKey) -> some View { self }
+}
+#else
+private extension View {
+    /// Escape cancels and Return confirms the overlay's buttons.
+    func shortcut(_ shortcut: KeyboardShortcut) -> some View { keyboardShortcut(shortcut) }
+}
+#endif
 
 #if os(iOS) || os(visionOS) || os(macOS) || os(tvOS)
 /// Controller binding for the overlay: B cancels whatever's in flight (a dial or the wake wait); A
@@ -124,10 +144,6 @@ struct ConnectOverlay: View {
 /// correct across the Connecting ↔ Waking handoff without the view re-mounting. A zero-size backing
 /// view owning a `GamepadMenuInput` for the overlay's lifetime (the home is gated inactive while the
 /// overlay is up, so nothing else is consuming the pad).
-///
-/// tvOS was left out of this until #453 reported the wake prompt as a dead end there. It is not a
-/// platform that drives these buttons some other way: the console home it sits over runs this same
-/// binding on tvOS, so with the home inactive and no binding here, nothing read the pad at all.
 ///
 /// `GamepadMenuInput` needs an EXTENDED gamepad. A Siri Remote is not one and does not reach these
 /// buttons through here — that path is the tvOS focus engine's, which lands in this overlay

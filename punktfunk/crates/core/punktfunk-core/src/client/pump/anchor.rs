@@ -8,8 +8,8 @@ use crate::quic::v2::msg::StreamConfig;
 use crate::quic::VideoFormat;
 use std::sync::Mutex;
 
-/// Epochs whose format is kept. The host moves one epoch per pipeline swap, so a frame never
-/// trails its config by this many.
+/// Epochs whose format is kept. The host moves one epoch per pipeline swap, a rate rebuild
+/// excepted, so eight epochs is eight swaps between a frame and its config.
 const BOOKED: usize = 8;
 
 #[derive(Debug, Default)]
@@ -217,6 +217,7 @@ mod tests {
                 width,
                 height: 720,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             },
             ..StreamConfig::default()
         }
@@ -403,6 +404,7 @@ mod tests {
             width: 640,
             height: 360,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PumpEvent::Mode(priced)]);
         a.frame(1);

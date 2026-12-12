@@ -8,6 +8,7 @@
 //!
 //! Pin: `manifest_tests` below, and `library::launch::exec` for the launch half.
 
+use super::access::AccessStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -43,7 +44,7 @@ pub enum ParamKind {
     Id,
     /// ASCII digits.
     Digits,
-    /// An absolute path, checked against the plugin's declared roots at launch.
+    /// An absolute path on a local disk, checked against the plugin's roots at launch.
     Path,
     /// Extra argv elements — the operator's own flags for this program, each its own element.
     /// The one kind that may start with `-`, because flags are what it is for, and the one that
@@ -94,75 +95,211 @@ impl PluginManifest {
             .iter()
             .chain(self.files.iter())
             .chain(self.writes.iter())
-            .any(|p| p == "~" || p.starts_with("~/") || p.starts_with("~\\"))
+            .any(|p| home_spelled(p))
             || self
                 .registry
                 .iter()
                 .any(|k| k.to_ascii_uppercase().starts_with("HKCU\\"))
     }
 
-    /// What the manifest itself declares: expanded `reads` + `writes`, without operator grants.
-    pub fn declared_roots(&self) -> Vec<PathBuf> {
-        self.reads
-            .iter()
-            .chain(self.writes.iter())
-            .flat_map(|p| expand_home(p))
-            .collect()
-    }
-
-    /// Every root this plugin may reach: what it declared, plus what the operator granted it.
+    /// Every root the runner binds for this plugin, and whether it binds it writable: its
+    /// declared `reads`, a declared write that binds with no grant (under `/tmp`), and the
+    /// operator's grants. Each passes the runner's own refusal ([`AccessStore::may_bind`]), so a
+    /// manifest that names `~/.config/punktfunk` reaches nothing there, and none is a share. A
+    /// `files` root is the runner's alone: a path below it is not the plugin's to hand a launch.
     ///
     /// A package cannot know where someone keeps their ROMs or installs their games, so the
     /// grants are how those paths become usable without the package asking for the whole disk.
-    pub fn roots(&self) -> Vec<PathBuf> {
-        self.declared_roots()
-            .into_iter()
-            .chain(granted_roots(&self.id))
+    pub fn roots(&self) -> Vec<(PathBuf, bool)> {
+        self.roots_in(&AccessStore::open(home_of(&self.id)), true)
+    }
+
+    /// [`Self::roots`] with the grants in `store`. Without `homes`, a declared root spelled
+    /// under `~` counts for nothing: on Windows it names every profile, and the runner binds
+    /// none of them.
+    fn roots_in(&self, store: &AccessStore, homes: bool) -> Vec<(PathBuf, bool)> {
+        (self.entries_in(store, homes).into_iter())
+            .filter(|(root, _, _)| on_local_disk(root))
+            .filter(|(root, write, operator)| {
+                let real = root.canonicalize().unwrap_or_else(|_| root.clone());
+                store.may_bind(root, &real, *write, *operator)
+            })
+            .map(|(root, write, _)| (root, write))
             .collect()
     }
 
-    /// Is `candidate` inside one of the declared roots or grants? See [`Self::root_of`].
+    /// Every declared root and every grant in `store`, expanded and unfiltered, as `(root,
+    /// write, operator)`. `operator` marks a grant: only the operator's yes makes one.
+    fn entries_in(&self, store: &AccessStore, homes: bool) -> Vec<(PathBuf, bool, bool)> {
+        let grants = store.grants_for(&self.id);
+        let declared = (self.reads.iter().map(|p| (p.as_str(), false, false)))
+            .chain(self.writes.iter().map(|p| (p.as_str(), true, false)))
+            .filter(|(p, _, _)| homes || !home_spelled(p));
+        let granted =
+            (grants.iter().filter(|g| !g.files)).map(|g| (g.path.as_str(), g.write, true));
+        declared
+            .chain(granted)
+            .flat_map(|(p, write, operator)| {
+                expand_home(p)
+                    .into_iter()
+                    .map(move |r| (r, write, operator))
+            })
+            .collect()
+    }
+
+    /// Whether a launch may run `candidate` as its program or start in it: a path on a local
+    /// disk that no network spelling names, the desk user's drive table included; inside a root
+    /// ([`Self::roots`]); and outside every declared `writes` root, as spelled and where it
+    /// resolves. The package declared that write, so it may have filled it. A write grant is the
+    /// operator's yes, and a title installed into one runs from it. A path not there yet is
+    /// judged through its nearest existing folder. At `launch` no link may dangle on the way: the
+    /// plugin can still aim one into a write before the spawn.
+    pub fn launches_from(&self, candidate: &Path, launch: bool) -> bool {
+        self.launches_from_in(candidate, launch, &AccessStore::open(home_of(&self.id)))
+    }
+
+    /// [`Self::launches_from`] with the grants and the desk's network in `store`.
+    fn launches_from_in(&self, candidate: &Path, launch: bool, store: &AccessStore) -> bool {
+        let raw = candidate.to_string_lossy();
+        // `\\?\Z:\` reaches a mapped drive as `Z:\` does.
+        let plain = raw.strip_prefix(r"\\?\");
+        if !on_local_disk(candidate)
+            || store.names_network(&self.id, &raw)
+            || plain.is_some_and(|p| store.names_network(&self.id, p))
+        {
+            return false;
+        }
+        // A part that doesn't resolve yet exists is a link to nothing.
+        let dangles = || {
+            (candidate.ancestors())
+                .take_while(|a| a.canonicalize().is_err())
+                .any(|a| a.symlink_metadata().is_ok())
+        };
+        let real =
+            canonical_prefix(candidate).or_else(|| (!launch).then(|| candidate.to_path_buf()));
+        let Some(real) = real.filter(|_| !(launch && dangles())) else {
+            return false;
+        };
+        // A share is never opened to learn where it leads.
+        let unbidden: Vec<PathBuf> = (self.entries_in(store, true).into_iter())
+            .filter(|(_, write, operator)| *write && !*operator)
+            .flat_map(|(w, _, _)| {
+                let resolved = on_local_disk(&w).then(|| w.canonicalize().ok()).flatten();
+                [Some(w), resolved]
+            })
+            .flatten()
+            .collect();
+        let within = super::access::within;
+        let roots: Vec<PathBuf> = (self.roots_in(store, true).into_iter())
+            .map(|(r, _)| r)
+            .collect();
+        root_in(candidate, &roots).is_some()
+            && !(unbidden.iter()).any(|w| within(candidate, w) || within(&real, w))
+    }
+
+    /// Is `candidate` inside one of the roots? See [`Self::root_of`].
     pub fn confines(&self, candidate: &Path) -> bool {
         self.root_of(candidate).is_some()
     }
 
-    /// The most specific declared root or grant that holds `candidate`, spelled as `candidate`
-    /// spells it. A `..` segment is refused outright. Lexical first; then through the canonical
-    /// form of its nearest existing ancestor, because `/home` may be a link (`/var/home` on
-    /// Fedora Atomic), grants are stored canonical, and a rom may not be downloaded yet. A
-    /// Flatpak `--filesystem=` recreates only the links in the spelling it is given.
-    /// Windows compares the way grants are stored (`\\?\`, either slash, any case).
+    /// The most specific root ([`Self::roots`]) that holds `candidate`, spelled as `candidate`
+    /// spells it, or the network grant that holds it, as its plain UNC path. Both are judged
+    /// before anything opens the path, a network one by its spelling alone; another path off a
+    /// local disk (a device) holds nothing. See [`root_in`].
     pub fn root_of(&self, candidate: &Path) -> Option<PathBuf> {
-        if !candidate.is_absolute()
-            || candidate
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        self.root_of_in(candidate, &AccessStore::open(home_of(&self.id)))
+    }
+
+    /// [`Self::root_of`] with the network grants in `store`.
+    fn root_of_in(&self, candidate: &Path, store: &AccessStore) -> Option<PathBuf> {
+        let raw = candidate.to_string_lossy();
+        if let Some(net) = store.net_grant_for(&self.id, &raw, false) {
+            return Some(net.root);
+        }
+        if !on_local_disk(candidate) {
             return None;
         }
-        let longest = |hits: Vec<PathBuf>| hits.into_iter().max_by_key(|r| r.as_os_str().len());
-        let roots = self.roots();
-        let lexical: Vec<PathBuf> = roots
-            .iter()
-            .filter(|root| super::access::within(candidate, root))
-            .cloned()
-            .collect();
-        if !lexical.is_empty() {
-            return longest(lexical);
-        }
-        let real = canonical_prefix(candidate)?;
-        let root = longest(
-            roots
-                .iter()
-                .filter_map(|root| root.canonicalize().ok())
-                .filter(|root| super::access::within(&real, root))
-                .collect(),
-        )?;
-        let spelled = candidate
-            .ancestors()
-            .find(|a| canonical_prefix(a).as_deref() == Some(root.as_path()));
-        Some(spelled.map_or(root.clone(), Path::to_path_buf))
+        let roots: Vec<PathBuf> = self.roots().into_iter().map(|(r, _)| r).collect();
+        root_in(candidate, &roots)
     }
+
+    /// Where the host may open `candidate` itself for this plugin: the outermost root, bound
+    /// writable when `write`, that holds its real path, and that path, both canonical. The path
+    /// as spelled lies in such a root too. The host opens it beneath that root without following
+    /// a link ([`crate::emulators::handover`]): one the plugin plants reaches nothing. Only roots
+    /// the runner binds count, so on Windows a declared root under `~` is none, nor is a network
+    /// grant.
+    pub fn reaches(&self, candidate: &Path, write: bool) -> Option<(PathBuf, PathBuf)> {
+        if !on_local_disk(candidate) {
+            return None;
+        }
+        let bound = self.roots_in(&AccessStore::open(home_of(&self.id)), !cfg!(windows));
+        let roots: Vec<PathBuf> = (bound.into_iter())
+            .filter(|(_, writable)| *writable || !write)
+            .map(|(r, _)| r)
+            .collect();
+        root_in(candidate, &roots)?;
+        let real = canonical_prefix(candidate)?;
+        let root = (roots.iter().filter_map(|r| r.canonicalize().ok()))
+            .filter(|r| super::access::within(&real, r))
+            .min_by_key(|r| r.as_os_str().len())?;
+        Some((root, real))
+    }
+}
+
+/// A manifest path spelled under the runner's home: `~`, `~/…` or `~\…`.
+fn home_spelled(p: &str) -> bool {
+    p == "~" || p.starts_with("~/") || p.starts_with("~\\")
+}
+
+/// A path on a local disk: on Windows a drive prefix (`C:`, `\\?\C:`), never a share or a
+/// device, which the host would reach over the network as itself; elsewhere any absolute path.
+pub(crate) fn on_local_disk(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match p.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        Some(Component::RootDir) => cfg!(not(windows)),
+        _ => false,
+    }
+}
+
+/// The most specific of `roots` that holds `candidate`, spelled as `candidate` spells it. A `..`
+/// segment is refused outright. Lexical first; then through the canonical form of its nearest
+/// existing ancestor, because `/home` may be a link (`/var/home` on Fedora Atomic), grants are
+/// stored canonical, and a rom may not be downloaded yet. A Flatpak `--filesystem=` recreates
+/// only the links in the spelling it is given. Windows compares the way grants are stored
+/// (`\\?\`, either slash, any case).
+fn root_in(candidate: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let longest = |hits: Vec<PathBuf>| hits.into_iter().max_by_key(|r| r.as_os_str().len());
+    let lexical: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| super::access::within(candidate, root))
+        .cloned()
+        .collect();
+    if !lexical.is_empty() {
+        return longest(lexical);
+    }
+    let real = canonical_prefix(candidate)?;
+    let root = longest(
+        roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .filter(|root| super::access::within(&real, root))
+            .collect(),
+    )?;
+    let spelled = candidate
+        .ancestors()
+        .find(|a| canonical_prefix(a).as_deref() == Some(root.as_path()));
+    Some(spelled.map_or(root.clone(), Path::to_path_buf))
 }
 
 /// `p` with its nearest existing ancestor canonicalized and the rest appended as written.
@@ -264,6 +401,9 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 /// Does `value` match `kind`? Length is capped here too: every value ends up as one argv element.
+/// A path is absolute and on a local disk ([`on_local_disk`]), or a share in its plain spelling
+/// (`\\server\share\…`), judged before anything opens it. A share passes by shape alone: only a
+/// network grant confines it ([`PluginManifest::root_of`]), and this host never opens it.
 pub fn param_ok(kind: ParamKind, value: &str) -> bool {
     if value.is_empty() || value.chars().any(char::is_control) {
         return false;
@@ -283,15 +423,32 @@ pub fn param_ok(kind: ParamKind, value: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         }
         ParamKind::Digits => value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit()),
-        ParamKind::Path => value.len() <= 4096 && Path::new(value).is_absolute(),
+        ParamKind::Path => {
+            let local = Path::new(value).is_absolute() && on_local_disk(Path::new(value));
+            value.len() <= 4096 && (local || plain_share(value))
+        }
         // Handled above, before the leading-dash refusal.
         ParamKind::Args => true,
     }
 }
 
+/// `\\server\share\…` with a folder or file below the share, in backslashes: never the device
+/// forms (`\\?\UNC\…`, `\\.\…`), a climbing segment or a pattern.
+fn plain_share(value: &str) -> bool {
+    use super::netpath;
+    value.starts_with(r"\\")
+        && !value.starts_with(r"\\?")
+        && !value.starts_with(r"\\.")
+        && !value.contains('/')
+        && netpath::unc(value).is_some_and(|unc| {
+            !netpath::unsafe_path(&unc) && unc.trim_start_matches('\\').split('\\').count() >= 3
+        })
+}
+
 /// [`granted_roots`] against a chosen store dir, so a test never opens the real config.
 /// `~/` spells in a v1 grant expand through [`expand_home`], the same rule declared roots
 /// follow.
+#[cfg(test)]
 pub(crate) fn granted_roots_in(id: &str, config_dir: PathBuf) -> Vec<PathBuf> {
     crate::plugins::access::AccessStore::open(config_dir)
         .grants_for(id)
@@ -306,7 +463,8 @@ pub(crate) fn granted_roots_in(id: &str, config_dir: PathBuf) -> Vec<PathBuf> {
 ///
 /// Written by `punktfunk-host plugins grant` or an `allow` decision, never by a plugin — the
 /// file is the answer to "this package may also reach here", so nothing in the plugin lane may
-/// edit it.
+/// edit it. [`PluginManifest::roots`] reads the same file.
+#[cfg(test)]
 pub fn granted_roots(id: &str) -> Vec<PathBuf> {
     granted_roots_in(id, home_of(id))
 }
@@ -648,6 +806,200 @@ mod manifest_tests {
         assert!(!m.confines(Path::new("/etc/shadow")));
         assert!(!m.confines(Path::new("/games/../etc/shadow")));
         assert!(!m.confines(Path::new("relative/path")));
+    }
+
+    /// A root the runner refuses to bind confines nothing, and a declared write is no root until
+    /// the operator grants it.
+    #[test]
+    fn confinement_counts_only_what_the_runner_binds() {
+        let Some(home) = home_dir() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let games = tmp.path().canonicalize().unwrap();
+        let m = manifest(&["~/.config/punktfunk", "~/.ssh", games.to_str().unwrap()]);
+        assert!(!m.confines(&home.join(".config/punktfunk/mgmt-token")));
+        assert!(m
+            .reaches(&home.join(".config/punktfunk/mgmt-token"), false)
+            .is_none());
+        assert!(!m.confines(&home.join(".ssh/id_ed25519")));
+        assert!(m.reaches(&games.join("x.sav"), false).is_some());
+        assert!(
+            m.reaches(&games.join("x.sav"), true).is_none(),
+            "a read root takes no write"
+        );
+        let m = PluginManifest {
+            writes: vec!["/games/saves".into()],
+            ..manifest(&[])
+        };
+        assert!(!m.confines(Path::new("/games/saves/x.sav")));
+
+        let store = tempfile::tempdir().unwrap();
+        let saves = tempfile::tempdir().unwrap();
+        let saves = saves.path().canonicalize().unwrap();
+        AccessStore::open(store.path().to_path_buf())
+            .grant(&m.id, &saves, true, "cli")
+            .unwrap();
+        assert!(m
+            .roots_in(&AccessStore::open(store.path().to_path_buf()), true)
+            .contains(&(saves, true)));
+    }
+
+    /// A program runs from a root the plugin reads or the operator let it write, never from a
+    /// write it declared: by spelling, through a link, or once the write is a link itself.
+    #[test]
+    fn a_program_never_runs_from_a_declared_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (reads, granted) = (base.join("reads"), base.join("granted"));
+        let declared = reads.join("downloads");
+        for dir in [&declared, &granted] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            reads.join("game"),
+            declared.join("payload"),
+            granted.join("run"),
+        ] {
+            std::fs::write(file, "x").unwrap();
+        }
+        let m = PluginManifest {
+            writes: vec![declared.to_str().unwrap().into()],
+            ..manifest(&[reads.to_str().unwrap()])
+        };
+        let store = AccessStore::open(base.join("store"));
+        store.grant(&m.id, &granted, true, "cli").unwrap();
+        let runs = |p: &Path, launch| m.launches_from_in(p, launch, &store);
+        assert!(runs(&reads.join("game"), true));
+        assert!(
+            runs(&granted.join("run"), true),
+            "an operator's write grant"
+        );
+        assert!(!runs(&declared.join("payload"), true));
+        assert!(!runs(&declared, false), "a cwd follows the same rule");
+        assert!(runs(&reads, false));
+        assert!(
+            runs(&reads.join("later"), true),
+            "a title not installed yet"
+        );
+        assert!(runs(&reads.join("later"), false));
+        assert!(!runs(Path::new(r"\\nas\games\x.exe"), false));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&declared, reads.join("link")).unwrap();
+            assert!(!runs(&reads.join("link/payload"), true), "through a link");
+            std::os::unix::fs::symlink(declared.join("later"), reads.join("dangling")).unwrap();
+            assert!(
+                !runs(&reads.join("dangling"), true),
+                "a link to nothing yet"
+            );
+            assert!(!runs(&reads.join("dangling/x"), true));
+            std::fs::remove_dir_all(&declared).unwrap();
+            std::os::unix::fs::symlink(&granted, &declared).unwrap();
+            assert!(
+                !runs(&declared.join("run"), true),
+                "a write swapped for a link"
+            );
+        }
+    }
+
+    /// The host only ever opens a file it may reach as the plugin: a link in a root the plugin
+    /// writes counts at its real path.
+    #[cfg(unix)]
+    #[test]
+    fn the_host_opens_only_what_a_link_leaves_inside_the_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let m = manifest(&[root.join("game").to_str().unwrap(), root.to_str().unwrap()]);
+        let real = root.canonicalize().unwrap();
+        assert_eq!(
+            m.reaches(&root.join("game"), false),
+            Some((real.clone(), real.join("game"))),
+            "the outermost root holds it"
+        );
+        assert!(
+            m.confines(&root.join("link")),
+            "a launch only names the path"
+        );
+        assert!(m.reaches(&root.join("link"), false).is_none());
+    }
+
+    /// A share is a path by its plain spelling alone, and no manifest root confines one: only a
+    /// network grant does. A device spelling, a share root, a climb or a pattern is no path.
+    #[test]
+    fn a_share_is_a_path_only_a_network_grant_confines() {
+        let unc = r"\\attacker\share\g.sfc";
+        assert!(param_ok(ParamKind::Path, unc));
+        assert!(!manifest(&[r"\\attacker\share"]).confines(Path::new(unc)));
+        for p in [
+            r"\\?\UNC\attacker\share\g.sfc",
+            r"\\.\pipe\g",
+            r"\\?\GLOBALROOT\Device\Mup\attacker\share\g.sfc",
+            r"\\attacker\share",
+            r"\\attacker\share\..\other\g.sfc",
+            r"\\attacker\share\*.sfc",
+        ] {
+            assert!(!param_ok(ParamKind::Path, p), "{p}");
+        }
+        #[cfg(windows)]
+        {
+            for p in [
+                unc,
+                r"\\?\UNC\attacker\share\g.sfc",
+                r"\\.\pipe\g",
+                r"\\?\GLOBALROOT\Device\Mup\attacker\share\g.sfc",
+                r"\??\UNC\attacker\share\g.sfc",
+            ] {
+                assert!(!on_local_disk(Path::new(p)), "{p}");
+            }
+            assert!(on_local_disk(Path::new(r"C:\Games\g.sfc")));
+            assert!(on_local_disk(Path::new(r"\\?\C:\Games\g.sfc")));
+            assert!(param_ok(ParamKind::Path, r"C:\Games\g.sfc"));
+        }
+    }
+
+    /// A launch path under a network grant is confined in the spelling the plugin used and in
+    /// its UNC spelling, by spelling alone; the host never opens one for a plugin.
+    #[test]
+    fn a_network_grant_confines_a_launch_path_by_its_spelling() {
+        use super::super::netpath::{Drive, FakeNet};
+        let tmp = tempfile::tempdir().unwrap();
+        let net = FakeNet::default();
+        net.map('Z', Drive::Share(r"\\nas\games".into()));
+        net.answer(r"\\nas\games\roms", Ok(r"\\nas\games\roms"));
+        let store = AccessStore::open(tmp.path().to_path_buf()).with_net(std::sync::Arc::new(net));
+        let m = manifest(&[]);
+        store
+            .grant(&m.id, Path::new(r"Z:\roms"), false, "cli")
+            .unwrap();
+        let root = Some(PathBuf::from(r"\\nas\games\roms"));
+        for spelled in [r"Z:\roms\snes\x.sfc", r"\\nas\games\roms\snes\x.sfc"] {
+            assert_eq!(m.root_of_in(Path::new(spelled), &store), root, "{spelled}");
+            assert!(m.reaches(Path::new(spelled), false).is_none(), "{spelled}");
+        }
+        for outside in [r"\\nas\games\other\x.sfc", r"Z:\roms\..\other\x.sfc"] {
+            assert_eq!(m.root_of_in(Path::new(outside), &store), None, "{outside}");
+        }
+    }
+
+    /// A program on a drive the desk user mapped is on a share: the drive table decides before
+    /// anything opens it, and a letter nobody can tell yet runs nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_on_a_mapped_drive_never_runs() {
+        use super::super::netpath::{Drive, FakeNet};
+        let tmp = tempfile::tempdir().unwrap();
+        let net = FakeNet::default();
+        net.map('Z', Drive::Share(r"\\nas\games".into()));
+        net.map('Y', Drive::SignedOut { host_has: false });
+        let store = AccessStore::open(tmp.path().to_path_buf()).with_net(std::sync::Arc::new(net));
+        let m = manifest(&[r"X:\games", r"Y:\games", r"Z:\games"]);
+        let runs = |exe: &str| m.launches_from_in(Path::new(exe), false, &store);
+        assert!(runs(r"X:\games\x.exe"), "a local drive");
+        for exe in [r"Z:\games\x.exe", r"\\?\Z:\games\x.exe", r"Y:\games\x.exe"] {
+            assert!(!runs(exe), "{exe}");
+        }
     }
 
     /// Fedora Atomic: a root spelled under the `/home` link confines the canonical `/var/home`

@@ -24,9 +24,9 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         // `mgmt::device_auth`.
         ("POST", "/api/v1/auth/device/challenge", false, false),
         ("POST", "/api/v1/auth/device/token", false, false),
-        // A person's session on their own seat host: `require_auth` exempts the session path,
-        // whose ticket or token is the proof, the person lane reads its own profile, and
-        // verifying one is the admin lane's.
+        // A person's session on their own seat host: opening one and verifying one are the
+        // admin lane's, `require_auth` exempts ending one, whose token is the proof, and the
+        // person lane reads its own profile.
         ("POST", "/api/v1/auth/person/session", false, false),
         ("DELETE", "/api/v1/auth/person/session", false, false),
         ("GET", "/api/v1/auth/person/profile", false, false),
@@ -75,6 +75,10 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         // Moving the box's host between the owner's session and a system service is root work
         // the operator starts: neither lane.
         ("PUT", "/api/v1/profiles/door", false, false),
+        // The physical desk is the box's: only the operator gives a controller away.
+        ("GET", "/api/v1/profiles/pads", false, false),
+        ("PUT", "/api/v1/profiles/pads/{key}", false, false),
+        ("PUT", "/api/v1/profiles/pads/{key}/label", false, false),
         ("POST", "/api/v1/profiles", false, false),
         ("PUT", "/api/v1/profiles/default", false, false),
         ("PUT", "/api/v1/profiles/{id}", false, false),
@@ -152,7 +156,7 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         // Per-device display settings. Same lane as the host-wide policy above and
         // deliberately no stricter: this route changes ONE device's behaviour, while
         // `PUT /display/settings` changes every device's. A paired device may PUT its own
-        // row's `screen` alone; the handler refuses the rest (`a_device_sets_only_its_own_screen`).
+        // row's pick alone; the handler refuses the rest (`a_device_writes_only_its_own_pick`).
         ("GET", "/api/v1/display/clients/{fingerprint}", true, false),
         ("PUT", "/api/v1/display/clients/{fingerprint}", true, true),
         (
@@ -188,12 +192,24 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         ("DELETE", "/api/v1/session/settings", true, true),
         // A device ends only games it launched; the handler scopes it.
         ("POST", "/api/v1/game/end", true, true),
+        // A game on the host's own screen: a device with the launch grant, from this machine.
+        // Never a plugin.
+        ("POST", "/api/v1/game/launch", false, true),
         // A seat's held launch: only the host with the plugins lets it go.
         ("POST", "/api/v1/game/holds/{token}/release", false, false),
+        // `punktfunk-host play` in Steam's tree, on the host's own token: never a plugin or a
+        // device, since a handoff hands out a command line.
+        ("POST", "/api/v1/game/handoff", false, false),
+        ("POST", "/api/v1/game/handoff/{token}", false, false),
+        // The Decky plugin syncs the desk's Steam through `ctl steam`, on the host's own token.
+        ("GET", "/api/v1/steam/entries", false, false),
+        ("PUT", "/api/v1/steam/entries", false, false),
         // Library writes are plugin-lane (scanner job); privileged fields inside the payload
         // are refused in the handler — see `plugin_lane_cannot_set_command_execution_fields`.
         ("GET", "/api/v1/library", true, true),
         ("GET", "/api/v1/library/page", true, true),
+        // A device hears that the library changed; plugins have the whole bus at `/events`.
+        ("GET", "/api/v1/library/changes", false, true),
         ("GET", "/api/v1/library/art/{id}/{kind}", true, true),
         ("GET", "/api/v1/library/scanners", true, false),
         // A device turns a source off or on for the locked profile it is the person of.
@@ -282,6 +298,11 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         // so the overview and decide routes admit neither lane.
         ("POST", "/api/v1/plugin-access/requests", true, false),
         ("GET", "/api/v1/plugin-access/requests", true, false),
+        // A plugin's files in its own network grants, on its own token alike; never a device's.
+        ("GET", "/api/v1/plugin-access/net/tree", true, false),
+        ("GET", "/api/v1/plugin-access/net/file", true, false),
+        ("PUT", "/api/v1/plugin-access/net/file", true, false),
+        ("POST", "/api/v1/plugin-access/net/change", true, false),
         ("GET", "/api/v1/plugin-access", false, false),
         // A managed emulator's program is what a plugin's launch template points at; installing is
         // the operator's, like every install.
@@ -324,11 +345,11 @@ fn every_route_is_classified_for_the_plugin_and_cert_lanes() {
         ("DELETE", "/api/v1/store/sources/{name}", false, false),
         ("GET", "/api/v1/store/runtime", false, false),
         ("POST", "/api/v1/store/runtime", false, false),
-        // Updates: `apply` runs an installer / the root helper.
         // Host settings: operator only. A plugin or a device must not reopen GameStream.
         ("GET", "/api/v1/host/settings", false, false),
         ("PATCH", "/api/v1/host/settings", false, false),
         ("GET", "/api/v1/host/audio/apps", false, false),
+        // Updates: `apply` runs an installer / the root helper.
         ("GET", "/api/v1/update/status", false, false),
         ("POST", "/api/v1/update/check", false, false),
         ("POST", "/api/v1/update/apply", false, false),
@@ -529,7 +550,7 @@ async fn only_the_operator_writes_a_profile_s_layer() {
         (status, &body["code"]),
         (StatusCode::NOT_FOUND, &"profile_unknown".into())
     );
-    // An empty `as` names nobody: the plugin's own switch on the box, as before.
+    // An empty `as` names nobody: the plugin's own switch on the box.
     let req = json_req(
         Method::PUT,
         "/api/v1/library/scanners/demo?as=",
@@ -739,6 +760,11 @@ fn every_route_has_a_side_on_the_door() {
         ("DELETE", "/api/v1/session/settings", false),
         ("POST", "/api/v1/game/end", false),
         ("POST", "/api/v1/game/holds/{token}/release", false),
+        ("POST", "/api/v1/game/launch", false),
+        ("POST", "/api/v1/game/handoff", false),
+        ("POST", "/api/v1/game/handoff/{token}", false),
+        ("GET", "/api/v1/steam/entries", false),
+        ("PUT", "/api/v1/steam/entries", false),
         // Moonlight is the owner's row's: the door never serves it.
         ("GET", "/api/v1/pair", false),
         ("POST", "/api/v1/pair/pin", false),
@@ -763,6 +789,9 @@ fn every_route_has_a_side_on_the_door() {
         ("GET", "/api/v1/profiles/doctor", true),
         ("GET", "/api/v1/profiles/windows-accounts", true),
         ("PUT", "/api/v1/profiles/door", true),
+        ("GET", "/api/v1/profiles/pads", true),
+        ("PUT", "/api/v1/profiles/pads/{key}", true),
+        ("PUT", "/api/v1/profiles/pads/{key}/label", true),
         ("GET", "/api/v1/profiles/enumerate", true),
         ("GET", "/api/v1/profiles/seating", true),
         ("PUT", "/api/v1/profiles/seating", true),
@@ -805,6 +834,7 @@ fn every_route_has_a_side_on_the_door() {
         // sources and its downloads are the owner's host's.
         ("GET", "/api/v1/library", true),
         ("GET", "/api/v1/library/page", true),
+        ("GET", "/api/v1/library/changes", true),
         ("GET", "/api/v1/library/art/{id}/{kind}", true),
         ("GET", "/api/v1/library/custom/{id}", false),
         ("POST", "/api/v1/library/custom", false),
@@ -850,6 +880,10 @@ fn every_route_has_a_side_on_the_door() {
         ("GET", "/api/v1/plugin-access", false),
         ("GET", "/api/v1/plugin-access/requests", false),
         ("POST", "/api/v1/plugin-access/requests", false),
+        ("GET", "/api/v1/plugin-access/net/tree", false),
+        ("GET", "/api/v1/plugin-access/net/file", false),
+        ("PUT", "/api/v1/plugin-access/net/file", false),
+        ("POST", "/api/v1/plugin-access/net/change", false),
         ("POST", "/api/v1/plugin-access/{plugin}/decide", false),
         ("POST", "/api/v1/plugin-access/{plugin}/release", false),
         ("GET", "/api/v1/store/catalog", false),
@@ -969,18 +1003,22 @@ fn every_device_route_has_a_side_on_the_door() {
         ("POST", "/api/v1/profiles/{id}/unlock-challenge"),
         ("GET", "/api/v1/library"),
         ("GET", "/api/v1/library/page"),
+        ("GET", "/api/v1/library/changes"),
         ("GET", "/api/v1/library/art/{id}/{kind}"),
     ];
     // What the owner's host answers as the device: installs land in the box's shared game files,
-    // and a person's writes in the library that host writes.
+    // a person's writes in the library that host writes, and a launch on the screen it plays.
     let owner: Vec<(&str, &str)> = [
         ("POST", "/api/v1/library/install/{id}"),
         ("DELETE", "/api/v1/library/install/{id}"),
         ("POST", "/api/v1/library/install/{id}/pause"),
+        ("POST", "/api/v1/game/launch"),
     ]
     .into_iter()
     .chain(punktfunk_core::mgmt_routes::PERSON.iter().copied())
     .collect();
+    // From this machine the owner's host, which plays the box's screen; else the device's seat.
+    const DESK: &[(&str, &str)] = &[("POST", "/api/v1/game/end")];
 
     let doc: serde_json::Value = serde_json::from_str(&openapi_json()).unwrap();
     let mut device: Vec<(Method, &str)> = Vec::new();
@@ -996,6 +1034,8 @@ fn every_device_route_has_a_side_on_the_door() {
                 None
             } else if owner.contains(&row) {
                 Some(Side::Owner)
+            } else if DESK.contains(&row) {
+                Some(Side::Desk)
             } else {
                 Some(Side::Seat)
             };
@@ -1007,7 +1047,7 @@ fn every_device_route_has_a_side_on_the_door() {
             device.push((method, rest));
         }
     }
-    for (method, path) in DOOR_OWN.iter().chain(&owner) {
+    for (method, path) in DOOR_OWN.iter().chain(&owner).chain(DESK) {
         let rest = path.strip_prefix("/api/v1/").unwrap();
         assert!(
             device.iter().any(|(m, p)| m == method && *p == rest),

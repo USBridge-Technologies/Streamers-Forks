@@ -20,10 +20,31 @@ pub(super) fn steam_runtime_dir(inst: u64) -> std::path::PathBuf {
     std::path::Path::new(&base).join(format!("punktfunk-steam-{inst}"))
 }
 
-/// Nested refresh: client's rate, capped by `PUNKTFUNK_MAX_FPS` (off by default). This is the
-/// game's clamp, not the session — encode still repeats the held frame at the client's rate.
+/// Nested refresh: client's rate, capped by `PUNKTFUNK_MAX_FPS` (`HostConfig::game_fps`). This is
+/// the game's clamp, not the session — encode still repeats the held frame at the client's rate.
 pub(super) fn game_hz(session_hz: u32) -> u32 {
     pf_host_config::config().game_fps(session_hz).max(1)
+}
+
+/// The rate a session at `mode` runs on a gamescope this host spawns, in millihertz: the
+/// mode's own where the binary runs a fraction, else whole hertz.
+pub(super) fn session_mhz(mode: Mode) -> u32 {
+    if gamescope_runs_exact_rates() {
+        mode.millihz()
+    } else {
+        mode.refresh_hz.saturating_mul(1000)
+    }
+}
+
+/// [`game_hz`] in millihertz: the session's fraction, unless a cap moved the game off the
+/// session's rate.
+pub(super) fn game_mhz(mode: Mode) -> u32 {
+    let hz = game_hz(mode.refresh_hz.max(1));
+    if hz == mode.refresh_hz {
+        session_mhz(mode)
+    } else {
+        hz.saturating_mul(1000)
+    }
 }
 
 /// Add the compositor-side arguments shared by every bare gamescope spawn. `steam_mode` belongs
@@ -35,37 +56,67 @@ pub(super) fn game_hz(session_hz: u32) -> u32 {
 /// frames nobody asked for, while capture and the wire keep running at the client's own rate.
 fn add_bare_gamescope_args(
     command: &mut Command,
-    w: u32,
-    h: u32,
-    hz: u32,
+    mode: Mode,
     steam_mode: bool,
     grab_cursor: bool,
     hdr: bool,
+    mm: Option<(u16, u16)>,
 ) {
+    let hz = mode.refresh_hz.max(1);
+    // `60`, or `59.940` for a gamescope that reads a decimal.
+    let rate = punktfunk_core::config::hz_decimal(game_mhz(mode));
     command
         .args(["--backend", "headless"])
-        .args(["-W", &w.to_string()])
-        .args(["-H", &h.to_string()])
-        .args(["-r", &game_hz(hz).to_string()]);
+        .args(["-W", &mode.width.to_string()])
+        .args(["-H", &mode.height.to_string()])
+        .args(["-r", &rate])
+        .args(device_args(pf_gpu::linux_named_gpu().as_ref()));
     if steam_mode {
         command.arg("--steam");
     }
     if grab_cursor {
         command.arg("--force-grab-cursor");
     }
-    command.args(our_flags(hdr, game_hz(hz)));
+    command.args(our_flags(hdr, game_hz(hz), mm));
     // `-r` is already the reported refresh. This adds the rest of the advertised set.
     command.args(refresh_rate_args(hz));
     command.args(["--xwayland-count", "1", "--"]);
 }
 
-/// Our compositor flags, the set [`verify_managed_spawn_flags`] checks. Every spawn path passes
-/// them; the refresh list travels separately (argv or `CUSTOM_REFRESH_RATES`).
-pub(super) fn our_flags(hdr: bool, game_hz: u32) -> Vec<String> {
+/// `--prefer-vk-device` for a GPU the operator named, so the capture is composited where the
+/// encoder reads it and the game inside renders there too. On auto gamescope keeps Mesa's first
+/// device, the boot-VGA GPU [`pf_gpu::linux_render_node`] falls back to. Twin cards share
+/// vendor:device, so gamescope takes the first of them.
+fn device_args(named: Option<&pf_gpu::GpuInfo>) -> Vec<String> {
+    named
+        .map(|g| {
+            vec![
+                "--prefer-vk-device".to_string(),
+                format!("{:04x}:{:04x}", g.vendor_id, g.device_id),
+            ]
+        })
+        .unwrap_or_default()
+}
+
+/// Our compositor flags, the set [`verify_managed_spawn_flags`] checks, and the client's screen
+/// size `mm`. Every spawn path passes them; the refresh list travels separately (argv or
+/// `CUSTOM_REFRESH_RATES`).
+pub(super) fn our_flags(hdr: bool, game_hz: u32, mm: Option<(u16, u16)>) -> Vec<String> {
     let mut flags = hdr_args(hdr);
     flags.extend(cursor_args());
     flags.extend(adaptive_sync_args(game_hz));
+    flags.extend(size_args(mm, gamescope_takes_output_size()));
     flags
+}
+
+/// `--output-size-mm`: the size the picture has on the client's screen. gamescope's display
+/// reports it, and Steam scales its interface as it would on that screen. `takes`: this
+/// gamescope knows the flag. No whitespace in the value: the managed paths word-split it.
+fn size_args(mm: Option<(u16, u16)>, takes: bool) -> Vec<String> {
+    match mm.filter(|&(w, h)| takes && w > 0 && h > 0) {
+        Some((w, h)) => vec!["--output-size-mm".to_string(), format!("{w}x{h}")],
+        None => Vec::new(),
+    }
 }
 
 /// Shared by all three spawn paths — a kept display is keyed on `hdr`. Headless hardcodes
@@ -103,9 +154,37 @@ fn cursor_args() -> Vec<String> {
     args
 }
 
-/// Paint-on-commit + `--framerate-limit` at the same rate as `-r`. The two travel together: VRR
-/// stops pacing to the refresh grid, so a FIFO game would otherwise run unbounded. Gated on the
-/// probe so argv means what it says. `PUNKTFUNK_GAMESCOPE_VRR=0` opts out.
+/// The box's own MangoHud config, starting hidden: its `toggle_hud` key shows it.
+const MANGOAPP_HIDDEN: &str = "read_cfg,no_display";
+
+/// `MANGOHUD_CONFIG` for a spawn's mangoapp, or `None` to leave the env alone. A Steam spawn
+/// reads a file instead ([`mangoapp_file_wanted`]). A `MANGOHUD_CONFIG` the box already sets stands.
+fn mangoapp_config(
+    mangoapp: bool,
+    steam_mode: bool,
+    box_config: Option<&str>,
+) -> Option<&'static str> {
+    (mangoapp && !steam_mode && box_config.is_none_or(str::is_empty)).then_some(MANGOAPP_HIDDEN)
+}
+
+/// What a Steam spawn's mangoapp reads first. Steam's performance overlay slider rewrites it.
+const MANGOAPP_FILE_HIDDEN: &str = "no_display\n";
+
+/// Whether a Steam spawn gets [`MANGOAPP_FILE_HIDDEN`] as its `MANGOHUD_CONFIGFILE`. Gamescope's
+/// own file ends in a NUL that MangoHud cannot parse, so mangoapp would start shown. A file the
+/// box names stands.
+fn mangoapp_file_wanted(mangoapp: bool, steam_mode: bool, box_file: Option<&str>) -> bool {
+    mangoapp && steam_mode && box_file.is_none_or(str::is_empty)
+}
+
+/// That file for the spawn that writes `log`, so teardown finds it beside the log.
+pub(super) fn mangoapp_file(log: &std::path::Path) -> std::path::PathBuf {
+    log.with_extension("mangohud.conf")
+}
+
+/// Paint-on-commit + `--framerate-limit` at [`game_hz`], the whole-hertz form of `-r`. The two
+/// travel together: VRR stops pacing to the refresh grid, so a FIFO game would otherwise run
+/// unbounded. Gated on the probe so argv means what it says. `PUNKTFUNK_GAMESCOPE_VRR=0` opts out.
 fn adaptive_sync_args(game_hz: u32) -> Vec<String> {
     if !pf_host_config::config().gamescope_vrr || !gamescope_paints_on_commit() {
         return Vec::new();
@@ -217,19 +296,22 @@ pub(super) fn resolved_spawn_app(cmd: Option<&str>) -> Option<String> {
 
 /// `None` app is `sleep infinity`. The wrapper relays `LIBEI_SOCKET`, applies the
 /// nested environment, and runs the launch value as the shell command its source promises.
-/// The WSI layer stays out of gamescope's own Vulkan process. Only a direct flatpak launch sees
-/// gamescope's Wayland socket ([`shape_flatpak_command`]); a nested Steam sees no Wayland at all
-/// ([`steam_runtime_dir_script`]), and everything else gets [`GDK_X11`]. Gamescope and the game
-/// write to [`spawn_log_path`] of `inst`, kept under [`LOG_CAP`].
+/// The WSI layer stays out of gamescope's own Vulkan process. Every launch gets [`GDK_X11`]. Only
+/// a direct flatpak launch sees gamescope's Wayland socket ([`shape_flatpak_command`]); a nested
+/// Steam sees no Wayland at all ([`steam_runtime_dir_script`]). An installed mangoapp
+/// runs hidden ([`mangoapp_config`], [`mangoapp_file_wanted`]); gamescope tells a nested Steam
+/// it is there. Gamescope and the game write to
+/// [`spawn_log_path`] of `inst`, kept under [`LOG_CAP`]. Gamescope starts unraised
+/// ([`pf_frame::thread_qos::unraised`]): the nested game is its child and takes its nice.
 pub(super) fn spawn(
-    w: u32,
-    h: u32,
-    hz: u32,
+    mode: Mode,
     app: Option<String>,
     inst: u64,
     hdr: bool,
+    mm: Option<(u16, u16)>,
     iso: Option<&crate::SessionIsolation>,
 ) -> Result<Child> {
+    let (w, h, hz) = (mode.width, mode.height, mode.refresh_hz.max(1));
     let log = spawn_log_path(inst);
     // Real app vs `sleep infinity` keep-alive: scopes the game-only cursor-grab flag below.
     let game_launch = app.is_some();
@@ -262,7 +344,27 @@ pub(super) fn spawn(
     if let Some(path) = discovery::reaper_path_env() {
         cmd.env("PATH", path);
     }
-    add_bare_gamescope_args(&mut cmd, w, h, hz, steam_mode, grab_cursor, hdr);
+    // Only the capture patch carries the overlay into the stream.
+    let mangoapp = gamescope_can_composite_external_overlay() && discovery::mangoapp_installed();
+    if mangoapp {
+        cmd.arg("--mangoapp");
+    }
+    let box_config = crate::with_env_lock(|| std::env::var("MANGOHUD_CONFIG").ok());
+    let mangoapp_env = mangoapp_config(mangoapp, steam_mode, box_config.as_deref());
+    if let Some(config) = mangoapp_env {
+        cmd.env("MANGOHUD_CONFIG", config);
+    }
+    let box_file = crate::with_env_lock(|| std::env::var("MANGOHUD_CONFIGFILE").ok());
+    if mangoapp_file_wanted(mangoapp, steam_mode, box_file.as_deref()) {
+        let file = mangoapp_file(&log);
+        match std::fs::write(&file, MANGOAPP_FILE_HIDDEN) {
+            Ok(()) => {
+                cmd.env("MANGOHUD_CONFIGFILE", &file);
+            }
+            Err(e) => tracing::warn!(error = %e, "gamescope: mangoapp config not written"),
+        }
+    }
+    add_bare_gamescope_args(&mut cmd, mode, steam_mode, grab_cursor, hdr, mm);
     let wsi = WsiPlan::resolve();
     if wsi == WsiPlan::DistroDisabled {
         // `hdr` is a field, not a gate: the layer is missing either way, and so is the fix.
@@ -274,19 +376,20 @@ pub(super) fn spawn(
         );
     }
     let mut nested_env = wsi.env(hdr);
-    // A flatpak's Wayland socket rides its command; GTK in anything else stays on Xwayland.
-    let flatpak = shape_flatpak_command(&app);
-    if flatpak.is_none() {
-        nested_env.push((GDK_X11.0, GDK_X11.1.to_string()));
-    }
-    let app = flatpak.unwrap_or(app);
+    // GTK stays on Xwayland. A flatpak drops this env; its pin rides its command.
+    nested_env.push((GDK_X11.0, GDK_X11.1.to_string()));
+    let app = shape_flatpak_command(&app).unwrap_or(app);
     let steam_dir = is_steam_launch(&app).then(|| steam_runtime_dir(inst));
-    let script = nested_wrapper_script(
+    let mut script = nested_wrapper_script(
         &relay,
         splash_exe.is_some(),
         &nested_env,
         steam_dir.as_deref(),
     );
+    // Off Steam only mangoapp starts hidden: a game's own MangoHud keeps the box's config.
+    if mangoapp_env.is_some() {
+        script.insert_str(0, "unset MANGOHUD_CONFIG; ");
+    }
     cmd.args(["sh", "-c", &script, "sh"]);
     if let Some(exe) = &splash_exe {
         cmd.arg(exe);
@@ -330,7 +433,7 @@ pub(super) fn spawn(
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
     tracing::info!(
-        w, h, hz, steam_mode, hdr, ?wsi,
+        w, h, hz, steam_mode, hdr, mangoapp, ?wsi,
         bin = %gamescope_bin(),
         game_cap = %game_cap(game_hz(hz)),
         splash = splash_exe.is_some(),
@@ -339,7 +442,7 @@ pub(super) fn spawn(
         log = %log.display(),
         "spawning gamescope (headless)"
     );
-    let child = cmd
+    let child = pf_frame::thread_qos::unraised(&mut cmd)
         .spawn()
         .context("spawn gamescope (is it installed? `apt install gamescope`)")?;
     cap_log_while_it_exists(log);
@@ -452,6 +555,8 @@ pub(super) struct GamescopeProc {
     pub(super) steam_home: Option<std::path::PathBuf>,
     /// That Steam's [`steam_runtime_dir`], removed at teardown.
     pub(super) steam_dir: Option<std::path::PathBuf>,
+    /// This spawn asked the desktop's Steam to quit, so teardown starts it again.
+    pub(super) freed_desktop_steam: bool,
     pub(super) started: Instant,
 }
 
@@ -500,11 +605,16 @@ impl Drop for GamescopeProc {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if self.freed_desktop_steam {
+            give_desktop_steam_back();
+        }
         // Clear the relayed EIS socket name so an injector can't reconnect to this now-dead
         // session's socket between sessions (the stale path is the "Connection refused").
         let _ = std::fs::remove_file(&self.relay);
-        // Drop this spawn's per-instance log so `$XDG_RUNTIME_DIR` doesn't accumulate them.
+        // Drop this spawn's per-instance log and mangoapp file so `$XDG_RUNTIME_DIR` doesn't
+        // accumulate them.
         let _ = std::fs::remove_file(&self.log);
+        let _ = std::fs::remove_file(mangoapp_file(&self.log));
         if let Some(dir) = &self.steam_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -525,6 +635,21 @@ fn exe_for_children(exe: std::path::PathBuf) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_gpu_pins_the_compositor_and_auto_leaves_it() {
+        let arc = pf_gpu::GpuInfo {
+            id: String::new(),
+            name: String::new(),
+            vendor_id: pf_gpu::VENDOR_INTEL,
+            device_id: 0xe20b,
+            occurrence: 0,
+            vram_bytes: 0,
+            handle: Default::default(),
+        };
+        assert_eq!(device_args(Some(&arc)), ["--prefer-vk-device", "8086:e20b"]);
+        assert!(device_args(None).is_empty());
+    }
 
     /// After an in-place upgrade the running host's exe link reads `… (deleted)`; the
     /// wrapper must still find a splash binary to exec.
@@ -555,6 +680,19 @@ mod tests {
             "without the force flag the headless connector reports no HDR support, so the WSI \
              layer advertises no HDR surfaces and games render SDR"
         );
+    }
+
+    /// A gamescope below the flag's level refuses it and does not start, so the size goes only
+    /// to one that takes it. A screen that states no size, or half of one, adds nothing.
+    #[test]
+    fn the_screen_size_goes_only_to_a_gamescope_that_takes_it() {
+        assert_eq!(
+            size_args(Some((598, 336)), true),
+            ["--output-size-mm", "598x336"]
+        );
+        assert!(size_args(Some((598, 336)), false).is_empty());
+        assert!(size_args(None, true).is_empty());
+        assert!(size_args(Some((598, 0)), true).is_empty());
     }
 
     /// The rate set rides into both managed sessions inside an unquoted `${PF_HDR_ARGS}`, which the
@@ -635,6 +773,38 @@ mod tests {
              Environment=\"XKB_DEFAULT_OPTIONS=ctrl:nocaps, compose:ralt\"\n"
         );
         assert_eq!(environment_lines(&[]), "");
+    }
+
+    /// mangoapp starts hidden on the box's config, except where Steam or the box decides.
+    #[test]
+    fn mangoapp_starts_hidden_unless_steam_or_the_box_decides() {
+        assert_eq!(mangoapp_config(true, false, None), Some(MANGOAPP_HIDDEN));
+        assert_eq!(
+            mangoapp_config(true, false, Some("")),
+            Some(MANGOAPP_HIDDEN)
+        );
+        assert_eq!(mangoapp_config(true, true, None), None);
+        assert_eq!(mangoapp_config(true, false, Some("fps_only")), None);
+        assert_eq!(mangoapp_config(false, false, None), None);
+    }
+
+    /// A Steam spawn's mangoapp starts hidden from its own file, unless the box names one.
+    #[test]
+    fn steam_mangoapp_reads_a_hidden_file_unless_the_box_names_one() {
+        assert!(mangoapp_file_wanted(true, true, None));
+        assert!(mangoapp_file_wanted(true, true, Some("")));
+        assert!(!mangoapp_file_wanted(
+            true,
+            true,
+            Some("/etc/mangohud.conf")
+        ));
+        assert!(!mangoapp_file_wanted(true, false, None));
+        assert!(!mangoapp_file_wanted(false, true, None));
+        let log = std::path::Path::new("/run/user/1000/punktfunk-gamescope-7.log");
+        assert_eq!(
+            mangoapp_file(log),
+            std::path::Path::new("/run/user/1000/punktfunk-gamescope-7.mangohud.conf")
+        );
     }
 
     #[test]

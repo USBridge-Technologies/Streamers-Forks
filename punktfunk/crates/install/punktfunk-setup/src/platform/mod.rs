@@ -3,7 +3,7 @@
 //! A winget backend produces the same `Step`s and every UI renders them unchanged
 //! (`design/installer-v2.md` D3). Nothing above this module knows apt or pacman.
 //!
-//! Install commands are generated from the embedded `data/platforms.json`, so the D6
+//! Install commands are generated from the embedded `packaging/platforms.json`, so the D6
 //! "verbatim" promise holds by construction. What can still drift is the split — which
 //! entry is the repo block and which is the install — so `shape` tests pin every family.
 
@@ -17,7 +17,7 @@ use crate::plan::{switch_pkgs, Level, Step, StepAction};
 use crate::seam::{BasePaths, CommandRunner};
 
 /// The single source for every install line (`design/installer-v2.md` D6).
-const PLATFORMS_JSON: &str = include_str!("../../../../../data/platforms.json");
+const PLATFORMS_JSON: &str = include_str!("../../../../../packaging/platforms.json");
 
 /// Removes the stable section, the canary section, or both.
 const PACMAN_RM_REPO: &str =
@@ -26,7 +26,7 @@ const PACMAN_RM_REPO: &str =
 fn platforms() -> &'static serde_json::Value {
     static PARSED: OnceLock<serde_json::Value> = OnceLock::new();
     PARSED.get_or_init(|| {
-        serde_json::from_str(PLATFORMS_JSON).expect("data/platforms.json is not valid JSON")
+        serde_json::from_str(PLATFORMS_JSON).expect("packaging/platforms.json is not valid JSON")
     })
 }
 
@@ -81,6 +81,7 @@ pub fn backend(family: Family) -> &'static dyn PkgBackend {
     match family {
         Family::Apt => &Apt,
         Family::Dnf => &Dnf,
+        Family::Zypper => &Zypper,
         Family::Pacman => &Pacman,
         Family::Sysext => &Sysext,
         Family::Steamos => &Steamos,
@@ -97,8 +98,8 @@ fn compose_install(base_line: &str, choices: &Choices) -> String {
     }
 }
 
-/// Reuse the family's flags; a hand-written `pacman -S` dropped `-Syu` and failed
-/// "target not found" against a never-fetched repo.
+/// Reuse the family's flags: a bare `pacman -S` without the line's `-Syu` fails "target not
+/// found" against a never-fetched repo.
 fn client_only(base_line: &str) -> String {
     let head: Vec<&str> = base_line
         .split_whitespace()
@@ -244,21 +245,97 @@ impl PkgBackend for Dnf {
     }
 
     fn current_channel(&self, paths: &BasePaths, _run: &dyn CommandRunner) -> Option<Channel> {
-        let text = paths.read(&paths.etc("yum.repos.d/punktfunk.repo"))?;
-        let canary = text
-            .lines()
-            .any(|l| l.starts_with("baseurl=") && l.contains("-canary"));
-        Some(if canary {
-            Channel::Canary
-        } else {
-            Channel::Stable
-        })
+        rpm_repo_channel(paths, "yum.repos.d/punktfunk.repo")
     }
 
     fn installed_pf(&self, run: &dyn CommandRunner) -> Vec<String> {
-        run.probe("rpm", &["-qa", "--qf", "%{NAME} ", "punktfunk*"])
-            .map(|o| o.stdout.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default()
+        rpm_installed(run)
+    }
+}
+
+/// The channel an rpm repo file under `/etc` points at: a `-canary` group in its `baseurl`.
+fn rpm_repo_channel(paths: &BasePaths, repo_file: &str) -> Option<Channel> {
+    let text = paths.read(&paths.etc(repo_file))?;
+    let canary = text
+        .lines()
+        .any(|l| l.starts_with("baseurl=") && l.contains("-canary"));
+    Some(if canary {
+        Channel::Canary
+    } else {
+        Channel::Stable
+    })
+}
+
+fn rpm_installed(run: &dyn CommandRunner) -> Vec<String> {
+    run.probe("rpm", &["-qa", "--qf", "%{NAME} ", "punktfunk*"])
+        .map(|o| o.stdout.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+struct Zypper;
+
+impl PkgBackend for Zypper {
+    fn base_pkgs(&self) -> Vec<&'static str> {
+        vec!["punktfunk", "punktfunk-web", "punktfunk-scripting"]
+    }
+
+    /// The key import, the repo heredoc rejoined into one command, then the refresh that
+    /// trusts the repo's own key. Canary is the same file on the `-canary` group.
+    fn write_repo(&self, _facts: &Facts, choices: &Choices) -> Vec<Step> {
+        let (repo, _) = split_at("opensuse", "sudo zypper install");
+        let open = repo
+            .iter()
+            .position(|l| l.ends_with("<<'REPO'"))
+            .expect("the opensuse entry opens a repo heredoc");
+        let close = repo
+            .iter()
+            .position(|l| l == "REPO")
+            .expect("the opensuse entry closes its heredoc");
+        let mut file = repo[open..=close].join("\n");
+        if choices.channel == Channel::Canary {
+            file = file.replace(
+                "/rpm/opensuse-tumbleweed",
+                "/rpm/opensuse-tumbleweed-canary",
+            );
+        }
+        let mut steps: Vec<Step> = repo[..open].iter().map(Step::run).collect();
+        steps.push(Step::run(file));
+        steps.extend(repo[close + 1..].iter().map(Step::run));
+        steps
+    }
+
+    fn install(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
+        let (_, install) = split_at("opensuse", "sudo zypper install");
+        let mut steps = self.write_repo(facts, choices);
+        steps.push(Step::run(compose_install(&install[0], choices)));
+        steps
+    }
+
+    /// `install` covers up and missing; `dist-upgrade --from` is what walks a version back down.
+    fn switch(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
+        let mut steps = self.install(facts, choices);
+        steps.push(Step::run("sudo zypper dist-upgrade --from punktfunk"));
+        steps
+    }
+
+    fn uninstall(&self, facts: &Facts) -> Vec<Step> {
+        let mut steps = vec![Step::run(UNIT_TEARDOWN)];
+        if !facts.installed_pf.is_empty() {
+            steps.push(Step::run(format!(
+                "sudo zypper remove {}",
+                facts.installed_pf.join(" ")
+            )));
+        }
+        steps.push(Step::run("sudo rm -f /etc/zypp/repos.d/punktfunk.repo"));
+        steps
+    }
+
+    fn current_channel(&self, paths: &BasePaths, _run: &dyn CommandRunner) -> Option<Channel> {
+        rpm_repo_channel(paths, "zypp/repos.d/punktfunk.repo")
+    }
+
+    fn installed_pf(&self, run: &dyn CommandRunner) -> Vec<String> {
+        rpm_installed(run)
     }
 }
 
@@ -447,10 +524,9 @@ impl PkgBackend for Sysext {
 }
 
 /// SteamOS ships no package: `/usr` is read-only, so the host is compiled on the device inside
-/// a Debian distrobox ABI-matched to the running OS, which is what keeps it working across OS
-/// updates. `scripts/steamdeck/install.sh` is that build, and it also does the groups, linger,
-/// tuning and unit start every other family gets from the phases below — so this is a hand-off
-/// like Omarchy's, and it ends the run.
+/// a Debian trixie distrobox and the binary runs natively. `scripts/steamdeck/install.sh` is
+/// that build, and it also does the groups, linger, tuning and unit start every other family
+/// gets from the phases below — so this is a hand-off like Omarchy's, and it ends the run.
 struct Steamos;
 
 impl PkgBackend for Steamos {
@@ -628,9 +704,153 @@ impl PkgBackend for Flatpak {
 const UNIT_TEARDOWN: &str =
     "systemctl --user disable --now punktfunk-host punktfunk-web punktfunk-scripting 2>/dev/null || true";
 
+/// Deletes every seat but the owner's through the seat supervisor, before the packages take
+/// the supervisor away. Its `delete` removes an account it made and only lets go of a person's.
+/// A seat's line of `list` carries ` native=`; a controller's line does not.
+pub const SEATS_TEARDOWN: &str = "if command -v punktfunk-seats >/dev/null 2>&1; then \
+    sudo punktfunk-seats list | awk '/ native=/ && / owner=false /{print $1}' | \
+    while read -r id; do sudo punktfunk-seats delete \"$id\" </dev/null || true; done; fi";
+
+/// The shell that deletes what a reinstall would pick up. In the home: Punktfunk's config,
+/// data, state and cache folders, a flatpak client's data, the unit drop-ins and the tray's
+/// autostart entry. Under `/var/lib`, as root: the folders of the seat supervisor, of the door
+/// and of the updater, which package removal leaves.
+///
+/// Each path is the default one. `PUNKTFUNK_CONFIG_DIR` is not read: a folder someone pointed
+/// it at is theirs. A folder with a mount at or under it stays, because deleting through a
+/// mount empties the drive behind it.
+pub fn data_teardown() -> String {
+    teardown_script("/var/lib", "/proc/self/mounts")
+}
+
+/// [`data_teardown`] with the system folders under `var_lib` and the mount table at `mounts`.
+fn teardown_script(var_lib: &str, mounts: &str) -> String {
+    format!(
+        "c=\"${{XDG_CONFIG_HOME:-$HOME/.config}}\"; v=\"{var_lib}\"; for p in \
+         \"$c/punktfunk\" \"$c\"/systemd/user/punktfunk-*.service.d \
+         \"$c/autostart/io.unom.punktfunk.tray.desktop\" \
+         \"${{XDG_DATA_HOME:-$HOME/.local/share}}/punktfunk\" \
+         \"${{XDG_STATE_HOME:-$HOME/.local/state}}/punktfunk\" \
+         \"${{XDG_CACHE_HOME:-$HOME/.cache}}/punktfunk\" \
+         \"$HOME/.var/app/{FLATPAK_APP}\" \"$HOME/.var/app/{LEGACY_FLATPAK_APP}\" \
+         \"$v/punktfunk\" \"$v/punktfunk-seats\" \"$v/punktfunk-update\"; do \
+         [ -e \"$p\" ] || continue; \
+         if grep -qsF -e \" $p \" -e \" $p/\" \"{mounts}\"; then \
+         echo \"kept $p: a mount is inside it\"; \
+         else case \"$p\" in \"$v\"/*) sudo rm -rf \"$p\";; *) rm -rf \"$p\";; esac; fi; done"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `script` under `sh` with `bin` first on the path, `home` as its home and no other
+    /// variable, so no path of the box running the test is named.
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    fn sh(script: &str, home: &std::path::Path, bin: &std::path::Path) {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let status = std::process::Command::new("sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    fn stub(bin: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The owner's seat and a controller's line are not seats to delete.
+    #[cfg(unix)]
+    #[test]
+    fn the_seat_teardown_deletes_every_seat_but_the_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        stub(tmp.path(), "sudo", "exec \"$@\"");
+        stub(
+            tmp.path(),
+            "punktfunk-seats",
+            r#"case "$1" in
+list)
+  echo 'kid Stopped pf-seat-1 native=9779 mgmt=9783 owner=false "Kid" '
+  echo 'me Running enrico native=9780 mgmt=9784 owner=true "Me" '
+  echo 'guest Failed anna native=9781 mgmt=9785 owner=false "Guest" no session'
+  echo 'usb-1-2 owner=false Controller' ;;
+delete) echo "$2" >> "$HOME/deleted" ;;
+esac"#,
+        );
+        sh(SEATS_TEARDOWN, tmp.path(), tmp.path());
+        let deleted = std::fs::read_to_string(tmp.path().join("deleted")).unwrap();
+        assert_eq!(deleted, "kid\nguest\n");
+    }
+
+    /// Only folders named for Punktfunk go, root deletes only the system ones, and a folder
+    /// with a mount inside stays.
+    #[cfg(unix)]
+    #[test]
+    fn the_data_teardown_deletes_only_punktfunk_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let gone = [
+            ".config/punktfunk/identity",
+            ".config/systemd/user/punktfunk-host.service.d/override.conf",
+            ".config/autostart/io.unom.punktfunk.tray.desktop",
+            ".local/share/punktfunk/steam",
+            ".cache/punktfunk/library",
+            &format!(".var/app/{FLATPAK_APP}/config"),
+            &format!(".var/app/{LEGACY_FLATPAK_APP}/config"),
+            "varlib/punktfunk/identity",
+            "varlib/punktfunk-seats/ledger",
+            "varlib/punktfunk-update/result.json",
+        ];
+        let kept = [
+            ".config/other/file",
+            ".config/systemd/user/other.service.d/override.conf",
+            ".config/autostart/other.desktop",
+            ".local/share/other/file",
+            ".local/state/punktfunk/drive/file",
+            "varlib/other/file",
+        ];
+        for file in gone.iter().chain(&kept) {
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mounts = home.join("mounts");
+        let drive = home.join(".local/state/punktfunk/drive");
+        std::fs::write(
+            &mounts,
+            format!("/dev/sdb1 {} ext4 rw 0 0\n", drive.display()),
+        )
+        .unwrap();
+        stub(
+            home,
+            "sudo",
+            "echo \"$*\" >> \"$HOME/sudo.log\"\nexec \"$@\"",
+        );
+        let var_lib = home.join("varlib");
+        let script = teardown_script(var_lib.to_str().unwrap(), mounts.to_str().unwrap());
+        sh(&script, home, home);
+        for file in gone {
+            assert!(!home.join(file).exists(), "{file} stayed");
+        }
+        for file in kept {
+            assert!(home.join(file).exists(), "{file} went");
+        }
+        let as_root = std::fs::read_to_string(home.join("sudo.log")).unwrap();
+        assert_eq!(as_root.lines().count(), 3);
+        assert!(as_root
+            .lines()
+            .all(|line| line.contains("varlib/punktfunk")));
+    }
 
     // Fail the build here, not at install time on a box.
     #[test]
@@ -687,6 +907,23 @@ mod tests {
         assert_eq!(
             install,
             ["sudo dnf install punktfunk punktfunk-web punktfunk-scripting"]
+        );
+
+        let (repo, install) = split_at("opensuse", "sudo zypper install");
+        assert_eq!(repo.len(), 13, "key import, the heredoc, the refresh");
+        assert!(repo[0].starts_with("sudo rpm --import "), "{:?}", repo[0]);
+        assert_eq!(
+            repo[1],
+            "sudo tee /etc/zypp/repos.d/punktfunk.repo >/dev/null <<'REPO'"
+        );
+        assert_eq!(repo[11], "REPO");
+        assert_eq!(
+            repo[12],
+            "sudo zypper --gpg-auto-import-keys refresh punktfunk"
+        );
+        assert_eq!(
+            install,
+            ["sudo zypper install punktfunk punktfunk-web punktfunk-scripting"]
         );
 
         assert_eq!(

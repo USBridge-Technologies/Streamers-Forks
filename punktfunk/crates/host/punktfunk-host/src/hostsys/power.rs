@@ -6,13 +6,13 @@
 //! `packaging/linux/49-punktfunk-power.rules`. A foreign inhibitor or a second
 //! local user makes logind refuse, and that is a `409 blocked`. The door has no
 //! session, so `49-punktfunk-door.rules` grants it the second-user variants.
-//! Windows uses the interactive token's `SeShutdownPrivilege`. Other platforms
-//! have no executor; the mgmt route answers `501`.
+//! Windows uses the interactive token's `SeShutdownPrivilege`. macOS sleeps through IOKit and
+//! has no unprivileged public reboot or shutdown; its host restarts through the login agent or
+//! by reopening the app. Other platforms have no executor; the mgmt route answers `501`.
 //!
 //! [`probe`] and [`act`] block on a D-Bus round trip or a Win32 call. Call them
 //! from `spawn_blocking`. The dedicated thread matches
-//! [`crate::sleep_inhibit::acquire`]: zbus's blocking API cannot run on a tokio
-//! worker.
+//! [`crate::sleep_inhibit::acquire`]: a nested `block_on` panics on a tokio worker.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerVerb {
@@ -23,8 +23,12 @@ pub enum PowerVerb {
     Restart,
 }
 
-/// Exit status that asks the Windows service supervisor for an immediate relaunch.
-#[cfg_attr(not(windows), allow(dead_code, reason = "Windows service reads it"))]
+/// Exit status that asks the supervisor for an immediate relaunch: the Windows service, or the
+/// Mac login agent, which restarts on any failed exit. No other exit of the host uses it.
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "the Windows service and the Mac host read it")
+)]
 pub const RESTART_EXIT_CODE: u32 = 75;
 
 /// The `punktfunk-host*.service` user unit a `/proc/self/cgroup` places this process in.
@@ -60,10 +64,7 @@ fn restart_probe() -> Availability {
         .and_then(host_unit)
     {
         Some(_) => Availability::yes(),
-        None => Availability::refused(
-            "host_restart_no_user_service",
-            "The host is not running as its user service, so nothing would start it again",
-        ),
+        None => Availability::refused("host_restart_no_user_service"),
     }
 }
 
@@ -95,9 +96,9 @@ fn restart_act() -> Result<(), String> {
     }
 }
 
-/// Discovery publishes `reason` as `unavailable_reason` when `available` is
-/// false, so the client does not offer an action that would fail. `code` names the reason's
-/// host message `apierr_<code>`; a reason without one is the system's own words.
+/// Discovery publishes the reason as `unavailable_reason` when `available` is false, so the
+/// client does not offer an action that would fail. `code` names the reason's host message
+/// `apierr_<code>`; a reason without a code is the system's own words, in `reason`.
 pub struct Availability {
     pub available: bool,
     pub reason: Option<String>,
@@ -113,6 +114,8 @@ impl Availability {
         }
     }
 
+    /// Unavailable for the system's own words.
+    #[cfg(target_os = "linux")]
     fn no(reason: impl Into<String>) -> Availability {
         Availability {
             available: false,
@@ -121,33 +124,36 @@ impl Availability {
         }
     }
 
-    /// Unavailable for the sentence `reason`, the English of `apierr_<code>`.
-    pub(crate) fn refused(code: &'static str, reason: &str) -> Availability {
+    /// Unavailable for the reason the host message `apierr_<code>` words.
+    pub(crate) fn refused(code: &'static str) -> Availability {
         Availability {
+            available: false,
+            reason: None,
             code: Some(code),
-            ..Availability::no(reason)
         }
     }
 }
 
-/// What `verb` can do on this host. A seat host never does any of it: sleeping or restarting
-/// would take every other seat down, so the box's own host is the one executor.
+/// What `verb` can do on this host. A seat host sleeps, reboots and shuts down nothing: that
+/// would take every other seat down, so the box's own host is the one executor. It may restart
+/// its own process.
 pub fn probe(verb: PowerVerb) -> Availability {
     if pf_paths::seat::role().is_seat_host() && verb != PowerVerb::Restart {
-        return Availability::refused(
-            "host_power_seat",
-            "A seat can't sleep or shut down the host.",
-        );
+        return Availability::refused("host_power_seat");
     }
     os_probe(verb)
 }
 
 /// The invoke route answers `501` when this is false.
 pub fn supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "windows"))
+    cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    ))
 }
 
-/// One logind `Manager` call on a dedicated thread (zbus blocking cannot run on a
+/// One logind `Manager` call on a dedicated thread (a nested `block_on` panics on a
 /// tokio worker). The D-Bus error text is the reason the caller surfaces.
 #[cfg(target_os = "linux")]
 fn logind_call<T, A>(method: &'static str, args: A) -> Result<T, String>
@@ -194,15 +200,8 @@ fn os_probe(verb: PowerVerb) -> Availability {
     };
     match logind_call::<String, ()>(method, ()) {
         Ok(ans) if ans == "yes" => Availability::yes(),
-        Ok(ans) if ans == "challenge" => Availability::refused(
-            "host_power_needs_authorization",
-            "The host would need interactive authorization — is the host user in group \
-             'punktfunk' (and no second local user logged in)?",
-        ),
-        Ok(ans) if ans == "na" => Availability::refused(
-            "host_power_not_supported_here",
-            "This machine does not support it",
-        ),
+        Ok(ans) if ans == "challenge" => Availability::refused("host_power_needs_authorization"),
+        Ok(ans) if ans == "na" => Availability::refused("host_power_not_supported_here"),
         Ok(ans) => Availability::no(format!("logind answered {ans:?}")),
         Err(e) => Availability::no(format!("no logind: {e}")),
     }
@@ -232,20 +231,14 @@ fn os_probe(verb: PowerVerb) -> Availability {
             if unsafe { windows::Win32::System::Power::IsPwrSuspendAllowed() } {
                 Availability::yes()
             } else {
-                Availability::refused(
-                    "host_power_sleep_not_supported",
-                    "This machine does not support sleep",
-                )
+                Availability::refused("host_power_sleep_not_supported")
             }
         }
         PowerVerb::Reboot | PowerVerb::Shutdown => Availability::yes(),
         PowerVerb::Restart if std::env::var_os("PUNKTFUNK_SERVICE_CHILD").is_some() => {
             Availability::yes()
         }
-        PowerVerb::Restart => Availability::refused(
-            "host_restart_no_service",
-            "The host is not running under the Punktfunk service, so nothing would start it again",
-        ),
+        PowerVerb::Restart => Availability::refused("host_restart_no_service"),
     }
 }
 
@@ -302,15 +295,125 @@ pub fn act(verb: PowerVerb) -> Result<(), String> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// How a Mac host comes back from `host.restart`.
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+enum MacRestart {
+    /// The login agent starts it again after a [`RESTART_EXIT_CODE`] exit.
+    Agent,
+    /// A relauncher opens this app again once the process is gone.
+    Reopen(std::path::PathBuf),
+    /// Nothing would start it again.
+    Refused,
+}
+
+#[cfg(target_os = "macos")]
+fn mac_restart(agent: bool, bundle: Option<&std::path::Path>) -> MacRestart {
+    match (agent, bundle) {
+        (true, _) => MacRestart::Agent,
+        (false, Some(app)) => MacRestart::Reopen(app.to_path_buf()),
+        (false, None) => MacRestart::Refused,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_restart_here() -> MacRestart {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let bundle = crate::hostsys::app_loop::bundle_of(&exe).and_then(|b| b.canonicalize().ok());
+    mac_restart(crate::hostsys::app_loop::login_agent(), bundle.as_deref())
+}
+
+/// `sh` waits for `pid` to exit, then runs `opener -n` on `app` with `env` forwarded, so the
+/// app comes back on the same config folder and ports. Its own process group outlives ours.
+#[cfg(target_os = "macos")]
+fn reopener(
+    pid: u32,
+    app: &std::path::Path,
+    env: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    opener: &str,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut sh = std::process::Command::new("/bin/sh");
+    sh.arg("-c")
+        .arg("pid=$1; shift; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; exec \"$@\"")
+        .args(["sh", &pid.to_string(), opener, "-n"]);
+    for (key, value) in env {
+        let mut pair = key;
+        pair.push("=");
+        pair.push(value);
+        sh.arg("--env").arg(pair);
+    }
+    sh.arg(app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    sh
+}
+
+/// Sleep, and restart when something will start the host again. The console user may sleep the
+/// Mac, as `pmset sleepnow` does.
+#[cfg(target_os = "macos")]
+fn os_probe(verb: PowerVerb) -> Availability {
+    match verb {
+        PowerVerb::Sleep => Availability::yes(),
+        PowerVerb::Restart if mac_restart_here() != MacRestart::Refused => Availability::yes(),
+        PowerVerb::Restart => Availability::refused("host_restart_no_user_service"),
+        PowerVerb::Reboot | PowerVerb::Shutdown => unsupported(),
+    }
+}
+
+/// Asks the power manager to sleep now. Our display-awake assertion is an idle one, which a
+/// deliberate sleep overrides. A restart stops as the stop signal does, then comes back.
+#[cfg(target_os = "macos")]
+pub fn act(verb: PowerVerb) -> Result<(), String> {
+    use objc2_io_kit::{kIOMainPortDefault, kIOReturnSuccess, IOPMFindPowerManagement};
+    use objc2_io_kit::{IOPMSleepSystem, IOServiceClose};
+    if verb == PowerVerb::Restart {
+        return match mac_restart_here() {
+            MacRestart::Agent => crate::native::stop_exiting(RESTART_EXIT_CODE as i32),
+            MacRestart::Reopen(app) => {
+                // What the operator set, not what `host.env` gave: the file is read again.
+                let env = std::env::vars_os().filter(|(k, _)| {
+                    k.to_string_lossy().starts_with("PUNKTFUNK_")
+                        && !crate::hostsys::app_loop::from_host_env(k)
+                });
+                reopener(std::process::id(), &app, env, "/usr/bin/open")
+                    .spawn()
+                    .map_err(|e| format!("start the relauncher: {e}"))?;
+                crate::native::stop_self()
+            }
+            MacRestart::Refused => Err("nothing would start the host again".into()),
+        };
+    }
+    if verb != PowerVerb::Sleep {
+        return Err("not supported on this host platform".into());
+    }
+    // SAFETY: `kIOMainPortDefault` is IOKit's constant default main port, read once.
+    let port = IOPMFindPowerManagement(unsafe { kIOMainPortDefault });
+    if port == 0 {
+        return Err("IOPMFindPowerManagement: no power manager connection".into());
+    }
+    let rc = IOPMSleepSystem(port);
+    IOServiceClose(port);
+    if rc == kIOReturnSuccess {
+        Ok(())
+    } else {
+        Err(format!("IOPMSleepSystem: {rc:#x}"))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn os_probe(_verb: PowerVerb) -> Availability {
-    Availability::refused(
-        "host_power_unsupported",
-        "Host power actions are not supported on this host platform",
-    )
+    unsupported()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn unsupported() -> Availability {
+    Availability::refused("host_power_unsupported")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn act(_verb: PowerVerb) -> Result<(), String> {
     Err("not supported on this host platform".into())
 }
@@ -337,6 +440,49 @@ pub fn set_closing(closing: bool) {
 #[cfg(test)]
 mod tests {
     use super::host_unit;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_host_restarts_through_the_agent_or_the_app() {
+        use super::{mac_restart, MacRestart};
+        let app = std::path::Path::new("/Applications/Punktfunk Host.app");
+        assert_eq!(mac_restart(true, Some(app)), MacRestart::Agent);
+        assert_eq!(mac_restart(true, None), MacRestart::Agent);
+        assert_eq!(
+            mac_restart(false, Some(app)),
+            MacRestart::Reopen(app.into())
+        );
+        assert_eq!(mac_restart(false, None), MacRestart::Refused);
+    }
+
+    /// The app opens only once the old host is gone, with the host's environment.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_relauncher_opens_the_app_after_the_host_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (opener, marker) = (dir.path().join("open"), dir.path().join("opened"));
+        let script = format!("#!/bin/sh\necho \"$@\" > '{}'\n", marker.display());
+        std::fs::write(&opener, script).unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut host = std::process::Command::new("sleep")
+            .arg("1")
+            .spawn()
+            .unwrap();
+        let env = [("PUNKTFUNK_CONFIG_DIR".into(), "/tmp/pf a".into())].into_iter();
+        let app = std::path::Path::new("/Apps/X.app");
+        let mut relauncher = super::reopener(host.id(), app, env, opener.to_str().unwrap())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!marker.exists(), "opened while the host still ran");
+        host.wait().unwrap();
+        assert!(relauncher.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "-n --env PUNKTFUNK_CONFIG_DIR=/tmp/pf a /Apps/X.app\n"
+        );
+    }
 
     #[test]
     fn restart_needs_the_host_user_unit() {

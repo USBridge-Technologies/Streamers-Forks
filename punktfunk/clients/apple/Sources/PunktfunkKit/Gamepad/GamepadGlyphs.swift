@@ -4,8 +4,8 @@
 // nothing here competes with that. The problem this file solves is the other half of the time: the
 // instant `GamepadManager.active` goes nil (the pad slept, its battery died, it was unplugged, or
 // `gamepadUIMode == "always"` put the console UI up with no pad at all) there is no element left to
-// ask, and every legend fell back to the generic letter glyphs — which read as an Xbox pad. A
-// DualSense user watched their ✕/◯ legends turn into A/B the moment the controller dozed off.
+// ask, and every legend would fall back to the generic letter glyphs — which read as an Xbox
+// pad, so a DualSense's ✕/◯ legends would turn into A/B.
 //
 // So: `GamepadManager` remembers the KIND of the last controller that was actually attached
 // (`DefaultsKey.lastGamepadKind`, never cleared on disconnect) and the legends resolve through this
@@ -13,9 +13,10 @@
 // a settings screen to answer a question the app can answer itself, and the remembered pad is right
 // essentially always: people own the controller they last plugged in.
 //
-// Positional, not nominal. `GCExtendedGamepad`'s buttonA/B/X/Y are POSITIONS (A = bottom, B =
-// right, X = left, Y = top), so each family maps its own labels onto those positions — which is why
-// the Nintendo column looks transposed: a Switch pad's bottom button is B and its right one is A.
+// Positional, not nominal. A role is a place (A = bottom, B = right, X = left, Y = top), so each
+// family maps its own labels onto those places — which is why the Nintendo column looks
+// transposed: a Switch pad's bottom button is B and its right one is A. GameController names a
+// Nintendo pad's buttons by print instead; `GCExtendedGamepad.button(at:)` reads by place.
 
 import Foundation
 import GameController
@@ -51,6 +52,34 @@ public enum GamepadButtonRole: Sendable {
         else if keyPath == \GCExtendedGamepad.leftShoulder { self = .leftShoulder }
         else if keyPath == \GCExtendedGamepad.rightShoulder { self = .rightShoulder }
         else { return nil }
+    }
+}
+
+extension GamepadButtonRole {
+    /// The `GCExtendedGamepad` property at this place. GameController names a Nintendo pad's face
+    /// buttons by their print (`printed`): its `buttonA` is the right-hand button.
+    func keyPath(printed: Bool) -> KeyPath<GCExtendedGamepad, GCControllerButtonInput> {
+        switch self {
+        case .a: return printed ? \.buttonB : \.buttonA
+        case .b: return printed ? \.buttonA : \.buttonB
+        case .x: return printed ? \.buttonY : \.buttonX
+        case .y: return printed ? \.buttonX : \.buttonY
+        case .leftShoulder: return \.leftShoulder
+        case .rightShoulder: return \.rightShoulder
+        }
+    }
+}
+
+extension GCExtendedGamepad {
+    /// GameController names this pad's face buttons by their print: a Switch Pro or a Joy-Con pair.
+    var facesByPrint: Bool {
+        let kind = GamepadManager.padKind(self, productCategory: controller?.productCategory ?? "")
+        return kind == .switchPro || kind == .joyConPair
+    }
+
+    /// The button at `role`'s place, on any pad. The wire, the menus and the legends mean place.
+    public func button(at role: GamepadButtonRole) -> GCControllerButtonInput {
+        self[keyPath: role.keyPath(printed: facesByPrint)]
     }
 }
 

@@ -3,8 +3,9 @@
 // macOS takes mouse motion and buttons from StreamLayerView's NSEvent monitor under cursor
 // disassociation, as the mouse's own counts before macOS acceleration: the host applies its
 // pointer curve once. Its keys come from NSEvent too. GCMouse there can stay silent and never
-// sees a trackpad, so macOS installs no GameController handlers. iOS and tvOS keep GCMouse (raw
-// under pointer lock) and GCKeyboard, whose HID keycodes map to the host's Windows VKs.
+// sees a trackpad, so macOS installs no GameController handlers. iOS, tvOS and visionOS keep
+// GCMouse (raw under pointer lock) and GCKeyboard, whose HID keycodes map to the host's
+// Windows VKs. UIKit's presses carry the keys while GCKeyboard is silent (`KeyFeed`).
 // Fractional motion carries per axis so slow, sub-pixel moves survive the integer wire.
 //
 // GC delivers only while the app is active, so everything held is released on
@@ -70,9 +71,9 @@ public final class InputCapture {
     private var motionDebugCount = 0
     private var motionDebugTick = Date.distantPast
 
-    /// One-shot twin of `suppressedButton` for the ⌘⎋ toggle: the physical Esc also
-    /// reaches GCKeyboard, racing the NSEvent monitor — latched here so it can't type
-    /// an Escape into the host in either toggle direction.
+    /// One-shot twin of `suppressedButton` for the ⌘⎋ toggle: the toggle's Esc (taken by the
+    /// NSEvent monitor on macOS, the GCKeyboard handler on iOS and visionOS) is latched here so
+    /// it can't type an Escape into the host in either toggle direction.
     private var suppressedVK: UInt32?
     /// Physical ⌘ keys currently held. Off macOS the GC handler tracks them in both capture
     /// states, for the ⌘⎋ toggle; macOS tracks them only while forwarding, for the chord flush.
@@ -90,14 +91,21 @@ public final class InputCapture {
     #endif
 
     #if !os(macOS)
-    /// The key currently auto-repeating, and the timer driving it. iOS/tvOS only — see
+    /// The key currently auto-repeating, and the timer driving it. Off macOS only — see
     /// `startAutoRepeat`. Main-queue only, like every other field here.
     private var autoRepeatVK: UInt32?
     private var autoRepeatTimer: Timer?
     #endif
+    #if os(iOS) || os(visionOS)
+    /// GameController's keys against UIKit's presses (see `pressKey`).
+    private var keyFeed = KeyFeed()
+    /// The keyboard is being reposted (true: presses carried a whole key with GameController
+    /// silent) or is not (false: GameController delivered one). Main queue.
+    public var onKeyboardReposted: ((Bool) -> Void)?
+    #endif
 
-    /// The keyboard's shortcuts (design/client-shortcuts.md §4), fed every physical key in both
-    /// capture states. Built at `start`, when `onShortcut` is known.
+    /// The keyboard's shortcuts, fed every physical key in both capture states. Built at
+    /// `start`, when `onShortcut` is known.
     private var keyEngine = Shortcuts.Engine([], device: .keyboard)
     /// Physical keys the engine counts as down (Windows VKs, both sides of each modifier).
     private var shortcutKeys: Set<UInt32> = []
@@ -117,6 +125,10 @@ public final class InputCapture {
     /// GCMouse off and enabling the absolute path, the two never double-sending. macOS installs
     /// no GCMouse handlers and leaves this false. Main-queue.
     public var gcMouseForwarding = false
+    /// While this returns true, GCMouse motion with no button held is dropped; buttons and
+    /// drags still go out. The iOS stream view answers whether the Pencil holds the host cursor
+    /// (`pencilHoldsCursor`). Main-queue.
+    var dropsMotion: (() -> Bool)?
 
     /// Fired on ⌘⎋ (the capture toggle — detected here so it works in both states; the
     /// event itself is swallowed). Main queue.
@@ -134,6 +146,9 @@ public final class InputCapture {
     /// either capture state; the key is swallowed. The only dispatch of a bound press: the macOS
     /// monitor runs before the Stream menu, which carries no key equivalents elsewhere. Main queue.
     public var onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)?
+
+    /// A forwarded key that is no modifier lifted on the host. Main queue.
+    public var onKeyLifted: (() -> Void)?
 
     /// Fired on ⌃⌘F (macOS) — toggle the streaming window in/out of fullscreen. Detected in the
     /// monitor only WHILE FORWARDING with `inhibit_shortcuts` off: a captured stream view swallows
@@ -181,13 +196,16 @@ public final class InputCapture {
         return down ? fired : firedVKs.remove(vk) != nil
     }
 
-    /// The keyboard engine and the ⌘ tracking forget every key: GC delivers nothing while
-    /// inactive, so a key released in another app would otherwise stay down here.
+    /// The keyboard engine, the ⌘ tracking and the key feed forget every key: GC delivers
+    /// nothing while inactive, so a key released in another app would otherwise stay down here.
     private func forgetShortcutKeys() {
         _ = keyEngine.flush()
         shortcutKeys.removeAll()
         firedVKs.removeAll()
         cmdKeysDown.removeAll()
+        #if os(iOS) || os(visionOS)
+        keyFeed.reset()
+        #endif
     }
 
     /// Fired when a newer InputCapture takes the process-global GC handler slots (the
@@ -306,8 +324,8 @@ public final class InputCapture {
         })
         // Runs before any menu key equivalent and StreamLayerView's keyDown, the host's only key
         // path on macOS, so an event it swallows must be handled or forwarded right here.
-        // ⌘⎋ is the client's in both states, then the keyboard shortcuts. Every other ⌘ chord,
-        // ⌃⌘F included, is the host's while captured (`forwardsCommandChord`).
+        // ⌘⎋ is the client's in both states, then the keyboard shortcuts. With `inhibit_shortcuts`
+        // on, every other ⌘ chord, ⌃⌘F included, is the host's while captured.
         #if os(macOS)
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .keyUp, .flagsChanged]
@@ -351,9 +369,10 @@ public final class InputCapture {
                event.isARepeat ? self.firedVKs.contains(vk) : self.shortcutTakes(vk, down: true) {
                 return nil
             }
-            // Every OTHER ⌘ chord is the HOST's while captured, or the menu takes ⌘Q first. It is
-            // sent from here, since returning nil also skips StreamLayerView's keyDown; a chord
-            // with no host VK is swallowed. The ⌘ itself already went out as a flagsChanged.
+            // With `inhibit_shortcuts` on, every OTHER ⌘ chord is the HOST's while captured, or
+            // the menu takes ⌘Q first. It is sent from here, since returning nil also skips
+            // StreamLayerView's keyDown; a chord with no host VK is swallowed. The ⌘ itself
+            // already went out as a flagsChanged.
             if Self.forwardsCommandChord(
                 keyCode: event.keyCode, flags: flags, forwarding: self.forwarding,
                 inhibitShortcuts: self.connection.settings.inhibitShortcuts
@@ -415,6 +434,9 @@ public final class InputCapture {
         mice.removeAll()
         keyboards.removeAll()
         stopAutoRepeat()
+        #endif
+        #if os(iOS) || os(visionOS)
+        FullKeyboardAccess.watchGameController() // the handler slot is free again
         #endif
     }
 
@@ -513,7 +535,11 @@ public final class InputCapture {
     private func emitKey(_ vk: UInt32, down: Bool) {
         let layout = ModifierLayout(rawValue: connection.settings.modifierLayout) ?? .mac
         connection.send(.key(Self.applyModifierLayout(vk, layout), down: down))
+        if !down, !Self.modifierKeyVKs.contains(vk) { onKeyLifted?() }
     }
+
+    /// Shift, Ctrl, Alt and Win, left and right: a lift of one is no key typed.
+    private static let modifierKeyVKs: Set<UInt32> = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
 
     /// Release any held MOUSE buttons host-side, leaving keyboard state untouched. Used when
     /// the iPad pointer lock drops while a GCMouse button is held: by then the GCMouse release
@@ -575,7 +601,8 @@ public final class InputCapture {
     /// VKs here while captured. Mirrors `sendButton` — gated by `forwarding`, honours the
     /// ⌘⎋ toggle's `suppressedVK` latch, and tracks into `pressedVKs` so releaseAll()/blur
     /// flushes anything still held (a flagsChanged up can be missed on focus change). macOS
-    /// has no GCKeyboard send (that path is iOS-only now), so this is the single key source.
+    /// has no GCKeyboard send (that path exists only off macOS), so this is the single key
+    /// source.
     public func sendKey(_ vk: UInt32, down: Bool) {
         guard forwarding else { return }
         // The ⌘⎋ toggle's Esc is latched here (see the keyDown monitor) so it never types
@@ -779,7 +806,9 @@ public final class InputCapture {
         else { return }
         mice.append(mouse)
         input.mouseMovedHandler = { [weak self] _, dx, dy in
-            guard let self, self.gcMouseForwarding else { return }
+            guard let self, self.gcMouseForwarding,
+                  !self.pressedButtons.isEmpty || self.dropsMotion?() != true
+            else { return }
             self.sendMotion(dx: dx, dy: -dy) // GC gives +y up; the host expects +y down
         }
         // Buttons take the GCMouse path only while the scene is pointer-locked; when it
@@ -834,7 +863,7 @@ public final class InputCapture {
         residualX = fx - ix
         residualY = fy - iy
         guard ix != 0 || iy != 0 else { return }
-        connection.send(.mouseMove(dx: Int32(ix), dy: Int32(iy)))
+        connection.send(.mouseCounts(dx: Int32(ix), dy: Int32(iy)))
         if inputDebug {
             // High-rate — log a rolling count + the last delta once per second, not per event.
             motionDebugCount += 1
@@ -884,52 +913,121 @@ public final class InputCapture {
         else { return }
         keyboards.append(keyboard)
         keyboard.keyboardInput?.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
-            guard let self, let vk = Self.hidToVK[keyCode.rawValue] else { return }
-            if vk == 0x5B || vk == 0x5C { // physical ⌘ state, tracked in both states
-                if pressed {
-                    self.cmdKeysDown.insert(vk)
-                } else {
-                    self.cmdKeysDown.remove(vk)
-                }
-            }
-            // The ⌘⎋ toggle's Esc — checked before the forwarding gate, because in the
-            // engage direction forwarding is already true when this fires.
-            if vk == self.suppressedVK {
-                if !pressed { self.suppressedVK = nil }
-                return
-            }
+            guard let self else { return }
             #if os(iOS) || os(visionOS)
-            // No NSEvent monitor here — the toggle combo is detected from the HID
-            // stream itself.
-            if pressed, vk == 0x1B, !self.cmdKeysDown.isEmpty {
-                self.suppressedVK = 0x1B
-                self.onToggleCapture?()
-                return
-            }
-            // The keyboard shortcuts, in both states: a modifier held before capture engaged
-            // still counts.
-            if self.shortcutTakes(vk, down: pressed) { return }
+            let first = !self.keyFeed.gameControllerSpoke
+            let taken = self.keyFeed.takeGameController(usage: keyCode.rawValue, down: pressed)
+            if first { self.onKeyboardReposted?(false) }
+            guard taken else { return }
             #endif
-            guard self.forwarding else { return }
-            // Release direction of the toggle: GC's Esc-down can beat the NSEvent
-            // monitor — never type Esc into the host while ⌘ is held (⌘⎋ is reserved).
-            if vk == 0x1B, !self.cmdKeysDown.isEmpty {
-                return
+            self.keyChanged(usage: keyCode.rawValue, pressed: pressed)
+        }
+    }
+
+    #if os(iOS) || os(visionOS)
+    /// A hardware key from the UIKit responder chain, as its HID usage. True while this feed
+    /// carries the keys: Full Keyboard Access silences GameController and presses still arrive
+    /// (`KeyFeed`). The hop lets a GameController key already on the main queue speak first.
+    public func pressKey(usage: Int, down: Bool) -> Bool {
+        guard Self.activeCapture === self else { return false }
+        let carries = !keyFeed.gameControllerSpoke
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.takePress(usage: usage, down: down) }
+        }
+        return carries
+    }
+
+    private func takePress(usage: Int, down: Bool) {
+        guard Self.activeCapture === self else { return }
+        let modelled = keyboards.contains {
+            $0.keyboardInput?.button(forKeyCode: GCKeyCode(rawValue: usage)) != nil
+        }
+        switch keyFeed.takePress(usage: usage, down: down, modelled: modelled) {
+        case .ignore:
+            return
+        case .take:
+            if inputDebug {
+                inputLog.debug(
+                    "key usage \(usage, privacy: .public) \(down ? "down" : "up", privacy: .public) from presses")
             }
+            keyChanged(usage: usage, pressed: down)
+        case .missed:
+            if inputDebug {
+                inputLog.debug("key usage \(usage, privacy: .public) passed GameController by")
+            }
+            gameControllerFellSilent()
+            keyChanged(usage: usage, pressed: true)
+            keyChanged(usage: usage, pressed: false)
+            onKeyboardReposted?(true)
+            return
+        }
+        if keyFeed.pressesCarriedKey { onKeyboardReposted?(true) }
+    }
+
+    /// GameController is silent from here: Full Keyboard Access proved itself by a request, or
+    /// keys passed GameController by. The keys it put down are released, and both the feed
+    /// and the shortcut keys start over.
+    public func gameControllerFellSilent() {
+        releaseKeys()
+        forgetShortcutKeys()
+    }
+
+    /// Release every key the host holds and stop the repeat: no feed will report their release.
+    private func releaseKeys() {
+        stopAutoRepeat()
+        for vk in pressedVKs {
+            emitKey(vk, down: false)
+        }
+        pressedVKs.removeAll()
+    }
+    #endif
+
+    /// One edge of a physical key, as its HID usage: the toggle and the shortcuts in both
+    /// capture states, then the host while forwarding.
+    private func keyChanged(usage: Int, pressed: Bool) {
+        guard let vk = Self.hidToVK[usage] else { return }
+        if vk == 0x5B || vk == 0x5C { // physical ⌘ state, tracked in both states
             if pressed {
-                self.pressedVKs.insert(vk)
+                cmdKeysDown.insert(vk)
             } else {
-                self.pressedVKs.remove(vk)
+                cmdKeysDown.remove(vk)
             }
-            self.emitKey(vk, down: pressed)
-            // GC has no repeat channel, so a held key becomes a repeat here (see startAutoRepeat).
-            // A release only cancels the repeat if it is THIS key's — releasing an older key while
-            // a newer one is still held must leave the newer one repeating.
-            if pressed {
-                self.startAutoRepeat(vk)
-            } else if self.autoRepeatVK == vk {
-                self.stopAutoRepeat()
-            }
+        }
+        // The ⌘⎋ toggle's Esc, before the forwarding gate: engaging sets forwarding first.
+        if vk == suppressedVK {
+            if !pressed { suppressedVK = nil }
+            return
+        }
+        #if os(iOS) || os(visionOS)
+        if pressed, vk == 0x1B, !cmdKeysDown.isEmpty { // ⌘⎋
+            suppressedVK = 0x1B
+            onToggleCapture?()
+            return
+        }
+        // A modifier held before capture engaged still counts.
+        if shortcutTakes(vk, down: pressed) { return }
+        #endif
+        guard forwarding else { return }
+        // Never type Esc into the host while ⌘ is held (⌘⎋ is reserved).
+        if vk == 0x1B, !cmdKeysDown.isEmpty {
+            return
+        }
+        if pressed {
+            pressedVKs.insert(vk)
+        } else {
+            pressedVKs.remove(vk)
+        }
+        if inputDebug {
+            inputLog.debug(
+                "key \(vk, privacy: .public) \(pressed ? "down" : "up", privacy: .public) sent")
+        }
+        emitKey(vk, down: pressed)
+        // Neither feed repeats a held key (see startAutoRepeat). Only this key's release
+        // cancels the repeat: an older key released under a newer one leaves it repeating.
+        if pressed {
+            startAutoRepeat(vk)
+        } else if autoRepeatVK == vk {
+            stopAutoRepeat()
         }
     }
     #endif

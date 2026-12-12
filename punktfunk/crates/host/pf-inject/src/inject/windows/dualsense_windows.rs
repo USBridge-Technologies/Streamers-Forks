@@ -210,8 +210,7 @@ pub fn deck_spike_hold(index: u8, secs: u64) -> Result<()> {
         "virtual Steam Deck devnode up (28DE:1205, device_type 3) — holding {secs}s.\n\
          Observe: Get-PnpDevice -PresentOnly | findstr 1205; Steam logs\\controller.txt for a\n\
          detect/promote line; Steam Settings > Controller for a 'Steam Deck' entry.\n\
-         GO = Steam lists/promotes it; NO-GO = it never appears (the Linux `Interface: -1` gap\n\
-         applies verbatim — document and keep the SteamDeck->DualSense Windows fold)."
+         Steam should list or promote it."
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     let mut last_out_seq = 0u32;
@@ -244,14 +243,11 @@ mod tests {
     /// cannot start on a software-enumerated devnode. Hardware ids outlive package renames.
     #[test]
     fn hwid_matches_inf() {
-        let inx = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../packaging/windows/drivers/pf-gamepad/pf_gamepad.inx"
-        );
-        let inf = std::fs::read_to_string(inx).expect("read pf_gamepad.inx");
+        let inx = crate::repo_file("packaging/windows/drivers/pf-gamepad/pf_gamepad.inx");
+        let inf = std::fs::read_to_string(&inx).expect("read pf_gamepad.inx");
         // Match the install section by prefix, not `pfGamepad,` — Xbox installs `pfGamepadXbox`
-        // (xinputhid filter) and PlayStation/Deck must not. An exact match went vacuous at that
-        // split.
+        // (xinputhid filter) and PlayStation/Deck must not. An exact `pfGamepad,` match would
+        // skip the Xbox lines.
         let declared: Vec<String> = inf
             .lines()
             .map(str::trim)
@@ -269,9 +265,10 @@ mod tests {
             .collect();
         assert!(
             declared.len() >= 4,
-            "parsed {} hardware ids out of {inx} — the [Models] shape changed and this test went \
+            "parsed {} hardware ids out of {} — the [Models] shape changed and this test went \
              vacuous; fix the parse rather than deleting the assert",
-            declared.len()
+            declared.len(),
+            inx.display()
         );
         for hwid in [
             WinDsIdentity::dualsense().hwid,
@@ -318,11 +315,8 @@ mod tests {
     /// onto `pfGamepad` enumerates and is never promoted.
     #[test]
     fn only_the_xbox_identity_installs_the_xinputhid_section() {
-        let inx = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../packaging/windows/drivers/pf-gamepad/pf_gamepad.inx"
-        );
-        let inf = std::fs::read_to_string(inx).expect("read pf_gamepad.inx");
+        let inx = crate::repo_file("packaging/windows/drivers/pf-gamepad/pf_gamepad.inx");
+        let inf = std::fs::read_to_string(&inx).expect("read pf_gamepad.inx");
         let xbox: Vec<String> = super::super::xbox_windows::XBOX_IDENTITIES
             .iter()
             .map(|i| i.hwid.to_ascii_lowercase())

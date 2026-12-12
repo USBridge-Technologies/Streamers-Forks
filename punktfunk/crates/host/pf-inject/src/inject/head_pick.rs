@@ -1,6 +1,8 @@
-//! Which compositor head absolute pointer, touch and pen input lands on. One rule for every
-//! Linux backend; each maps what its protocol reports into [`HeadFacts`] and decides for
-//! itself what a miss means (libei must name a region; KWin and wlroots map the whole layout).
+//! Which compositor head absolute pointer and touch input lands on. One rule for every Linux
+//! backend; each maps what its protocol reports into [`HeadFacts`] and decides for itself what
+//! a miss means (libei must name a region; KWin and wlroots map the whole layout). Where the
+//! compositor maps tablets (KWin, GNOME, sway, Hyprland), the host pins the pen's uinput tablet
+//! to the streamed head (`pen_sink`); elsewhere the pen spans the layout.
 
 use crate::AbsoluteAnchor;
 
@@ -28,7 +30,7 @@ impl HeadFacts<'_> {
     }
 }
 
-/// The streamed head as the host published it, read in one go ([`crate::stream_target`]).
+/// The streamed head as the host published it, read in one go ([`crate::stream_target_for`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct StreamTarget {
     /// The session's output name ([`crate::set_stream_output`]).
@@ -301,7 +303,6 @@ mod tests {
     }
 
     /// A supersede leaves the old head alive under the same name; the newer one is live.
-    /// KWin and wlroots used to disagree here.
     #[test]
     fn a_shared_name_takes_the_newest_head() {
         let kwin = [

@@ -2,7 +2,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Effect } from "effect";
 import { HostClient } from "./host-client.js";
-import { dirAccess } from "./library/parsers/fs.js";
+import { dirAccess, listDir } from "./library/parsers/fs.js";
 
 export interface AccessRequestPath {
 	readonly path: string;
@@ -23,6 +23,8 @@ const pathOf = (entry: string | AccessRequestPath): string =>
 export interface AccessRequestOutcome {
 	readonly path: string;
 	readonly outcome: string;
+	/** A share the host opens for the plugin: reach it through `folderFor(outcome)`. */
+	readonly network?: boolean;
 }
 
 /** Each kind of failed request is logged once per process, not on every poll. */
@@ -71,6 +73,77 @@ export const requestCores = (
 	post({ paths: [], cores: [...cores], ...(reason ? { reason } : {}) });
 
 /**
+ * Ask the host for TCP ports on the computer it runs on, for the operator to approve. A Linux
+ * plugin's network leads to other machines only, so a server beside the host is reached through
+ * a granted port. Each outcome's `path` is `127.0.0.1:<port>`, where the plugin connects once
+ * it is `granted`. A host that forwards no ports answers `refused:unsupported` (Windows) or
+ * nothing at all (a host before ports): there the plugin's network is as it always was.
+ */
+export const requestPorts = (
+	ports: ReadonlyArray<number>,
+	reason?: string,
+): Effect.Effect<AccessRequestOutcome[], never, HostClient> =>
+	post({ paths: [], ports: [...ports], ...(reason ? { reason } : {}) });
+
+/** A server on the computer the host runs on: the port to ask for, and where to dial it. */
+export interface LocalServer {
+	readonly port: number;
+	/** `url` with its host as `127.0.0.1`, for plain http; https keeps its name for the certificate. */
+	readonly url: string;
+}
+
+/**
+ * {@link LocalServer} when `url` names this computer: `localhost`, a loopback address, its
+ * hostname, or one of its own addresses, which a plugin's network copies and which therefore
+ * lead back into the plugin. `undefined` for a server elsewhere, or a `url` that isn't http(s).
+ */
+export const localServer = (url: string): LocalServer | undefined => {
+	let u: URL;
+	try {
+		u = new URL(url.trim());
+	} catch {
+		return undefined;
+	}
+	if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+	const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+	const own = Object.values(os.networkInterfaces()).flatMap((list) =>
+		(list ?? []).map((a) => a.address.toLowerCase()),
+	);
+	const name = os.hostname().toLowerCase();
+	const here =
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		/^127\.\d+\.\d+\.\d+$/.test(host) ||
+		host === "::1" ||
+		host === name ||
+		host === `${name}.local` ||
+		own.includes(host);
+	if (!here) return undefined;
+	const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+	if (u.protocol === "http:") u.hostname = "127.0.0.1";
+	return { port, url: u.toString().replace(/\/$/, "") };
+};
+
+/**
+ * Where to reach the server the person configured at `url`, right now. A server on another
+ * machine: `url` as it is. One on this computer ({@link localServer}): the host is asked for
+ * its port, and the answer is the loopback address once that is granted, `url` itself where
+ * the host forwards no ports, and `undefined` while the operator hasn't allowed it: say so in
+ * the plugin's status and try again later.
+ */
+export const reachServer = (
+	url: string,
+	reason?: string,
+): Effect.Effect<string | undefined, never, HostClient> =>
+	Effect.gen(function* () {
+		const local = localServer(url);
+		if (!local) return url;
+		const [answer] = yield* requestPorts([local.port], reason);
+		if (!answer || answer.outcome === "refused:unsupported") return url;
+		return answer.outcome === "granted" ? local.url : undefined;
+	});
+
+/**
  * Ask the host to put these folders before the operator; this never grants access itself. It
  * never fails either: a host that can't take the request is logged once, and the scan goes on
  * with what it can reach.
@@ -116,11 +189,31 @@ const post = (
 		);
 	});
 
-/** Folders unusable now. Inside a sandbox, missing may mean merely unbound, so ask the host. */
+/**
+ * A pattern's base and tail around its one `*` component, as the host splits it; `undefined`
+ * for a plain path.
+ */
+const patternOf = (dir: string): [string, string] | undefined => {
+	const parts = dir.split(process.platform === "win32" ? /[\\/]/ : "/");
+	const star = parts.indexOf("*");
+	if (star < 0) return undefined;
+	// `/` and `C:\` keep their separator: without it the base is empty or drive-relative.
+	const head = parts.slice(0, star).join(path.sep);
+	const base = head === "" || head.endsWith(":") ? head + path.sep : head;
+	return [base, parts.slice(star + 1).join(path.sep)];
+};
+
+/**
+ * Folders unusable now. Inside a sandbox, missing may mean merely unbound, so ask the host. On
+ * Windows it may be a drive the signed-in person mapped, which the plugin's account never sees.
+ * A pattern is unusable when its base is, or when a folder it names is closed. A folder it names
+ * that simply doesn't exist, like an account with no `grid`, leaves it usable.
+ */
 export const unreachable = <T extends string | AccessRequestPath>(
 	dirs: ReadonlyArray<T>,
 ): T[] => {
-	const sandboxed = !!process.env.PUNKTFUNK_MGMT_UNIX;
+	const sandboxed =
+		!!process.env.PUNKTFUNK_MGMT_UNIX || process.platform === "win32";
 	const seen = new Map<string, T>();
 	for (const entry of dirs) {
 		const dir = expand(pathOf(entry));
@@ -132,10 +225,21 @@ export const unreachable = <T extends string | AccessRequestPath>(
 				: { ...(entry as AccessRequestPath), path: dir }) as T,
 		);
 	}
+	const closed = (dir: string) => {
+		const access = dirAccess(dir);
+		return access === "denied" || (sandboxed && access === "missing");
+	};
 	return [...seen]
 		.filter(([dir]) => {
-			const access = dirAccess(dir);
-			return access === "denied" || (sandboxed && access === "missing");
+			const pattern = patternOf(dir);
+			if (!pattern) return closed(dir);
+			const [base, tail] = pattern;
+			return (
+				closed(base) ||
+				listDir(base).some(
+					(name) => dirAccess(path.join(base, name, tail)) === "denied",
+				)
+			);
 		})
 		.map(([, entry]) => entry);
 };

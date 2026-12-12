@@ -313,9 +313,9 @@ pub(crate) fn settle(mut reads: impl FnMut() -> bool) -> Instant {
 /// Re-assert the negotiated advanced colour on a re-arrived monitor, settled like the open,
 /// and return the depth it settled at: what the encoder must open for.
 ///
-/// A monitor that re-arrives mid-stream (`re_add`: REMOVE then ADD, for a mode outside the
-/// frozen advertised list) comes back with advanced colour OFF whatever the session
-/// negotiated, while its EDID still carries the client's HDR volume.
+/// A monitor that re-arrives mid-stream (REMOVE then ADD, when an in-place resize does not
+/// commit) comes back with advanced colour OFF whatever the session negotiated, while its
+/// EDID still carries the client's HDR volume.
 pub(crate) fn reassert_hdr(
     colour: &dyn DisplayColour,
     ccd: CcdTargetKey,
@@ -339,7 +339,7 @@ pub(crate) fn reassert_hdr(
             want_hdr = want,
             observed_hdr = ?observed,
             set_advanced_color_returned = set,
-            "IDD push: the re-arrived monitor would NOT take the negotiated depth - the \
+            "IDD push: the re-arrived monitor would not take the negotiated depth - the \
              encoder opens for what it actually composes, so the stream's depth will not \
              match the negotiation"
         );
@@ -388,7 +388,7 @@ pub(crate) fn pin_wcg(
     tracing::error!(
         target_id,
         set_wcg_returned = set,
-        "IDD push: SDR wide colour could NOT be turned off on the virtual display — the \
+        "IDD push: SDR wide colour could not be turned off on the virtual display — the \
          encoder reads the FP16 desktop it composes"
     );
     (got, None)

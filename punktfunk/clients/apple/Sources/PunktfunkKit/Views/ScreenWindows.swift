@@ -106,10 +106,8 @@ final class ScreenStreamView: NSView {
     override func cursorUpdate(with event: NSEvent) { Self.noCursor.set() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    // A drag goes to the stream view's monitor, which follows it onto the window under it.
     override func mouseMoved(with event: NSEvent) { point(event) }
-    override func mouseDragged(with event: NSEvent) { point(event) }
-    override func rightMouseDragged(with event: NSEvent) { point(event) }
-    override func otherMouseDragged(with event: NSEvent) { point(event) }
     override func mouseDown(with event: NSEvent) { press(event, down: true) }
     override func mouseUp(with event: NSEvent) { press(event, down: false) }
     override func rightMouseDown(with event: NSEvent) { press(event, down: true) }
@@ -119,13 +117,20 @@ final class ScreenStreamView: NSView {
     override func scrollWheel(with event: NSEvent) { onScroll?(event) }
 
     private func point(_ event: NSEvent) {
+        guard let p = picturePoint(event.locationInWindow) else { return }
+        onPointer?(screen, p.x, p.y, p.width, p.height)
+    }
+
+    /// `inWindow`, a point in this window, as a pixel of the picture, with the picture's size.
+    /// nil in the bars and before the first frame.
+    func picturePoint(_ inWindow: NSPoint) -> (x: Int32, y: Int32, width: UInt32, height: UInt32)? {
         guard let connection, let window, let content = contentSize,
               let p = StreamLayerView.picturePoint(
-                  convert(event.locationInWindow, from: nil), bounds: bounds,
+                  convert(inWindow, from: nil), bounds: bounds,
                   scale: window.backingScaleFactor, content: content,
                   fit: VideoFit(name: connection.settings.videoFit))
-        else { return }
-        onPointer?(screen, p.x, p.y, content.width, content.height)
+        else { return nil }
+        return (p.x, p.y, content.width, content.height)
     }
 
     /// A press lands where it was pressed.
@@ -140,6 +145,8 @@ final class ScreenStreamView: NSView {
 @MainActor
 final class ScreenWindows {
     private let connection: PunktfunkConnection
+    /// The plan last asked.
+    private var asked: [DisplayScreen] = []
     /// The display each asked screen stands for, by screen index.
     private var displays: [UInt8: CGDirectDisplayID] = [:]
     private var windows: [UInt8: (window: NSWindow, view: ScreenStreamView)] = [:]
@@ -189,6 +196,17 @@ final class ScreenWindows {
         ]
     }
 
+    /// The further screen whose window holds `onScreen`, a point in screen coordinates, and the
+    /// picture pixel there. nil over no further window, or over its bars.
+    func picturePoint(atScreen onScreen: NSPoint)
+        -> (screen: UInt8, x: Int32, y: Int32, width: UInt32, height: UInt32)?
+    {
+        guard let hit = windows.first(where: { $0.value.window.frame.contains(onScreen) }),
+              let p = hit.value.view.picturePoint(hit.value.window.convertPoint(fromScreen: onScreen))
+        else { return nil }
+        return (hit.key, p.x, p.y, p.width, p.height)
+    }
+
     func stop() {
         timer?.invalidate()
         timer = nil
@@ -196,10 +214,13 @@ final class ScreenWindows {
         observers = []
         windows.keys.forEach(close)
         displays = [:]
+        asked = []
     }
 
     /// The displays as screens now. A screen may stand for another display, so every window
-    /// reopens with the host's answer, never from the layout the core holds now.
+    /// reopens with the host's answer, never from the layout the core holds now. A plan equal
+    /// to the one last asked keeps its windows: the screen parameters notification also posts
+    /// each time a display's HDR headroom moves.
     private func ask(first: NSScreen?) {
         guard let first else { return }
         let mode = connection.currentMode()
@@ -207,11 +228,17 @@ final class ScreenWindows {
         let planned = NSScreen.sessionScreens(
             first: first, mode: (mode.width, mode.height, mode.refreshHz),
             scale: (settings.renderScale, RenderScale.maxDimension(codec: settings.codec)))
+        guard planned != asked else {
+            windows.values.forEach { $0.view.needsLayout = true }
+            return
+        }
+        asked = planned
         displays = Dictionary(uniqueKeysWithValues: planned.map { ($0.record.index, $0.display) })
         windows.keys.forEach(close)
         failed = [:]
         generation = connection.screenLayout().generation
-        connection.requestScreens(planned.map(\.record), views: planned.map(\.view))
+        connection.requestScreens(
+            planned.map(\.record), views: planned.map(\.view), areas: planned.map(\.area))
     }
 
     /// Open a window for each screen the host's newest layout adds; close the ones it dropped.
@@ -238,6 +265,9 @@ final class ScreenWindows {
         }
     }
 
+    /// With separate Spaces each display has its own menu bar, and only a window above
+    /// `.mainMenu` covers it. The window hides while the app is inactive, so it never covers
+    /// another app.
     private func open(_ index: UInt8, on display: NSScreen) {
         let window = NSWindow(
             contentRect: display.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -246,6 +276,8 @@ final class ScreenWindows {
         window.backgroundColor = .black
         window.hasShadow = false
         window.isExcludedFromWindowsMenu = true
+        window.level = .mainMenu + 1
+        window.hidesOnDeactivate = true
         window.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         window.acceptsMouseMovedEvents = true
         let view = ScreenStreamView(screen: index)

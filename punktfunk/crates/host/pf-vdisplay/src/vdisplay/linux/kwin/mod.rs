@@ -4,14 +4,15 @@
 //! a PipeWire node on the user's default daemon — [`VirtualOutput::remote_fd`] is therefore
 //! `None`. The host must run inside the KWin session (`$WAYLAND_DISPLAY`).
 //!
-//! The global is restricted: KWin advertises it only to a client whose `.desktop` lists it
-//! under `X-KDE-Wayland-Interfaces` (matched by `/proc/<pid>/exe` → `Exec=`). Packages ship
+//! Before KWin 6.8 the global is restricted: KWin advertises it only to a client whose
+//! `.desktop` lists it under `X-KDE-Wayland-Interfaces` (matched by `/proc/<pid>/exe` →
+//! `Exec=`); 6.8 refuses it only to sandboxed clients. Packages ship
 //! `io.unom.punktfunk.host.desktop` for that. The host binary must carry no file capability and
 //! must still be the file at its path ([`screencast_withheld`] names which one broke).
 //! Headless tests use `KWIN_WAYLAND_NO_PERMISSION_CHECKS=1`. `createVirtualOutput` needs the
-//! DRM backend, or VirtualBackend since KWin 6.5.6.
+//! DRM or nested Wayland backend, or VirtualBackend from KWin 6.5.4.
 
-use super::{Mode, VirtualDisplay, VirtualOutput};
+use super::{VirtualDisplay, VirtualOutput};
 use crate::proc::StopFlag;
 use crate::topology_journal::{self as journal, Head, Undo};
 use crate::wl_pump::{pump_until, sync_barrier, Pumped, SyncDone};
@@ -37,8 +38,10 @@ pub(crate) use kscreen::kscreen_verdict;
 
 // The seam: which half answers each output operation.
 pub(crate) mod outputs;
+mod tablet;
 use mgmt::TopologyKind;
 use outputs::Resolved;
+pub(crate) use tablet::map_tablet;
 
 // Bindings for the vendored protocol XML, generated inline (no build.rs). Path is relative
 // to CARGO_MANIFEST_DIR.
@@ -80,7 +83,7 @@ const WITHHELD: &str = "KWin does not expose zkde_screencast_unstable_v1 to this
 /// KWin exposes the created output to output-management as `Virtual-<name>`.
 const VOUT_NAME: &str = "punktfunk";
 
-/// Bind cap. KWin advertises 5; we need the `created` event (deprecated since v6) for the node id.
+/// Bind cap, one below v6, which deprecates `created`: the node id is read from that event.
 const MAX_VERSION: u32 = 5;
 
 /// KWin virtual-display driver. A paired client's cert fingerprint (set before
@@ -95,17 +98,6 @@ pub struct KwinDisplay {
     /// Slot the last [`create`](VirtualDisplay::create) resolved, so the registry keys
     /// arrangement and `/display/state` to the same id this backend named the output with.
     last_slot: Option<u32>,
-    /// Resolved kscreen address of the last `create` (numeric id, else `Virtual-<name>`).
-    /// [`apply_position`](VirtualDisplay::apply_position) must use this, not the shared name:
-    /// a superseded sibling is still alive and would take a name-addressed command.
-    last_name: Option<String>,
-    /// `kde_output_device_v2` UUID of the last `create`, when in-process topology resolved it.
-    /// A same-named predecessor can carry it too, so it addresses ours only while it is unique.
-    our_uuid: Option<String>,
-    /// The last `create`'s [`mgmt::watch`] connection, kept for
-    /// [`apply_position`](VirtualDisplay::apply_position): on it the newest output with our
-    /// name is ours, even while a predecessor shares that name and UUID.
-    watch: Option<mgmt::Session>,
     /// Journal seqs of the heads `exclusive` disabled, across every `create` of this instance.
     /// The registry takes them after a pooled `create` and runs them when the group empties;
     /// [`Drop`] runs what a create that never reached the pool left.
@@ -115,7 +107,7 @@ pub struct KwinDisplay {
     /// `mode_conflict: join` admitted this session.
     join_live: bool,
     /// `wl_output.name` of the last `create` (`Virtual-<name>`): what a joiner streams and
-    /// what [`apply_position`](VirtualDisplay::apply_position) resolves.
+    /// what the registry's arrangement pass moves.
     join_name: Option<String>,
 }
 
@@ -132,16 +124,15 @@ impl KwinDisplay {
     }
 
     /// Apply topology for the just-created output `our_prefix` (size `dims`) through the
-    /// seam ([`outputs::topology`]), recording the UUID or kscreen address the half that
-    /// answered resolved for [`apply_position`](VirtualDisplay::apply_position). `Exclusive`
-    /// journals the heads it darkens onto `pending_undo` before the disable; the other
-    /// topologies darken nothing.
+    /// seam ([`outputs::topology`]). `Exclusive` journals the heads it darkens onto
+    /// `pending_undo` before the disable; the other topologies darken nothing.
     ///
     /// `pre_enabled` is the non-managed outputs lit before create ([`enabled_physicals`]).
     /// KWin may apply a stored setup for the new monitor set that already has physicals
     /// disabled — so a post-create enumerate can miss them. The snapshot is the only
     /// unpolluted read: `Exclusive` journals it with the plan; other topologies
-    /// [`reenable_stranded`]. `sess` is this create's [`mgmt::watch`].
+    /// [`reenable_stranded`]. `asleep` is the heads powered off before create, which
+    /// `Exclusive` journals as such. `sess` is this create's [`mgmt::watch`].
     fn apply_topology(
         &mut self,
         sess: Option<&mut mgmt::Session>,
@@ -149,6 +140,7 @@ impl KwinDisplay {
         our_prefix: &str,
         dims: (u32, u32),
         pre_enabled: &[(String, String)],
+        asleep: &[String],
     ) {
         use crate::policy::Topology;
         // The session's topology, else this display's device's: both are set before `create`.
@@ -159,12 +151,8 @@ impl KwinDisplay {
         };
         let mut seqs = Vec::new();
         let journal_plan =
-            |plan: &[(String, String)]| seqs.extend(journal_heads(plan, pre_enabled));
-        match outputs::topology(sess, name, our_prefix, dims, kind, journal_plan) {
-            Resolved::InProcess(uuid) => self.our_uuid = uuid,
-            Resolved::Kscreen(addr) => self.last_name = Some(addr),
-            Resolved::Neither(_) => {}
-        }
+            |plan: &[(String, String)]| seqs.extend(journal_heads(plan, pre_enabled, asleep));
+        outputs::topology(sess, name, our_prefix, dims, kind, journal_plan);
         // Extend and Primary promise the physicals stay lit; undo KWin switching them off
         // in reaction to our output appearing.
         if kind != TopologyKind::Exclusive {
@@ -179,8 +167,8 @@ impl KwinDisplay {
 static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl VirtualDisplay for KwinDisplay {
-    fn name(&self) -> &'static str {
-        "kwin"
+    fn kind(&self) -> crate::DisplayKind {
+        crate::DisplayKind::Own(crate::Compositor::Kwin)
     }
 
     /// Also reports the slot `create` will resolve for this device, read without taking one, so
@@ -190,6 +178,10 @@ impl VirtualDisplay for KwinDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
     }
 
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
@@ -214,6 +206,11 @@ impl VirtualDisplay for KwinDisplay {
 
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         outputs::list()
+    }
+
+    /// KWin wakes a screen on its own input, whoever powered it off.
+    fn sleep_heads(&mut self, names: &[String]) -> Result<()> {
+        crate::panel_dpms::kwin_sleep_heads(names)
     }
 
     /// Heads come back at their journaled mode, and leave [`HELD_DARK`] first so the
@@ -266,48 +263,44 @@ impl VirtualDisplay for KwinDisplay {
         &mut self,
         name: &str,
         _node_id: u32,
-    ) -> Result<Option<crate::backend::SessionCastParts>> {
+    ) -> Result<Option<crate::backend::SessionCast>> {
         Ok(Some(
             stream_existing_output(name, self.hw_cursor)?.into_cast(),
         ))
     }
 
-    // In-process on the kept watch; kscreen-doctor by the kscreen id the create resolved.
-    fn apply_position(&mut self, x: i32, y: i32) {
-        let Some(ours) = self.join_name.as_deref() else {
-            return;
-        };
-        let uuid = self.our_uuid.as_deref();
-        let kscreen_addr = self.last_name.as_deref();
-        outputs::position(self.watch.as_mut(), ours, uuid, kscreen_addr, x, y);
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        outputs::place(moves)
     }
 
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
-        // One create at a time: a shared identity names every output `Virtual-punktfunk`, and
-        // resolving by name and size would otherwise hand a concurrent sibling's output to us.
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
+        let mode = screen.mode();
+        // One create at a time: a shared identity names every device's screen 0
+        // `Virtual-punktfunk`, and resolving by name and size would otherwise hand a concurrent
+        // sibling's output to us.
         let _create = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Per-slot name: a resolved identity becomes `punktfunk-<id>` (KWin exposes
         // `Virtual-punktfunk-<id>` and keys config by name). Shared/anonymous stays
-        // `punktfunk`. Two concurrent sessions must not share one name.
+        // `punktfunk` for screen 0 and `punktfunk-s<index>` for a further screen, so the
+        // arrangement tells a device's screens apart. Two concurrent sessions must not share
+        // one name.
         let slot = crate::identity::resolve_slot(
             self.client_fp,
             (mode.width, mode.height),
             crate::policy::Identity::Shared,
         );
         self.last_slot = slot;
-        let name = match slot {
-            Some(id) => format!("{VOUT_NAME}-{id}"),
-            None => VOUT_NAME.to_string(),
+        let name = match (
+            slot,
+            crate::identity::screen_of(crate::policy::fp_hex(self.client_fp)),
+        ) {
+            (Some(id), _) => format!("{VOUT_NAME}-{id}"),
+            (None, Some((_, k))) if k != 0 => format!("{VOUT_NAME}-s{k}"),
+            (None, _) => VOUT_NAME.to_string(),
         };
-        // Seed `last_name` with `Virtual-<name>` — the only spelling kscreen-doctor
-        // resolves. The bare `name` we give KWin matches no output.
+        // KWin shows the output as `Virtual-<name>`, the spelling kscreen-doctor resolves too.
         let our_prefix = format!("Virtual-{name}");
-        self.last_name = Some(our_prefix.clone());
         self.join_name = Some(our_prefix.clone());
-        // A supersede keeps this `KwinDisplay` while the predecessor is still alive: a stale
-        // UUID or watch would move the old output. Both are re-set below for this create.
-        self.our_uuid = None;
-        self.watch = None;
         let (width, height) = (mode.width, mode.height);
         let pointer_mode = if self.hw_cursor {
             POINTER_METADATA
@@ -330,18 +323,18 @@ impl VirtualDisplay for KwinDisplay {
             let stop = StopFlag(stop);
             match setup_rx.recv_timeout(OPENER_BUDGET) {
                 Ok(Ok(v)) => Ok((v, stop)),
-                // Report as-is. The wrapper below prepends the "permanent, do not retry"
-                // phrase; this is the one refusal whose retry is the point — the repair
-                // only fixes the NEXT request.
+                // Report as-is. The wrapper below prepends the phrase
+                // `is_permanent_build_error` reads as "do not retry"; this refusal's retry
+                // is the point — the repair only fixes the NEXT request.
                 Ok(Err(e)) if e.contains(REPAIRED_HINT) => bail!("{e}"),
                 // Still permanent, but KWin never saw a request: the text below would mislead.
                 Ok(Err(e)) if e.contains(WITHHELD) => bail!("KWin virtual output failed: {e}"),
                 // KWin's reason is translated; log the compositor-side cause once here.
                 Ok(Err(e)) => bail!(
                     "KWin virtual output failed: {e} — KWin declined to create the output. It \
-                     needs a Plasma WAYLAND session on KWin's DRM backend; a nested or \
+                     needs a Plasma Wayland session on KWin's DRM backend; a nested or \
                      `kwin_wayland --virtual` KWin can only do this since 6.5.6, and on KWin 6.6+ \
-                     an output KWin creates but leaves DISABLED (stored \
+                     an output KWin creates but leaves disabled (stored \
                      ~/.config/kwinoutputconfig.json, or a display config it refused to apply) \
                      reports the same. kwin_wayland's own journal says which"
                 ),
@@ -357,6 +350,14 @@ impl VirtualDisplay for KwinDisplay {
         // Snapshot enabled physicals before our output exists: create changes the
         // monitor set and KWin may disable them. Later reads can already be polluted.
         let pre_enabled = enabled_physicals();
+        // KWin lights every screen when a new output appears, so the power state is read here.
+        let exclusive = crate::create_topology(self.topology, self.client_fp)
+            == crate::policy::Topology::Exclusive;
+        let asleep = if exclusive {
+            crate::panel_dpms::kwin_dark_heads()
+        } else {
+            Vec::new()
+        };
         // Bound before our output exists: a mode switch's predecessor shares our name,
         // UUID and restored mode, and only this connection tells the two apart.
         let mut mgmt = crate::kwin::mgmt::watch();
@@ -373,8 +374,9 @@ impl VirtualDisplay for KwinDisplay {
         );
         // `final_dims` ends up as the request unless CVT shrinks the width
         // ([`CVT_H_GRANULARITY`]) or KWin kept a stored slot we could not move. It is
-        // `preferred_mode` — capturer gate and encoder both key on it.
-        let (final_dims, expect_exact_dims, achieved_hz) = if want_high {
+        // `preferred_mode` — capturer gate and encoder both key on it. `ran_mhz` is the
+        // rate the output runs: a custom mode's read-back, else KWin's 60 Hz birth mode.
+        let (final_dims, expect_exact_dims, achieved_hz, ran_mhz) = if want_high {
             // Both resolvers address the output by the size it is at, and KWin's stored
             // setup can move it off its birth size before we ever look. Ask where it is.
             let at = crate::kwin::mgmt::actual_dims(mgmt.as_mut(), &our_prefix)
@@ -391,21 +393,18 @@ impl VirtualDisplay for KwinDisplay {
                 );
             }
             // Install+select the high-refresh custom mode; the kscreen half addresses ours
-            // by the kscreen id it resolved, which later position applies reuse.
-            let want = (width, height, mode.refresh_hz);
+            // by the kscreen id it resolves.
+            let want = (width, height, mode.millihz());
             let active = match outputs::custom_mode(mgmt.as_mut(), &name, &our_prefix, at, want) {
                 Resolved::InProcess(active) => Some(active),
-                Resolved::Kscreen((addr, active)) => {
-                    self.last_name = Some(addr);
-                    active
-                }
+                Resolved::Kscreen((_, active)) => active,
                 Resolved::Neither(_) => None,
             };
             // Accept only our custom mode (exact height, width at or just below). That
             // also proves we left the sacrificial birth size so the stream will renegotiate.
             match active {
-                Some((aw, ah, ahz)) if mode_satisfies((aw, ah), width, height) => {
-                    ((aw, ah), true, ahz)
+                Some((aw, ah, amhz)) if mode_satisfies((aw, ah), width, height) => {
+                    ((aw, ah), true, ((amhz + 500) / 1000).max(1), amhz)
                 }
                 other => {
                     // Install rejected: stuck at sacrificial size. Recreate at the real
@@ -424,8 +423,6 @@ impl VirtualDisplay for KwinDisplay {
                     let (nid, st) = spawn_vout(width, height)?;
                     node_id = nid;
                     stop = st;
-                    // The kscreen id the custom mode resolved named the retired output.
-                    self.last_name = Some(our_prefix.clone());
                     tracing::info!(
                         node_id,
                         width,
@@ -436,27 +433,78 @@ impl VirtualDisplay for KwinDisplay {
                     // the session streams whatever `kwinoutputconfig.json` restored.
                     let (dims, exact) =
                         verify_or_reassert(mgmt.as_mut(), &our_prefix, width, height);
-                    (dims, exact, 60)
+                    (dims, exact, 60, BIRTH_MHZ)
                 }
             }
         } else {
-            // ≤60 Hz installs no mode, so nothing here learned what KWin built.
+            // ≤60 Hz changes no size, so nothing here learned what KWin built.
             let (dims, exact) = verify_or_reassert(mgmt.as_mut(), &our_prefix, width, height);
-            (dims, exact, mode.refresh_hz)
+            // The output stays near 60 Hz so a slow client never throttles the desktop. A
+            // rate with a fraction runs at its own multiple there: 59.94 under 29.97.
+            let mhz = mode.millihz().max(1000);
+            let want = match mhz % 1000 {
+                0 => BIRTH_MHZ,
+                _ => mhz * (BIRTH_MHZ / mhz).max(1),
+            };
+            let ran = crate::kwin::mgmt::settle_rate(mgmt.as_mut(), &our_prefix, dims, want);
+            (dims, exact, mode.refresh_hz, ran.unwrap_or(BIRTH_MHZ))
         };
-        self.apply_topology(mgmt.as_mut(), &name, &our_prefix, final_dims, &pre_enabled);
-        self.watch = mgmt;
+        // Before the topology: it places outputs by their scaled size.
+        fit_scale(mgmt.as_mut(), &our_prefix, final_dims, screen);
+        self.apply_topology(
+            mgmt.as_mut(),
+            &name,
+            &our_prefix,
+            final_dims,
+            &pre_enabled,
+            &asleep,
+        );
         let mut out = VirtualOutput::owned(
             node_id,
             Some((final_dims.0, final_dims.1, achieved_hz)),
             // Dropping it releases the output: the worker's Wayland connection goes with it.
             Box::new(stop),
         );
+        out.refresh_mhz = Some(ran_mhz);
         out.expect_exact_dims = expect_exact_dims;
         out.input_output = Some(our_prefix);
         Ok(out)
     }
 }
+
+/// Put our output at the scale `screen` answers for what KWin shows, and remember it. KWin
+/// files a scale under an output's name and brings it back, the host's own included, so the
+/// scale map keeps what the host set: any other scale on the output is the player's.
+fn fit_scale(
+    mut sess: Option<&mut mgmt::Session>,
+    ours: &str,
+    dims: (u32, u32),
+    screen: &crate::Screen,
+) {
+    let Some((.., at)) = mgmt::actual_dims(sess.as_deref_mut(), ours) else {
+        return;
+    };
+    let live = crate::screen::Live {
+        output: Some(ours),
+        others: mgmt::others_of_ours(sess.as_deref_mut(), ours),
+        ..crate::screen::Live::new(dims, Some(at))
+    };
+    let Some(want) = screen.scale(&live) else {
+        return;
+    };
+    if let Err(why) = mgmt::set_scale(sess, ours, want) {
+        tracing::warn!(ours, want, at, %why, "KWin kept the output's scale");
+        return;
+    }
+    tracing::info!(ours, scale = want, "KWin: output scale set");
+    screen.note(&crate::screen::Live {
+        shown: Some(want),
+        ..live
+    });
+}
+
+/// The rate KWin gives a virtual output it creates, in millihertz.
+const BIRTH_MHZ: u32 = 60_000;
 
 /// Delay after create/teardown before re-checking outputs KWin's stored setup switched
 /// off. The stored setup is not synchronous with our reads; the immediate pass catches
@@ -503,24 +551,31 @@ fn reenable_later(expected: Vec<(String, String)>, wave: &'static str, abort_if_
 }
 
 /// Heads an `Exclusive` create holds dark, from its journal step until its `undo`.
-/// A sibling's re-enable pass, two seconds late, would light them.
+/// A sibling's re-enable pass, [`STRAND_RECHECK_DELAY`] late, would light them.
 static HELD_DARK: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Journal the `exclusive` restore list ([`union_restore`] of `plan` and `pre_enabled`), each
-/// head at the mode KWin puts back, before the disable, and hold those heads dark
-/// ([`HELD_DARK`]). `None` when there is nothing to restore.
-fn journal_heads(plan: &[(String, String)], pre_enabled: &[(String, String)]) -> Option<u64> {
+/// head at the mode KWin puts back and marked if it is one of `asleep`, before the disable,
+/// and hold those heads dark ([`HELD_DARK`]). `None` when there is nothing to restore.
+fn journal_heads(
+    plan: &[(String, String)],
+    pre_enabled: &[(String, String)],
+    asleep: &[String],
+) -> Option<u64> {
     let heads: Vec<Head> = union_restore(plan.to_vec(), pre_enabled)
         .into_iter()
         .map(|(name, mode)| Head {
+            asleep: asleep.contains(&name),
             name,
             mode: (!mode.is_empty()).then_some(mode),
+            at: None,
         })
         .collect();
     let mut held = HELD_DARK.lock().unwrap_or_else(|e| e.into_inner());
     held.extend(heads.iter().map(|h| h.name.clone()));
     drop(held);
-    (!heads.is_empty()).then(|| journal::push("kwin", Undo::EnableHeads { heads }))
+    (!heads.is_empty())
+        .then(|| journal::push(crate::Compositor::Kwin.id(), Undo::EnableHeads { heads }))
 }
 
 /// The heads of `expected` that are `dark` now and no `Exclusive` holds dark.
@@ -647,13 +702,13 @@ fn verify_or_reassert(
                 requested_h = height,
                 stored_scale = scale,
                 our_prefix,
-                "KWin built our virtual output at a DIFFERENT size than requested (a stored \
+                "KWin built our virtual output at a different size than requested (a stored \
                  kwinoutputconfig.json mode/scale for this output name) — re-asserting the \
                  requested mode so the stream matches what the client negotiated"
             );
             // 60 Hz, not the client's rate: only the size is wrong here, and a 30 fps client
             // would install 30 Hz and throttle the compositor.
-            match mgmt::set_custom_mode(sess, our_prefix, aw, ah, width, height, 60) {
+            match mgmt::set_custom_mode(sess, our_prefix, aw, ah, width, height, BIRTH_MHZ) {
                 Ok((cw, ch, _)) if mode_satisfies((cw, ch), width, height) => {
                     tracing::info!(
                         active_w = cw,
@@ -669,10 +724,10 @@ fn verify_or_reassert(
                         actual_h = ah,
                         requested_w = width,
                         requested_h = height,
-                        "KWin would not re-assert the requested mode — the output is STUCK at \
-                         its stored size. Clear this output's entry from kwinoutputconfig.json \
-                         (or set it to the streamed resolution in System Settings → Display) \
-                         and reconnect"
+                        "KWin would not re-assert the requested mode — the output stays at its \
+                         stored size. Clear this output's entry from kwinoutputconfig.json (or \
+                         set it to the streamed resolution in System Settings → Display) and \
+                         reconnect"
                     );
                     ((aw, ah), false)
                 }
@@ -895,13 +950,14 @@ pub(crate) fn stream_existing_output(
         // KWin directly, so the request is the answer.
         cursor_mode: None,
         keepalive: Box::new(stop),
+        deferred: None,
     })
 }
 
 /// The refusal for a registry without `zkde_screencast`, naming the path KWin read and
 /// why it missed.
 ///
-/// KWin (through 6.6) re-checks every new connection: it reads `/proc/<pid>/exe` and
+/// KWin before 6.8 re-checks every new connection: it reads `/proc/<pid>/exe` and
 /// matches that path against an installed `.desktop`'s `Exec=`. Two host-side states
 /// defeat it: a file capability (the kernel refuses KWin the readlink, see
 /// [`capability_denial_hint_for`]) and a binary replaced since start (the link then
@@ -944,9 +1000,9 @@ fn identity_hint(replaced: bool, permitted: Option<u64>) -> String {
 /// is testable against a given mask. Calling the real reader in CI sees the runner's
 /// root permitted set (`CapPrm=0x000001ffffffffff`) and the hint fires on a clean host.
 ///
-/// KWin has no capabilities, and the kernel refuses a `/proc/<pid>/exe` readlink unless
-/// the reader's effective set covers the target's permitted set. `PR_SET_DUMPABLE` and
-/// systemd `AmbientCapabilities=` leave that check failing.
+/// KWin has no capabilities, and Linux (6.1 through 7.4) refuses a `/proc/<pid>/exe`
+/// readlink unless the reader's effective set covers the target's permitted set.
+/// `PR_SET_DUMPABLE` and systemd `AmbientCapabilities=` leave that check failing.
 fn capability_denial_hint_for(permitted: Option<u64>) -> String {
     match permitted {
         Some(caps) if caps != 0 => format!(
@@ -1065,7 +1121,7 @@ fn run_existing(
     stop: &AtomicBool,
 ) -> Result<()> {
     // The opener started its clock a moment ago; work before `await_created` comes
-    // out of the same 20 s (this path has two barriers — see [`CREATE_BUDGET`]).
+    // out of the same [`OPENER_BUDGET`] (this path has two barriers — see [`CREATE_BUDGET`]).
     let started = Instant::now();
     let conn = crate::session::wayland_connect().context("connect to KWin Wayland")?;
     let mut queue = conn.new_event_queue();
@@ -1241,7 +1297,7 @@ const WORKER_MARGIN: Duration = Duration::from_millis(500);
 /// Ceiling for the `created` handshake. The worker must give up before its opener,
 /// so the client sees a reason rather than a bare timeout with the worker still
 /// parked. [`run`] spends one [`ROUNDTRIP_BUDGET`]; [`run_existing`] spends two —
-/// a fixed 15 s plus two 3 s barriers exceeds [`OPENER_BUDGET`]. [`await_created`]
+/// a fixed 15 s plus two barriers exceeds [`OPENER_BUDGET`]. [`await_created`]
 /// therefore takes the worker's start instant and bounds by whichever comes first.
 const CREATE_BUDGET: Duration = Duration::from_secs(15);
 
@@ -1368,9 +1424,8 @@ mod tests {
         );
     }
 
-    /// A stored 1080p for the output name is not an alignment of a 4K request.
-    /// The second pair is the field case: a stored slot streamed for a whole
-    /// session because the create path never re-read the recreated output.
+    /// A stored 1080p for the output name is not an alignment of a 4K request, nor is a
+    /// stored 3600×2260 one of an 1800×880 request.
     #[test]
     fn a_restored_stored_mode_does_not_pass_for_the_requested_one() {
         assert!(!mode_satisfies((1920, 1080), 3840, 2160));
@@ -1414,6 +1469,70 @@ mod tests {
         assert_eq!(to_disable, vec!["eDP-1"]);
     }
 
+    /// A 13-inch client's 1080p picture wants 1.25. The host sets it, finds it again on the
+    /// next create, and leaves a scale set since alone. Needs what the test below needs.
+    #[test]
+    #[ignore = "needs a live KWin and PipeWire; run with --ignored"]
+    fn live_kwin_fits_the_scale_and_keeps_one_set_by_hand() {
+        use super::{mgmt, KwinDisplay, VirtualDisplay};
+        use crate::Mode;
+        let name = format!("Virtual-{}", super::VOUT_NAME);
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
+        let scale = || mgmt::actual_dims(mgmt::watch().as_mut(), &name).map(|d| d.3);
+        let by_hand = |s| mgmt::set_scale(mgmt::watch().as_mut(), &name, s).expect("set");
+        // KWin re-applies its stored setup once the predecessor is gone.
+        let gone = |out| {
+            drop(out);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        let mut vd = KwinDisplay::new().unwrap();
+        // The screen a device asks for on glass `picture` millimetres large.
+        let on = |picture| {
+            let glass = crate::Glass {
+                picture,
+                monitor: None,
+            };
+            crate::Screen::resolve(vd.kind(), mode, None, glass)
+        };
+        let (fitting, no_size) = (on(Some((286, 179))), on(None));
+
+        // Whatever an earlier run left, the host owns the output at 1.
+        let out = vd.create(&no_size).expect("create");
+        by_hand(1.0);
+        let at_one = crate::screen::Live {
+            output: Some(&name),
+            ..crate::screen::Live::new((mode.width, mode.height), Some(1.0))
+        };
+        no_size.note(&at_one);
+        gone(out);
+
+        let out = vd.create(&fitting).expect("create");
+        assert_eq!(scale(), Some(1.25), "fitted");
+        gone(out);
+        let out = vd.create(&fitting).expect("create");
+        assert_eq!(scale(), Some(1.25), "KWin brought the host's scale back");
+        by_hand(2.0);
+        gone(out);
+        let out = vd.create(&fitting).expect("create");
+        assert_eq!(scale(), Some(2.0), "a scale set by hand stays");
+        gone(out);
+        let out = vd.create(&no_size).expect("create");
+        assert_eq!(scale(), Some(2.0), "also for a device that states no size");
+        by_hand(1.25);
+        gone(out);
+        let _out = vd.create(&no_size).expect("create");
+        assert_eq!(
+            scale(),
+            Some(1.0),
+            "back at the host's scale, it follows the device"
+        );
+    }
+
     /// Live mid-stream mode switches: each create runs while its predecessor still holds
     /// the name and KWin's stored mode, as the registry's create-before-drop does. The
     /// 60 Hz steps take the `verify_or_reassert` path. Needs
@@ -1421,7 +1540,8 @@ mod tests {
     #[test]
     #[ignore = "needs a live KWin and PipeWire; run with --ignored"]
     fn live_kwin_mode_switch_lands_on_the_new_output() {
-        use super::{KwinDisplay, Mode, VirtualDisplay};
+        use super::{KwinDisplay, VirtualDisplay};
+        use crate::Mode;
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("pf_vdisplay=info"));
         let _ = tracing_subscriber::fmt()
@@ -1438,13 +1558,16 @@ mod tests {
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
         };
         let name = format!("Virtual-{}", super::VOUT_NAME);
         let mut vd = KwinDisplay::new().unwrap();
-        let mut live = vd.create(mode(modes[0])).expect("first create");
+        let kind = vd.kind();
+        let screen = |m| crate::Screen::without_client(kind, mode(m));
+        let mut live = vd.create(&screen(modes[0])).expect("first create");
         for i in 1..=8 {
             let want = modes[i % modes.len()];
-            let next = vd.create(mode(want)).expect("mode-switch create");
+            let next = vd.create(&screen(want)).expect("mode-switch create");
             drop(std::mem::replace(&mut live, next));
             // KWin re-applies its stored setup once the predecessor is gone.
             std::thread::sleep(std::time::Duration::from_millis(500));

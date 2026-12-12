@@ -1,13 +1,14 @@
 // Punktfunk's winget REST source — the read path only.
 //
-// The winget client consumes exactly three endpoints. `microsoft/winget-cli-restsource`'s other 20
-// (`/packages/**` CRUD) are that reference implementation's ADMIN API for mutating a CosmosDB —
-// they are not part of what a client calls, and a source whose data is generated at release time
-// has nothing to mutate. So this serves:
+// The winget client consumes exactly three endpoints. `microsoft/winget-cli-restsource`'s other 23
+// (`/packages/**` CRUD and the manifest writes) are that reference implementation's ADMIN API for
+// mutating a CosmosDB — they are not part of what a client calls, and a source whose data is
+// generated at release time has nothing to mutate. So this serves:
 //
 //   GET  /information                        server identity + declared capabilities
 //   POST /manifestSearch                     search; 204 when nothing matches
-//   GET  /packageManifests/{PackageIdentifier}   the full manifest (optional ?Version=)
+//   GET  /packageManifests/{PackageIdentifier}   the full manifest (optional ?Version=); 204
+//                                            for a package or version this source lacks
 //
 // Contract: documentation/WinGet-1.1.0.yaml in that repo. Every response is wrapped in `Data`
 // (ResponseObjectSchema). Note the spec's content-type key is literally `application/Json`; the
@@ -108,7 +109,7 @@ function search(data, body) {
   let hits = data.packages.filter((pkg) => {
     if (FetchAllManifests) return true;
     if (!matchesQuery(pkg, Query)) return false;
-    // Inclusions widen (OR); an empty/absent list imposes nothing.
+    // Inclusions: any one may match (OR); an empty/absent list imposes nothing.
     if (Array.isArray(Inclusions) && Inclusions.length > 0) {
       if (!Inclusions.some((i) => matchesOne(pkg, i))) return false;
     }
@@ -127,7 +128,7 @@ function search(data, body) {
 
 async function handle(request, data) {
   const url = new URL(request.url);
-  // Tolerate a mount under a sub-path (e.g. /winget/information) so the same Worker can sit behind
+  // Tolerate a mount under a sub-path (e.g. /winget/information) so the same handler can sit behind
   // a reverse proxy that does not strip a prefix.
   const path = url.pathname.replace(/\/+$/, "");
   const tail = (name) => path === `/${name}` || path.endsWith(`/${name}`);
@@ -178,13 +179,15 @@ async function handle(request, data) {
     const pkg = data.packages.find(
       (p) => p.PackageIdentifier.toLowerCase() === id.toLowerCase(),
     );
-    if (!pkg) return error(404, `unknown PackageIdentifier '${id}'`);
+    // winget asks every source for an exact id this way and reads a 404 as a broken source, so a
+    // package or version this source lacks is 204: "nothing here", and the other sources answer.
+    if (!pkg) return noContent();
 
     const wanted = url.searchParams.get("Version");
     const versions = wanted
       ? pkg.Manifest.Versions.filter((v) => v.PackageVersion === wanted)
       : pkg.Manifest.Versions;
-    if (versions.length === 0) return error(404, `version '${wanted}' not found`);
+    if (versions.length === 0) return noContent();
 
     return json({ Data: { PackageIdentifier: pkg.Manifest.PackageIdentifier, Versions: versions } });
   }

@@ -171,6 +171,24 @@ mod linux_main {
         Ok(pkgs)
     }
 
+    /// The punktfunk packages the booted deployment requested. rpm-ostree refuses to uninstall
+    /// a package it pulled in as a dependency, such as `punktfunk-seats`, which follows the
+    /// host's exact version anyway.
+    fn requested_punktfunk(status_json: &str) -> Vec<String> {
+        let status: serde_json::Value = serde_json::from_str(status_json).unwrap_or_default();
+        let booted = status["deployments"]
+            .as_array()
+            .and_then(|d| d.iter().find(|d| d["booted"] == true));
+        booted
+            .and_then(|d| d["requested-packages"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str())
+            .filter(|name| name.starts_with("punktfunk"))
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Post-install: `--version` must exit 0. Package-manager success is not enough.
     fn gate_version(mode: Mode) -> Result<String, String> {
         let bin = mode.gate_binary();
@@ -225,28 +243,58 @@ mod linux_main {
                     "rpm -qa",
                 )?;
                 let mut upgrade = Command::new("dnf");
-                upgrade.args(["-y", "upgrade"]).args(&pkgs);
+                // A cached repo list can predate the release the update check saw.
+                upgrade.args(["-y", "upgrade", "--refresh"]).args(&pkgs);
                 run(&mut upgrade, "dnf upgrade")?;
+                Ok(false)
+            }
+            "zypper" => {
+                let pkgs = installed_packages(
+                    Command::new("rpm").args(["-qa", "--qf", "%{NAME}\n", "punktfunk*"]),
+                    "rpm -qa",
+                )?;
+                // A cached repo list can predate the release the update check saw.
+                run(
+                    Command::new("zypper").args(["--non-interactive", "refresh"]),
+                    "zypper refresh",
+                )?;
+                let mut update = Command::new("zypper");
+                update.args(["--non-interactive", "update"]).args(&pkgs);
+                run(&mut update, "zypper update")?;
                 Ok(false)
             }
             "rpm-ostree" => {
                 // Layered packages re-resolve only via uninstall+install in one transaction.
                 // Staged: reboot activates.
-                let pkgs = installed_packages(
-                    Command::new("rpm").args(["-qa", "--qf", "%{NAME}\n", "punktfunk*"]),
-                    "rpm -qa",
+                let status = run_capture(
+                    Command::new("rpm-ostree").args(["status", "--json"]),
+                    "rpm-ostree status",
                 )?;
+                let pkgs = requested_punktfunk(&status);
+                if pkgs.is_empty() {
+                    return Err("rpm-ostree status: no punktfunk package is layered"
+                        .to_string()
+                        .into());
+                }
                 run(
                     Command::new("rpm-ostree").args(["refresh-md", "--force"]),
                     "rpm-ostree refresh-md",
                 )?;
+                // Exit 77: the re-resolve found nothing newer, so no deployment was staged.
                 let mut update = Command::new("rpm-ostree");
-                update.arg("update");
+                update.args(["update", "--unchanged-exit-77"]);
                 for p in &pkgs {
                     update.args(["--uninstall", p, "--install", p]);
                 }
-                run(&mut update, "rpm-ostree update (re-resolve)")?;
-                Ok(true)
+                println!("pf-update: running {update:?}");
+                let status = update
+                    .status()
+                    .map_err(|e| format!("rpm-ostree update: launch failed: {e}"))?;
+                match status.code() {
+                    Some(77) => Ok(false),
+                    _ if status.success() => Ok(true),
+                    _ => Err(format!("rpm-ostree update (re-resolve): exited {status}").into()),
+                }
             }
             "sysext" => {
                 run(
@@ -407,8 +455,8 @@ mod linux_main {
     }
 
     // Direct `geteuid` — a libc crate is not worth it here, nor `rustix::process::geteuid()`:
-    // Cargo.toml's zero-dep posture is the point. `safe fn`: no arguments, no memory, cannot
-    // fail. The `unsafe extern` block is the crate's sole `unsafe_code`.
+    // Cargo.toml's short dependency list is the point. `safe fn`: no arguments, no memory,
+    // cannot fail. The `unsafe extern` block is the crate's sole `unsafe_code`.
     #[allow(unsafe_code)]
     unsafe extern "C" {
         #[link_name = "geteuid"]
@@ -418,6 +466,18 @@ mod linux_main {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Only what the booted deployment requested is re-resolved; a dependency is not.
+        #[test]
+        fn rpm_ostree_re_resolves_only_requested_packages() {
+            let status = r#"{"deployments": [
+                {"booted": false, "requested-packages": ["punktfunk", "punktfunk-client"]},
+                {"booted": true, "requested-packages": ["htop", "punktfunk", "punktfunk-web"],
+                 "packages": ["punktfunk-seats"]}
+            ]}"#;
+            assert_eq!(requested_punktfunk(status), ["punktfunk", "punktfunk-web"]);
+            assert!(requested_punktfunk("not json").is_empty());
+        }
 
         /// A link planted at the temp name is replaced, and the file it names keeps its bytes.
         #[test]

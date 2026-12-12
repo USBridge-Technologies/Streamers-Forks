@@ -1,14 +1,12 @@
 #!/bin/sh
 # Behavioural gates for the guided installer, driven against the BINARY.
 #
-# These were gates 7 and 8 of check-docs-drift.sh while the installer was a shell script. The
-# script is now a stub that downloads punktfunk-setup (design/installer-v2.md D1), so the
-# behaviour they check moved with it — the cases did not change, only what runs them. They live
-# here rather than in check-docs-drift.sh because that gate runs in a bun container with no
-# cargo, and this needs a built installer.
+# scripts/install.sh is a stub that downloads punktfunk-setup (design/installer-v2.md D1), so the
+# behaviour lives in the binary. These gates are not in check-docs-drift.sh because that gate
+# runs in a bun container with no cargo, and this needs a built installer.
 #
-# The two test seams the sh installer grew are honoured by the binary unchanged:
-# PUNKTFUNK_INSTALL_OS_RELEASE fakes the distro, PUNKTFUNK_INSTALL_ETC fakes the repo config.
+# Two test seams: PUNKTFUNK_INSTALL_OS_RELEASE fakes the distro, PUNKTFUNK_INSTALL_ETC fakes the
+# repo config.
 #
 # Exit: 0 all cases held · 1 a case drifted · 2 the installer could not be built.
 set -u
@@ -42,9 +40,13 @@ installer_case() {   # name os-release-body expected-substring [extra args...]
 }
 installer_case debian   'ID=debian\nVERSION_ID=13\n'                    'sudo apt install -y punktfunk-host punktfunk-web punktfunk-scripting'
 installer_case ubuntu   'ID=ubuntu\nID_LIKE=debian\nVERSION_ID=26.04\n'  'sudo apt install -y punktfunk-host punktfunk-web punktfunk-scripting'
-installer_case mint22   'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID=22.1\n' "can't host"
+installer_case mint22   'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID=22.1\n' "can't run the host"
 installer_case fedora   'ID=fedora\nVERSION_ID=44\n'                    'sudo dnf install -y punktfunk punktfunk-web punktfunk-scripting'
 installer_case fedora43 'ID=fedora\nVERSION_ID=43\n'                    '/rpm/bazzite'
+# openSUSE is Tumbleweed only. Leap says `suse` too, has no group, and stops at the pointer.
+TUMBLEWEED='ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\nVERSION_ID="20261124"\n'
+installer_case tumbleweed "$TUMBLEWEED" 'sudo zypper --non-interactive install punktfunk punktfunk-web punktfunk-scripting'
+installer_case leap     'ID="opensuse-leap"\nID_LIKE="suse opensuse"\nVERSION_ID="16.0"\n' 'build-from-source'
 installer_case arch     'ID=arch\n'                                    'sudo pacman -Syu --noconfirm punktfunk-host punktfunk-web punktfunk-scripting'
 installer_case cachyos  'ID=cachyos\nID_LIKE="arch"\n'                  'sudo pacman -Syu --noconfirm punktfunk-host punktfunk-web punktfunk-scripting'
 # Omarchy: arch family, but its libalpm guard kills any -S+-u transaction, so the install must
@@ -69,6 +71,7 @@ installer_case gentoo   'ID=gentoo\n'                                  'build-fr
 installer_case gentoo-client 'ID=gentoo\n'  'flatpak install --user' --client
 installer_case debian-rm 'ID=debian\nVERSION_ID=13\n'                   'sources.list.d/punktfunk.list' --uninstall
 installer_case fedora-rm 'ID=fedora\nVERSION_ID=44\n'                   'yum.repos.d/punktfunk.repo' --uninstall
+installer_case tumbleweed-rm "$TUMBLEWEED"                             'zypp/repos.d/punktfunk.repo' --uninstall
 installer_case arch-rm   'ID=arch\n'                                   '/etc/pacman.conf' --uninstall
 installer_case omarchy-rm 'ID=omarchy\nID_LIKE=arch\n'                  'punktfunk-omarchy remove' --uninstall
 installer_case bazzite-rm 'ID=bazzite\nID_LIKE="fedora"\nVERSION_ID=43\n' 'punktfunk-sysext remove' --uninstall
@@ -104,9 +107,9 @@ switch_case apt-up   "$DEB13" "$APT_LIST" 'deb [x] https://git.unom.io/api/packa
     'debian canary main' --channel canary
 switch_case apt-down "$DEB13" "$APT_LIST" 'deb [x] https://git.unom.io/api/packages/unom/debian canary main\n' \
     '--allow-downgrades' --channel stable
-# The regression this gate exists for. A canary box missing one of the three packages, re-run with
-# no --channel at all: the missing ones must come from CANARY. Letting the flag's stable default
-# win there rewrites the repo and drags the whole box back a channel without ever saying so.
+# A canary box missing one of the three packages, re-run with no --channel at all: the missing
+# ones must come from CANARY. Letting the flag's stable default win there rewrites the repo and
+# drags the whole box back a channel without ever saying so.
 mkdir -p "$sw/partial/bin" "$sw/partial/$(dirname "$APT_LIST")"
 printf '#!/bin/sh\necho 0.0.0-test\n' > "$sw/partial/bin/punktfunk-host"
 chmod +x "$sw/partial/bin/punktfunk-host"
@@ -121,6 +124,9 @@ case "$out" in *'debian canary main'*) ;; *)
 esac
 switch_case dnf-up   'ID=fedora\nVERSION_ID=44\n' etc/yum.repos.d/punktfunk.repo \
     'baseurl=https://git.unom.io/api/packages/unom/rpm/fedora-44\n' 'distro-sync' --channel canary
+switch_case zyp-down "$TUMBLEWEED" etc/zypp/repos.d/punktfunk.repo \
+    'baseurl=https://git.unom.io/api/packages/unom/rpm/opensuse-tumbleweed-canary\n' \
+    'dist-upgrade --from punktfunk' --channel stable
 switch_case pac-down 'ID=arch\n' etc/pacman.conf '[punktfunk-canary]\nServer = x\n' \
     "/^Server = /d' /etc/pacman.conf" --channel stable
 switch_case sys-down 'ID=bazzite\nID_LIKE="fedora"\nVERSION_ID=43\n' etc/punktfunk-sysext.conf 'CHANNEL=canary\n' \

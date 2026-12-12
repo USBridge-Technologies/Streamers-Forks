@@ -47,15 +47,16 @@ exclude = [
     "HOST_CAP2_SCROLL",
 ]
 # Reached by no exported SIGNATURE, so cbindgen's sweep misses it — but a C embedder needs the
-# vocabulary: `punktfunk_connection_end_reason` writes one of these as a bare byte (deliberately,
-# so the JNI/Swift sides can marshal a `u8` rather than an enum), which without this would leave
-# the header documenting names it never defines.
+# vocabulary: `punktfunk_connection_end_reason` and `punktfunk_end_class` each write one as a bare
+# byte (deliberately, so the JNI/Swift sides can marshal a `u8` rather than an enum), which without
+# this would leave the header documenting names it never defines.
 # `ScrollSource`/`ScrollPhase` are reached by no exported signature either — an embedder
 # packs a normalized scroll event by hand (kind SCROLL, flags = source | phase << 8) and
 # needs the named vocabulary, same case as PunktfunkEndReason above.
-include = ["PunktfunkEndReason", "ScrollSource", "ScrollPhase"]
+include = ["PunktfunkEndReason", "PunktfunkEndClass", "ScrollSource", "ScrollPhase"]
 
 [export.rename]
+"Redial" = "PunktfunkRedial"
 "InputEvent" = "PunktfunkInputEvent"
 "InputKind" = "PunktfunkInputKind"
 "ScrollSource" = "PunktfunkScrollSource"
@@ -147,6 +148,8 @@ include = ["PunktfunkEndReason", "ScrollSource", "ScrollPhase"]
 "AUDIO_MUTE_LOCAL" = "PUNKTFUNK_AUDIO_MUTE_LOCAL"
 "BTN_MISC1" = "PUNKTFUNK_BTN_MISC1"
 "BTN_MISC2" = "PUNKTFUNK_BTN_MISC2"
+"BTN_LS_TOUCH" = "PUNKTFUNK_BTN_LS_TOUCH"
+"BTN_RS_TOUCH" = "PUNKTFUNK_BTN_RS_TOUCH"
 "BTN_PADDLE1" = "PUNKTFUNK_BTN_PADDLE1"
 "BTN_PADDLE2" = "PUNKTFUNK_BTN_PADDLE2"
 "BTN_PADDLE3" = "PUNKTFUNK_BTN_PADDLE3"
@@ -257,6 +260,8 @@ include = ["PunktfunkEndReason", "ScrollSource", "ScrollPhase"]
 "LEGACY_STALE_MS" = "PUNKTFUNK_LEGACY_STALE_MS"
 "MAX_DATAGRAM_BYTES" = "PUNKTFUNK_MAX_DATAGRAM_BYTES"
 "MAX_PADS" = "PUNKTFUNK_MAX_PADS"
+"MOUSE_MOVE_COUNTS" = "PUNKTFUNK_MOUSE_MOVE_COUNTS"
+"MOUSE_MOVE_TIMED" = "PUNKTFUNK_MOUSE_MOVE_TIMED"
 "MAX_SCALE" = "PUNKTFUNK_MAX_SCALE"
 "MIC_MAGIC" = "PUNKTFUNK_MIC_MAGIC"
 "MIN_SCALE" = "PUNKTFUNK_MIN_SCALE"

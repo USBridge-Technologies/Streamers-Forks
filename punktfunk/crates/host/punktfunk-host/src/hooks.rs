@@ -12,6 +12,7 @@
 //! Absolute script paths must pass ownership/writability checks. Logs use sanitized
 //! labels — command lines and webhook URLs may contain credentials.
 
+use crate::mgmt::shared::Code;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,6 +32,10 @@ const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 fn default_timeout_s() -> u32 {
     DEFAULT_TIMEOUT_S
 }
+
+/// The kinds a hook may hold: the launch, which plugins hold too
+/// ([`crate::plugin_host::registry::STAGES`]), and the sleep ([`crate::sleep_watch`]).
+const HOLD_KINDS: &[&str] = &["game.launching", "host.sleeping"];
 
 /// Operator hook config: `hooks.json` and the `/api/v1/hooks` body.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug, Default)]
@@ -58,7 +63,8 @@ pub struct HookEntry {
     /// Minimum interval between firings, in milliseconds. 0 = fire every time. A `hold` ignores it.
     #[serde(default)]
     pub debounce_ms: u64,
-    /// The launch waits for this hook, up to `timeout_s`. Only with `on: game.launching`.
+    /// What `on` names waits for this hook, up to `timeout_s`: the launch for `game.launching`,
+    /// the machine's sleep for `host.sleeping`. No other kind takes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
     /// Windows: `run` gets the signed-in administrator's full token, with no UAC prompt. Runs
@@ -171,10 +177,10 @@ impl HooksConfig {
             if h.timeout_s == 0 || h.timeout_s > MAX_TIMEOUT_S {
                 return Err(at(&format!("`timeout_s` must be 1–{MAX_TIMEOUT_S}")));
             }
-            if h.hold && !crate::holds::STAGES.contains(&h.on.as_str()) {
+            if h.hold && !HOLD_KINDS.contains(&h.on.as_str()) {
                 return Err(at(&format!(
                     "`hold` needs `on` set to one of: {}",
-                    crate::holds::STAGES.join(", ")
+                    HOLD_KINDS.join(", ")
                 )));
             }
             if h.elevated && h.run.as_deref().is_none_or(|r| r.trim().is_empty()) {
@@ -197,35 +203,21 @@ pub(crate) fn elevated_on() -> bool {
     !crate::planted::quarantine_planted_secret(&path) && path.is_file()
 }
 
-/// Why an `elevated` command won't run on this host, as the operator's next move. `None` when it
-/// may. The console can't turn it on: its password must not become administrator rights.
-pub(crate) fn elevated_refusal() -> Option<&'static str> {
-    elevated_refused().map(|(_, why)| why)
-}
-
-/// [`elevated_refusal`] with the code of its host message `apierr_<code>`.
-pub(crate) fn elevated_refused() -> Option<(&'static str, &'static str)> {
+/// Why an `elevated` command won't run on this host, as the host message `apierr_<code>` that
+/// words it. `None` when it may. The console can't turn it on: its password must not become
+/// administrator rights.
+pub(crate) fn elevated_refusal() -> Option<Code> {
     if !cfg!(windows) {
-        return Some((
-            "hooks_elevated_windows_only",
-            "Commands run as administrator on Windows hosts only.",
-        ));
+        return Some(Code("hooks_elevated_windows_only"));
     }
-    (!elevated_on()).then_some((
-        "hooks_elevated_off",
-        "Running commands as administrator is off on this host. Turn it on once from an \
-         administrator PowerShell: punktfunk-host hooks elevated on",
-    ))
+    (!elevated_on()).then_some(Code("hooks_elevated_off"))
 }
 
-/// Why this host takes no hooks from a lane other than its person's, as the console says it.
-/// `None` where it does. A seat on a person's own account takes them from that person alone: the
+/// Why this host takes no hooks from a lane other than its person's, as the host message
+/// `apierr_<code>` that words it. `None` where it does. A seat on a person's own account takes them from that person alone: the
 /// console's password must not run commands as them.
-pub(crate) fn own_account_refusal() -> Option<&'static str> {
-    pf_paths::seat::own_account().then_some(
-        "Hooks can't run on a profile that uses an existing account, because they would run as \
-         that person.",
-    )
+pub(crate) fn own_account_refusal() -> Option<Code> {
+    pf_paths::seat::own_account().then_some(Code("hooks_own_account"))
 }
 
 /// `punktfunk-host hooks elevated on|off`. The config dir admits administrators alone, so a
@@ -349,7 +341,7 @@ impl HooksStore {
     }
 
     /// Empty when unconfigured. Reloads `hooks.json` if identity moved — hand edits apply
-    /// on the next event (`docs/automation.md`).
+    /// on the next event (`docs-site/content/docs/(guide)/(host)/automation.md`).
     pub fn get(&self) -> HooksConfig {
         self.get_marked().0
     }
@@ -467,7 +459,7 @@ fn dispatch(
     let kind = ev.kind.name();
     let cfg = runnable();
     for h in &cfg.hooks {
-        // The launch stage runs a hold itself ([`hold`]); firing it here too would run it twice.
+        // Whoever waits on the kind runs its holds ([`hold`]); firing one here would run it twice.
         if h.hold || !crate::events::kind_matches(&h.on, kind) {
             continue;
         }
@@ -529,9 +521,9 @@ pub(crate) fn hold(h: &HookEntry, ev: &crate::events::HostEvent) {
     if let Some(cmd) = h.run.as_deref().filter(|c| !c.trim().is_empty()) {
         let label = cmd_label(cmd);
         match exec_path_check(cmd) {
-            Err(e) => tracing::error!(cmd = %label, "REFUSING hook command — {e}"),
+            Err(e) => tracing::error!(cmd = %label, reason = %e, "hook command refused"),
             Ok(()) => {
-                tracing::info!(cmd = %label, kind = ev.kind.name(), "hook: holding the launch");
+                tracing::info!(cmd = %label, kind = ev.kind.name(), "hook: holding");
                 run_hook_process(cmd, &json, &flatten_env(ev), timeout, h.elevated);
             }
         }
@@ -578,7 +570,7 @@ fn fire_exec(
         return;
     };
     if let Err(e) = exec_path_check(&cmd) {
-        tracing::error!(cmd = %label, "REFUSING hook command — {e}");
+        tracing::error!(cmd = %label, reason = %e, "hook command refused");
         return;
     }
     let json = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
@@ -728,7 +720,7 @@ fn shell_tokens(cmd: &str) -> Vec<String> {
 /// True if this process is `NT AUTHORITY\SYSTEM` (S-1-5-18) — the SCM service, or the `serve`
 /// child it launches into the interactive session.
 ///
-/// Fail closed: an unreadable token reads as SYSTEM. Both callers want the cautious answer —
+/// Fail closed: an unreadable token reads as SYSTEM. Every caller wants the cautious answer —
 /// a skipped hook beats a SYSTEM command, and no tray beats a SYSTEM-owned one.
 #[cfg(windows)]
 pub(crate) fn running_as_system() -> bool {
@@ -805,8 +797,13 @@ fn exec_path_check(_cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run one hook command to completion or timeout, blocking the reaper thread.
-/// Returns exit-0 success; prep gates each step's `undo` on that. `elevated` never runs here.
+/// The longest gap between two looks at a running hook. The first look comes 1 ms after the
+/// spawn and each gap doubles, so a step that exits at once costs about its own runtime.
+const HOOK_POLL_MAX: Duration = Duration::from_millis(100);
+
+/// Run one hook command to completion or timeout, blocking the reaper thread, looking at it as
+/// [`HOOK_POLL_MAX`] says. Returns exit-0 success; prep gates each step's `undo` on that.
+/// `elevated` never runs here.
 #[cfg(unix)]
 fn run_hook_process(
     cmd: &str,
@@ -819,7 +816,7 @@ fn run_hook_process(
     use std::os::unix::process::CommandExt;
     let label = cmd_label(cmd);
     if let Some(why) = elevated.then(elevated_refusal).flatten() {
-        tracing::warn!(cmd = %label, reason = why, "elevated command skipped");
+        tracing::warn!(cmd = %label, reason = why.0, "elevated command skipped");
         return false;
     }
     let mut c = std::process::Command::new("/bin/sh");
@@ -845,6 +842,7 @@ fn run_hook_process(
         // stdin drops here; a hook that never reads it is unaffected.
     }
     let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -868,7 +866,8 @@ fn run_hook_process(
                     let _ = child.wait(); // reap — never leave a zombie
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(HOOK_POLL_MAX);
             }
             Err(e) => {
                 tracing::warn!(cmd = %label, error = %e, "hook command wait failed");
@@ -883,8 +882,8 @@ fn run_hook_process(
 ///
 /// That launch has no stdin, so the event JSON path is the last argument; the file sits in the
 /// user's own `TEMP`, which they can read. A non-SYSTEM host falls back to its own token with
-/// the JSON on stdin, except for `elevated`. Either way the call waits for the command to
-/// exit, ending it at `timeout`.
+/// the JSON on stdin, except for `elevated`, and looks at that child as [`HOOK_POLL_MAX`] says.
+/// Either way the call waits for the command to exit, ending it at `timeout`.
 #[cfg(windows)]
 fn run_hook_process(
     cmd: &str,
@@ -896,7 +895,7 @@ fn run_hook_process(
     use std::io::Write;
     let label = cmd_label(cmd);
     if let Some(why) = elevated.then(elevated_refusal).flatten() {
-        tracing::warn!(cmd = %label, reason = why, "elevated command skipped");
+        tracing::warn!(cmd = %label, reason = why.0, "elevated command skipped");
         return false;
     }
     let stamp = format!(
@@ -969,6 +968,7 @@ fn run_hook_process(
                         let _ = stdin.write_all(event_json.as_bytes());
                     }
                     let deadline = Instant::now() + timeout;
+                    let mut poll = Duration::from_millis(1);
                     loop {
                         match child.try_wait().ok().flatten() {
                             Some(status) => {
@@ -981,7 +981,10 @@ fn run_hook_process(
                                 let _ = child.wait();
                                 break;
                             }
-                            None => std::thread::sleep(Duration::from_millis(100)),
+                            None => {
+                                std::thread::sleep(poll);
+                                poll = (poll * 2).min(HOOK_POLL_MAX);
+                            }
                         }
                     }
                 }
@@ -1102,7 +1105,7 @@ fn post_webhook(url: &str, json: &str, secret_file: Option<&std::path::Path>, ti
             Err(e) => {
                 // Configured but unreadable: the operator wants signing. Do not POST unsigned.
                 tracing::error!(path = %path.display(), error = %e,
-                    "webhook HMAC secret unreadable — NOT posting unsigned");
+                    "webhook HMAC secret unreadable — not posting unsigned");
                 return;
             }
         }
@@ -1194,7 +1197,7 @@ fn run_prep_on(
         }
         let label = cmd_label(cmd);
         if let Err(e) = exec_path_check(cmd) {
-            tracing::error!(cmd = %label, "REFUSING prep command — {e}");
+            tracing::error!(cmd = %label, reason = %e, "prep command refused");
             continue;
         }
         tracing::info!(cmd = %label, "prep: running");
@@ -1228,7 +1231,7 @@ impl Drop for PrepGuard {
                 for (cmd, elevated) in undo.iter().rev() {
                     let label = cmd_label(cmd);
                     if let Err(e) = exec_path_check(cmd) {
-                        tracing::error!(cmd = %label, "REFUSING prep undo command — {e}");
+                        tracing::error!(cmd = %label, reason = %e, "prep undo command refused");
                         continue;
                     }
                     tracing::info!(cmd = %label, "prep: running undo");
@@ -1309,6 +1312,11 @@ mod tests {
         assert!(bad.validate().is_err(), "hold on a kind nothing waits for");
         bad.hooks[0].on = "game.launching".into();
         assert!(bad.validate().is_ok(), "hold on the launch stage");
+        bad.hooks[0].on = "host.sleeping".into();
+        assert!(bad.validate().is_ok(), "hold on the sleep");
+        // A plugin's stage a hook couldn't hold would never run its hook.
+        let plugin_stages = crate::plugin_host::registry::STAGES;
+        assert!(plugin_stages.iter().all(|s| HOLD_KINDS.contains(s)));
 
         let mut elevated = ok.clone();
         elevated.hooks[0].elevated = true;
@@ -1471,7 +1479,7 @@ mod tests {
         };
         assert!(!f.matches(&ev.kind));
 
-        // stream.* events carry no fingerprint — a fingerprint filter cannot match them.
+        // Another device's fingerprint does not match.
         let f = HookFilter {
             fingerprint: Some("ab12".into()),
             ..Default::default()
@@ -1617,6 +1625,25 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "timeout must kill the hook, not wait it out"
         );
+    }
+
+    /// A step that exits at once returns with its exit: forty of them finish well inside the
+    /// 4 s that a look every [`HOOK_POLL_MAX`] would cost.
+    #[cfg(unix)]
+    #[test]
+    fn a_quick_step_returns_with_its_exit() {
+        let started = Instant::now();
+        for _ in 0..40 {
+            assert!(run_hook_process(
+                "true",
+                "{}",
+                &[],
+                Duration::from_secs(5),
+                false
+            ));
+        }
+        let took = started.elapsed();
+        assert!(took < 40 * HOOK_POLL_MAX, "took {took:?}");
     }
 
     /// On a person's own account only a step that person wrote runs: any other runs nothing

@@ -8,7 +8,7 @@
 //!  * [`retire`]: which ASC presents a completion frees, behind which release fence.
 //!  * [`verdict`]: the down-rated panel rule and the once-a-second verdicts the sinks act on.
 //!
-//! The replay tests beside each module pin today's decisions. Design:
+//! The replay tests beside each module pin its decisions. Design:
 //! `design/android-presenter-overhaul-v3.md` §3.2 (planning repo).
 
 pub(crate) mod budget;
@@ -53,19 +53,20 @@ impl PresentPriority {
 
 /// The source's frame interval at the NEGOTIATED stream rate, not the panel's: the cadence
 /// loop's cushion ceiling, since a cushion past one source frame buys smoothness the source
-/// cannot supply. 0 (unnegotiated) takes [`FALLBACK_PERIOD_NS`], the tighter plausible answer:
-/// too low costs smoothness, too high costs latency the user never asked for.
-pub(crate) fn frame_interval_ns(source_hz: u32) -> i64 {
-    match source_hz {
+/// cannot supply. `source_mhz` is that rate in millihertz, so a 59.94 Hz stream's frames are
+/// 16.68 ms apart. 0 (unnegotiated) takes [`FALLBACK_PERIOD_NS`], the tighter plausible
+/// answer: too low costs smoothness, too high costs latency the user never asked for.
+pub(crate) fn frame_interval_ns(source_mhz: u32) -> i64 {
+    match source_mhz {
         0 => FALLBACK_PERIOD_NS,
-        hz => 1_000_000_000 / i64::from(hz),
+        mhz => punktfunk_core::config::millihz_period_ns(mhz) as i64,
     }
 }
 
 /// The 1 Hz line's cadence-loop tail: `late‰` of all frames folded (a due time already past
 /// when the frame became presentable — the direct signal the cushion is too small), the loop
-/// residual's jitter, the cushion, and re-anchors. Counters are cumulative since the last
-/// re-anchor, so `late` reads as a rate.
+/// residual's jitter, the cushion, and re-anchors. Counters accumulate from the clock's creation
+/// and survive re-anchors, so `late` reads as a rate.
 pub(crate) fn cadence_suffix(h: CadenceHealth) -> String {
     format!(
         " late={}‰ jitterMs={:.2} cushionMs={:.2} reanchors={}",
@@ -92,7 +93,7 @@ pub(crate) struct Counters {
     pub(crate) confirmed: u64,
     /// SurfaceView: pumps that parked a frame on a closed budget.
     pub(crate) no_budget: u64,
-    /// SurfaceView: vsync ticks that found the smoothing store empty — supply depth, not an alarm.
+    /// SurfaceView: vsync ticks that found the store empty — supply depth, not an alarm.
     pub(crate) dry: u64,
     /// SurfaceView: of `no_budget`, the pumps the unconfirmed-release rail held back.
     pub(crate) queue_waits: u64,
@@ -100,6 +101,9 @@ pub(crate) struct Counters {
     pub(crate) unlatched: u64,
     /// ASC: frames aimed one slot or more past the first reachable one.
     pub(crate) held: u64,
+    /// ASC: frames aimed past the first slot their own apply reaches: a refresh the slot
+    /// chain spent, not the frame's lateness.
+    pub(crate) chained: u64,
     /// ASC: frames SurfaceFlinger latched for a later vsync than they were aimed at.
     pub(crate) slot_miss: u64,
     /// ASC: completions that shared the previous one's latch — SurfaceFlinger showed one of two.
@@ -137,8 +141,9 @@ mod tests {
     #[test]
     fn an_unnegotiated_rate_takes_one_120_hz_frame() {
         assert_eq!(frame_interval_ns(0), FALLBACK_PERIOD_NS);
-        assert_eq!(frame_interval_ns(60), 16_666_666);
-        assert_eq!(frame_interval_ns(120), 8_333_333);
+        assert_eq!(frame_interval_ns(60_000), 16_666_667);
+        assert_eq!(frame_interval_ns(59_940), 16_683_350);
+        assert_eq!(frame_interval_ns(120_000), 8_333_333);
     }
 
     #[test]

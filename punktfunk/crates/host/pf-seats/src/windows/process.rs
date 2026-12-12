@@ -1,15 +1,20 @@
-//! Suspended launch and per-seat job containment.
+//! Starts a seat's processes suspended, and keeps each seat's processes in one job object.
 //!
-//! Every seat cycle owns one unnamed `KILL_ON_JOB_CLOSE` job for its keeper,
-//! which starts suspended, enters the job and only then resumes. The quality gate
-//! and host run in the seat's session and join the cycle's job too, so they end with the
-//! service as well as when their [`ChildProcess`] drops and when the cycle logs the session
-//! off. The RDP bootstrap travels through one inherited anonymous stdin pipe, never argv or
-//! environment. A child inherits only the handles its [`Inherit`] list names, whatever another
-//! seat's spawn has made inheritable meanwhile. Session children use a duplicated LocalSystem
-//! primary token retargeted with `TokenSessionId` and the `winsta0\default` desktop. Host
-//! environment construction uses an allow-listed system base plus exact seat
-//! variables, so control credentials cannot leak through inheritance.
+//! - **One job per seat cycle.** Each cycle owns one unnamed `KILL_ON_JOB_CLOSE` job. The keeper
+//!   starts suspended, joins the job and only then resumes. The quality gate and the host run in
+//!   the seat's session and join the same job. So they end when the service ends, when their
+//!   [`ChildProcess`] is dropped, and when the cycle logs the session off.
+//! - **The RDP bootstrap** reaches the keeper through one inherited anonymous stdin pipe, never
+//!   through argv or the environment.
+//! - **Handles.** A child this module starts inherits only the handles its [`Inherit`] list
+//!   names, whatever another seat's spawn has made inheritable in the meantime. A spawn elsewhere
+//!   in the service that names no list, such as the console host's, can inherit the bootstrap
+//!   pipe's read end while the keeper starts; it runs as LocalSystem too, so no boundary is
+//!   crossed.
+//! - **Session children** run on a duplicate of the LocalSystem primary token, retargeted with
+//!   `TokenSessionId`, on the `winsta0\default` desktop.
+//! - **The host's environment** is an allow-listed system base plus the seat's exact variables,
+//!   so control credentials can't leak through inheritance.
 
 use crate::bootstrap::RdpBootstrap;
 use crate::model::Seat;
@@ -70,7 +75,7 @@ impl Job {
 pub(super) struct ChildProcess {
     process: OwnedHandle,
     pid: u32,
-    /// Outside any job: dropping the handle terminates the process.
+    /// A session child ends when its handle drops, in a job or not. The keeper ends with its job.
     kill_on_drop: bool,
 }
 
@@ -336,7 +341,7 @@ fn open_log(path: &Path) -> WinResult<OwnedHandle> {
         bInheritHandle: true.into(),
     };
     let path_w = wide(path.as_os_str(), "seat log")?;
-    // Append mask: bare `FILE_APPEND_DATA` gives a child handle that drops its writes.
+    // Append mask, as std's `OpenOptions::append` builds it.
     let access = (FILE_GENERIC_WRITE.0 & !FILE_WRITE_DATA.0) | FILE_APPEND_DATA.0;
     // SAFETY: `path_w` is NUL-terminated and `attributes` sized; both outlive the call.
     let raw = unsafe {
@@ -580,7 +585,7 @@ pub(super) fn seat_environment(
     if let Some(exe) = steam {
         entries.insert("PUNKTFUNK_SEAT_STEAM".into(), exe.as_os_str().to_owned());
     }
-    if seat.adopted_sid.is_some() {
+    if seat.kind.is_person() {
         entries.insert("PUNKTFUNK_SEAT_OWN_ACCOUNT".into(), OsString::from("1"));
     }
     if !isolate {

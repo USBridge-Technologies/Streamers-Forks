@@ -1,8 +1,9 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { type FC, useEffect, useState } from "react";
-import { apiFetch } from "@/api/fetcher";
+import { ApiError, apiFetch } from "@/api/fetcher";
 import { useGetHostInfo } from "@/api/gen/host/host";
+import type { DeskPad } from "@/api/gen/model/deskPad";
 import type { DoorChange } from "@/api/gen/model/doorChange";
 import type { ProfileAdmin } from "@/api/gen/model/profileAdmin";
 import type { ProfileCreate } from "@/api/gen/model/profileCreate";
@@ -12,6 +13,7 @@ import {
 	endProfileSession,
 	getGetSeatingQueryKey,
 	getGetSeatsDoctorQueryKey,
+	getListDeskPadsQueryKey,
 	getListProfilesQueryKey,
 	getWindowsAccountsQueryKey,
 	setDoor,
@@ -22,12 +24,16 @@ import {
 	useDeleteProfileAvatar,
 	useGetSeating,
 	useGetSeatsDoctor,
+	useListDeskPads,
 	useListProfiles,
+	useSetDeskPadHolder,
+	useSetDeskPadLabel,
 	useSetSeating,
 	useUpdateProfile,
 	useWindowsAccounts,
 } from "@/api/gen/profiles/profiles";
 import { isFullSeat } from "@/api/seat";
+import { useDialogs } from "@/components/dialogs";
 import { apiErrorMessage } from "@/lib/errors";
 import { doorUnavailable, seatCheckText } from "@/lib/host-messages";
 import { useLocale } from "@/lib/i18n";
@@ -60,6 +66,7 @@ const SEAT_ACT = {
 export const SectionProfiles: FC = () => {
 	useLocale();
 	const qc = useQueryClient();
+	const { promptText } = useDialogs();
 	// A seat that is starting changes within seconds; the rest of the time the list is a glance.
 	const profiles = useListProfiles({
 		query: {
@@ -67,6 +74,17 @@ export const SectionProfiles: FC = () => {
 				q.state.data?.some((p) => p.seat?.state === "starting")
 					? 2_000
 					: 15_000,
+		},
+	});
+	// A plug or a seat start moves a controller within seconds. The poll pauses in a hidden tab
+	// (react-query's default) and stops for a host that can't lend or doesn't know the route.
+	const deskPads = useListDeskPads({
+		query: {
+			refetchInterval: (q) =>
+				q.state.data?.supported === false ||
+				(q.state.error instanceof ApiError && q.state.error.status < 500)
+					? false
+					: 3_000,
 		},
 	});
 	// The state a door switch was asked for, until the host that answers says it took.
@@ -77,6 +95,9 @@ export const SectionProfiles: FC = () => {
 	const linux = host.data?.os?.startsWith("linux") ?? false;
 	const windows = host.data?.os?.startsWith("windows") ?? false;
 	const door = host.data?.door === true;
+	// An off that didn't hand everything back leaves the switch on: the next off finishes it.
+	const doorUnfinished = host.data?.door_off_unfinished === true;
+	const doorOn = door || doorUnfinished;
 	// Seats are the box's own on Windows, and a Linux door's.
 	const seatHost = windows || door;
 	const seating = useGetSeating({ query: { enabled: seatHost } });
@@ -94,11 +115,11 @@ export const SectionProfiles: FC = () => {
 			setSwitching(null);
 			return;
 		}
-		if (host.data?.door !== switching) return;
+		if (doorOn !== switching) return;
 		setSwitching(null);
 		// Every list now answers from the other host.
 		void qc.invalidateQueries();
-	}, [host.data?.door, host.data?.door_switch_failed, switching, qc]);
+	}, [doorOn, host.data?.door_switch_failed, switching, qc]);
 	useEffect(() => {
 		if (switching === null) return;
 		const slow = setTimeout(() => {
@@ -169,6 +190,34 @@ export const SectionProfiles: FC = () => {
 			setDoor({ on: v.on, password: v.password } as DoorChange),
 		onSuccess: (_done, v) => setSwitching(v.on),
 	});
+	// The answer is the list after the change; a poll that was on its way would say the old one.
+	const lend = useSetDeskPadHolder({
+		mutation: {
+			onMutate: () => qc.cancelQueries({ queryKey: getListDeskPadsQueryKey() }),
+			onSuccess: (next) => qc.setQueryData(getListDeskPadsQueryKey(), next),
+			onError: failed(m.profiles_pads_failed()),
+		},
+	});
+	const name = useSetDeskPadLabel({
+		mutation: {
+			onMutate: () => qc.cancelQueries({ queryKey: getListDeskPadsQueryKey() }),
+			onSuccess: (next) => qc.setQueryData(getListDeskPadsQueryKey(), next),
+			onError: failed(m.profiles_pads_rename_failed()),
+		},
+	});
+	// An empty name gives the controller its own back; cancel (`null`) changes nothing.
+	const onRenamePad = async (pad: DeskPad) => {
+		const next = await promptText({
+			title: m.profiles_pads_rename_title(),
+			description: m.profiles_pads_rename_body(),
+			label: m.profiles_pads_rename_label(),
+			defaultValue: pad.label ?? "",
+			placeholder: pad.name,
+			confirmLabel: m.common_rename(),
+		});
+		if (next === null) return;
+		name.mutate({ key: pad.key, data: { label: next.trim() || null } });
+	};
 	const act = (p: ProfileAdmin, a: SeatAct) =>
 		seatAct.mutate({ id: p.id, act: a });
 	const firstError = doctor.data?.diagnostics.find((d) => d.level === "error");
@@ -198,7 +247,7 @@ export const SectionProfiles: FC = () => {
 			{ id, file },
 			{
 				onSuccess: refresh,
-				onError: () => toast.error(m.profiles_picture_failed()),
+				onError: () => toast.error(m.apierr_profile_picture_invalid()),
 			},
 		);
 
@@ -263,10 +312,11 @@ export const SectionProfiles: FC = () => {
 				door={
 					linux
 						? {
-								on: door,
+								on: doorOn,
+								unfinished: doorUnfinished,
 								changing: switching !== null,
 								unavailable: host.data ? doorUnavailable(host.data) : undefined,
-								onChange: () => setDoorAsk(!door),
+								onChange: () => setDoorAsk(!doorOn),
 							}
 						: undefined
 				}
@@ -282,7 +332,7 @@ export const SectionProfiles: FC = () => {
 						{ id: p.id },
 						{
 							onSuccess: refresh,
-							onError: failed(m.profiles_picture_failed()),
+							onError: failed(m.apierr_profile_picture_invalid()),
 						},
 					)
 				}
@@ -292,6 +342,25 @@ export const SectionProfiles: FC = () => {
 					linux && door ? (p) => <SignedInDevices profile={p} /> : undefined
 				}
 				onLock={locks.onLock}
+				// A transient failure keeps the last list; a 4xx says this host has no such list.
+				pads={
+					!(
+						deskPads.error instanceof ApiError && deskPads.error.status < 500
+					) &&
+					deskPads.data?.supported &&
+					deskPads.data.pads.length > 0
+						? {
+								pads: deskPads.data.pads,
+								busyKey:
+									(lend.isPending ? lend.variables?.key : undefined) ??
+									(name.isPending ? name.variables?.key : undefined) ??
+									null,
+								onGive: (pad, id) =>
+									lend.mutate({ key: pad.key, data: { profile: id } }),
+								onRename: onRenamePad,
+							}
+						: undefined
+				}
 			/>
 			{locks.dialogs}
 			{editing && (

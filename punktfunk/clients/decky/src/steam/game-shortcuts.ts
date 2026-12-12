@@ -5,7 +5,7 @@
 import { keys, write } from "../lib/storage";
 import { applyGameArtwork } from "./art";
 import type { SteamClientGlobal } from "./client";
-import { dropGamePairCache, GAME_CONFIG_PREFIX, gameArtKey, gameKey, gameShortcutPairs } from "./keys";
+import { dropPairCache, GAME_CONFIG_PREFIX, gameArtKey, gameKey, gameShortcutPairs } from "./keys";
 import { queryShortcutAlive } from "./readiness";
 import { notifyRunning, running } from "./running";
 import { type Ensured, ensureShortcut } from "./shortcuts";
@@ -15,8 +15,8 @@ declare const SteamClient: SteamClientGlobal;
 /**
  * Ensure the hidden per-game shortcut for a Steam title: named after the game, dressed in its
  * art, pointed at the touch layout. Reused across launches by appid; recreated if the user
- * removed it. A title carrying a quote gets no layout: the name is written into a VDF as a
- * quoted key, and Steam's default layout beats a corrupt file.
+ * removed it. A title carrying a quote gets no layout: its VDF key would need escaping, and
+ * whether Steam matches an escaped key to the title is unknown.
  */
 export function ensureGameShortcut(
   steamAppId: number,
@@ -58,7 +58,7 @@ export function removeGameShortcuts(): number {
   }
   // The per-game layouts are keyed by game name, so no appid can find them.
   removeByPrefix(GAME_CONFIG_PREFIX);
-  dropGamePairCache();
+  dropPairCache();
   notifyRunning();
   return removed;
 }

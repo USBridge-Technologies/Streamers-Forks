@@ -2,8 +2,8 @@
 //!
 //! One managed block in `~/.config/omarchy/extensions/omarchy-menu.jsonc`: a
 //! `punktfunk` submenu, Open, couch console, and a connect (and wake) row per
-//! saved host. Reusing the host tool's `"punktfunk"` root id is the format's
-//! own override rule — both packages merge into one submenu.
+//! saved host. The client owns the `"punktfunk"` root id; the host tool's rows sit
+//! under `"punktfunk-host"`.
 //!
 //! The menu cannot generate rows (`provider` is a map baked into the shell),
 //! so rows are static. [`sync_if_enabled`] rewrites the block from the
@@ -33,7 +33,13 @@ fn menu_path() -> Option<PathBuf> {
 pub fn enabled() -> bool {
     menu_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|t| t.contains(BEGIN))
+        .is_some_and(|t| t.lines().any(|l| is_marker(l, BEGIN)))
+}
+
+/// A marker is a whole line. A row's line can hold a marker's text inside a host's name, and
+/// never matches.
+fn is_marker(line: &str, marker: &str) -> bool {
+    line.trim() == marker
 }
 
 pub fn enable() -> Result<(), String> {
@@ -95,8 +101,8 @@ fn write_rows(path: &Path, rows: Option<&str>) -> Result<(), String> {
 /// reaps the child: every known-hosts save lands here, and a dropped `Child` is a zombie.
 fn refresh() {
     let mut cmd = std::process::Command::new("omarchy-menu");
-    // Login sessions export OMARCHY_PATH; ssh and a bare TTY do not, and the
-    // wrapper dies on the missing var. Seed the packaged default.
+    // A process started outside an Omarchy shell or the uwsm session (`ssh host cmd`)
+    // may lack OMARCHY_PATH, and `omarchy-shell` exits without it. Seed the packaged default.
     if std::env::var_os("OMARCHY_PATH").is_none() {
         cmd.env("OMARCHY_PATH", "/usr/share/omarchy");
     }
@@ -110,15 +116,16 @@ fn refresh() {
     }
 }
 
+/// `text` without our block: the lines from a [`BEGIN`] line through the next [`END`] line.
 fn strip_block(text: &str) -> String {
     let mut out = Vec::new();
     let mut skip = false;
     for l in text.lines() {
-        if l.contains(BEGIN) {
+        if is_marker(l, BEGIN) {
             skip = true;
         }
         if skip {
-            if l.contains(END) {
+            if is_marker(l, END) {
                 skip = false;
             }
             continue;
@@ -295,6 +302,8 @@ mod tests {
             addr: addr.into(),
             port: 9777,
             fp_hex: "ab".repeat(32),
+            pq_pin: String::new(),
+            pq_confirmed: false,
             paired: true,
             last_used: None,
             mac: if mac {
@@ -305,11 +314,13 @@ mod tests {
             os: String::new(),
             mgmt_port: None,
             clipboard_sync: false,
+            keep_addr: false,
             preset_id: None,
             pinned_presets: vec![],
             game_presets: Default::default(),
             id: None,
             prev_addrs: vec![],
+            added_addrs: vec![],
             profile: None,
             advert_name: String::new(),
         }
@@ -363,6 +374,24 @@ mod tests {
         .unwrap();
         let v = jsonc_parse(&doc).expect("a URL-ish name still parses");
         assert_eq!(v["punktfunk.connect-x-y"]["label"].as_str(), Some(commenty));
+    }
+
+    /// A name holding a marker's text stays inside its row: a rewrite replaces the block, and
+    /// the file is the same after one write as after three.
+    #[test]
+    fn a_name_with_a_marker_cannot_split_the_block() {
+        let theirs = "{\n  \"personal.notes\": {\"label\":\"Notes\"},\n}\n";
+        let hosts = known(vec![
+            host(&format!("x {END}"), "10.0.0.9", false),
+            host(&format!("y {BEGIN}"), "10.0.0.8", false),
+            host("Desk", "10.0.0.7", false),
+        ]);
+        let write = |text: &str| insert_block(&strip_block(text), &rows_for(&hosts)).unwrap();
+        let once = write(theirs);
+        assert!(jsonc_valid(&once), "{once}");
+        assert_eq!(write(&write(&once)), once);
+        assert_eq!(once.lines().filter(|l| is_marker(l, END)).count(), 1);
+        assert_eq!(strip_block(&once), theirs);
     }
 
     /// The shell reads a hostile address back as the one argument it is.

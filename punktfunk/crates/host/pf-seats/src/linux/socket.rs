@@ -1,13 +1,17 @@
-//! The supervisor's Unix socket, open to root and the `punktfunk` user, and to the box owner for
-//! box-wide Flatpaks.
+//! The supervisor's Unix socket. It is open to root, to the `punktfunk` user, and to the box
+//! owner for box-wide Flatpaks.
 //!
-//! One request per connection, framed as on the Windows pipe ([`crate::ipc::answer`]). The
-//! socket file is `0660 root:punktfunk-door`, the door user's own group, plus an ACL entry for
-//! the box owner's uid, but the gate is the kernel's record of who connected (`SO_PEERCRED`): a
-//! peer [`command_allowed`] refuses is closed unanswered. A leftover socket from a crashed
-//! supervisor is replaced; a live one makes [`bind`] fail.
+//! Each connection carries one request, framed as on the Windows pipe ([`crate::ipc::answer`]).
+//!
+//! The socket file is `0660 root:punktfunk-door`, where `punktfunk-door` is the door user's own
+//! group, plus an ACL entry for the box owner's uid. The file mode is not the check, though. The
+//! check is the kernel's record of who connected (`SO_PEERCRED`): a peer that
+//! [`command_allowed`] refuses is closed with no answer.
+//!
+//! A socket file left by a crashed supervisor is replaced. One that a live supervisor holds
+//! makes [`bind`] fail.
 
-use super::shared::{
+use super::acl::{
     acl_bytes, ACL_ACCESS, ACL_GROUP_OBJ, ACL_MASK, ACL_NO_ID, ACL_OTHER, ACL_USER, ACL_USER_OBJ,
 };
 use super::{accounts, LinuxBackend};
@@ -33,10 +37,13 @@ pub const DOOR_GROUP: &str = "punktfunk-door";
 const MAX_CONNECTIONS: usize = 8;
 /// A client sends its whole frame at once; one that doesn't within this is not a client.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// A start takes up to 90 s on the server, so a client waits longer than that.
+/// A start waits up to `START_TIMEOUT` (`linux/mod.rs`) on the server, so a client waits longer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
-/// A Flatpak install downloads hundreds of megabytes.
+/// A Flatpak or emulator install downloads hundreds of megabytes.
 const FLATPAK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The supervisor syncs the box's library copy on its own every two seconds (`linux/sync.rs`), so
+/// a request to sync it now is not worth a longer wait.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Root, or the `punktfunk` user when it exists. With no such user only root is let in.
 pub fn peer_allowed(peer_uid: u32, punktfunk_uid: Option<u32>) -> bool {
@@ -44,7 +51,7 @@ pub fn peer_allowed(peer_uid: u32, punktfunk_uid: Option<u32>) -> bool {
 }
 
 /// Whether `peer_uid` may send `command`: anything as a peer [`peer_allowed`] lets in, a
-/// box-wide Flatpak change as the box owner `owner_uid`, nothing otherwise.
+/// box-wide Flatpak or emulator change as the box owner `owner_uid`, nothing otherwise.
 pub fn command_allowed(
     peer_uid: u32,
     punktfunk_uid: Option<u32>,
@@ -55,7 +62,10 @@ pub fn command_allowed(
         || (owner_uid == Some(peer_uid)
             && matches!(
                 command,
-                Command::InstallFlatpak { .. } | Command::RemoveFlatpak { .. }
+                Command::InstallFlatpak { .. }
+                    | Command::RemoveFlatpak { .. }
+                    | Command::InstallEmulator { .. }
+                    | Command::RemoveEmulator { .. }
             ))
 }
 
@@ -93,8 +103,8 @@ pub fn make_way(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Makes the door's group when no package has yet. A package restarts this daemon before the one
-/// that creates the group, and a socket bound without it stays closed to the door.
+/// Makes the door's group when it is missing: the packages' `systemd-sysusers` step is
+/// best-effort, and a socket bound without the group stays closed to the door.
 pub fn ensure_door_group() {
     if let Err(error) = accounts::ensure_group(DOOR_GROUP) {
         tracing::warn!(%error, "door group not created");
@@ -274,8 +284,12 @@ fn socket_acl(group: u16, owner: Option<u32>) -> Vec<u8> {
 /// the start it may make.
 fn answer_within(command: &Command) -> Duration {
     match command {
-        Command::InstallFlatpak { .. } | Command::RemoveFlatpak { .. } => FLATPAK_TIMEOUT,
+        Command::InstallFlatpak { .. }
+        | Command::RemoveFlatpak { .. }
+        | Command::InstallEmulator { .. }
+        | Command::RemoveEmulator { .. } => FLATPAK_TIMEOUT,
         Command::Unlock { .. } => super::pam::CHECK_TIMEOUT + ANSWER_TIMEOUT,
+        Command::SyncLibrary => SYNC_TIMEOUT,
         _ => ANSWER_TIMEOUT,
     }
 }
@@ -313,10 +327,11 @@ mod tests {
         assert!(!peer_allowed(975, Some(972)), "a seat user is not the door");
     }
 
-    /// The box owner may ask for box-wide Flatpaks and nothing else; root and the door may ask
-    /// for anything; a seat user, or an owner while no owner row is prepared, for nothing.
+    /// The box owner may ask for box-wide Flatpaks and emulators and nothing else; root and the
+    /// door may ask for anything; a seat user, or an owner while no owner row is prepared, for
+    /// nothing.
     #[test]
-    fn the_box_owner_may_change_flatpaks_and_nothing_else() {
+    fn the_box_owner_may_change_box_wide_software_and_nothing_else() {
         let install = Command::InstallFlatpak {
             id: "net.pcsx2.PCSX2".into(),
         };
@@ -334,8 +349,10 @@ mod tests {
                 id: crate::model::SeatId::parse("01".repeat(16)).unwrap(),
             },
         ];
+        let emulator = Command::InstallEmulator { id: "rpcs3".into() };
+        let unemulator = Command::RemoveEmulator { id: "rpcs3".into() };
         let (door, owner) = (Some(972), Some(1000));
-        for command in [&install, &remove] {
+        for command in [&install, &remove, &emulator, &unemulator] {
             assert!(command_allowed(1000, door, owner, command));
             assert!(command_allowed(0, door, owner, command));
             assert!(command_allowed(972, door, owner, command));
@@ -456,9 +473,7 @@ mod tests {
         assert!(waited >= Duration::from_secs(30 + 90), "{waited:?}");
     }
 
-    /// A list over a real socket answers with the empty ledger, and a second bind on a live
-    /// socket is refused. Peer credentials need Linux, so the exchange runs on the client side
-    /// of `answer` only.
+    /// A second bind on a live socket is refused.
     #[test]
     fn a_second_supervisor_cannot_take_a_live_socket() {
         let temp = tempfile::tempdir().unwrap();

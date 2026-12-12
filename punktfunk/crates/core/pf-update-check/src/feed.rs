@@ -1,17 +1,18 @@
-//! Fetch the per-channel manifest and its detached signature.
+//! Fetch the per-channel manifest and one detached signature per pinned algorithm.
 //!
 //! Blocking (`ureq`): both consumers call this off a background thread. Bundled
 //! webpki roots avoid a system cert store.
 //!
-//! The signature is verified over the final response bytes, after redirects.
+//! The signatures are verified over the final response bytes, after redirects.
 //! The registry 303s a file GET to object storage; verifying the pre-redirect
 //! body would sign a redirect stub. See `publish-sysext-feed.sh`.
 
+use crate::body::read_capped;
 use crate::manifest::{self, Manifest, MAX_MANIFEST_BYTES};
-use crate::sig::PublicKey;
+use crate::sig::{pinned_algs, PublicKey};
 use std::time::Duration;
 
-/// Feed base — `<base>/<channel>/manifest.json` + `.sig`.
+/// Feed base — `<base>/<channel>/manifest.json` and its signature files ([`crate::sig`]).
 pub const DEFAULT_FEED_BASE: &str =
     "https://git.unom.io/api/packages/unom/generic/punktfunk-update";
 
@@ -75,18 +76,26 @@ pub fn fetch_manifest_blocking(
         .build()
         .into();
     let url = format!("{base}/{channel}/manifest.json");
-    let sig_url = format!("{url}.sig");
 
     // Only the manifest GET may become [`FeedError::NotPublished`].
     let capped = |resp: &mut ureq::http::Response<ureq::Body>| {
-        read_capped(resp, MAX_MANIFEST_BYTES).map_err(FeedError::Failed)
+        read_capped(resp, MAX_MANIFEST_BYTES as u64)
+            .map_err(|e| FeedError::Failed(format!("read the response body: {e}")))
     };
     let body = capped(&mut agent.get(&url).call().map_err(manifest_err)?)?;
-    let sig = capped(&mut agent.get(&sig_url).call().map_err(fetch_err)?)?;
-    let sig_text = String::from_utf8(sig)
-        .map_err(|_| FeedError::Failed("signature file is not text".into()))?;
+    // One signature file per pinned algorithm; an unpinned algorithm's file is never asked for.
+    let mut sigs = Vec::new();
+    for alg in pinned_algs(keys) {
+        let file = format!("manifest.json{}", alg.sig_suffix());
+        let named = |e: FeedError| FeedError::Failed(format!("{file}: {e}"));
+        let call = agent.get(&format!("{base}/{channel}/{file}")).call();
+        let mut resp = call.map_err(|e| named(fetch_err(e)))?;
+        let text = String::from_utf8(capped(&mut resp).map_err(named)?)
+            .map_err(|_| named(FeedError::Failed("not text".into())))?;
+        sigs.push((alg, text));
+    }
 
-    manifest::verify_and_parse(&body, &sig_text, keys, channel)
+    manifest::verify_and_parse(&body, &sigs, keys, channel)
         .map_err(|e| FeedError::Failed(format!("{e:#}")))
 }
 
@@ -103,26 +112,6 @@ fn fetch_err(e: ureq::Error) -> FeedError {
         ureq::Error::StatusCode(code) => format!("feed returned HTTP {code}"),
         other => format!("feed fetch failed: {other}"),
     })
-}
-
-/// The body of a signed document, at most `cap` bytes. Oversize is an error, never a truncated
-/// body that then fails its signature for the wrong reason. The plugin store reads through this.
-pub fn read_capped(
-    resp: &mut ureq::http::Response<ureq::Body>,
-    cap: usize,
-) -> Result<Vec<u8>, String> {
-    // ureq refuses a body that reaches its cap+1 limit; the length check refuses anything past
-    // `cap` that still gets through.
-    let buf = resp
-        .body_mut()
-        .with_config()
-        .limit(cap as u64 + 1)
-        .read_to_vec()
-        .map_err(|e| format!("read the response body: {e}"))?;
-    if buf.len() > cap {
-        return Err(format!("response exceeds the {cap}-byte cap"));
-    }
-    Ok(buf)
 }
 
 #[cfg(test)]
@@ -151,19 +140,97 @@ mod tests {
         }
     }
 
-    fn response(len: usize) -> ureq::http::Response<ureq::Body> {
-        ureq::http::Response::builder()
-            .status(200)
-            .body(ureq::Body::builder().data(vec![b'x'; len]))
-            .unwrap()
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A loopback feed that answers each GET for a path in `files` with its body and any other
+    /// path with 404. Returns the feed base and the paths asked for, in order.
+    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> (String, Asked) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Asked::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().map_while(Result::ok) {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut chunk) {
+                    head.extend_from_slice(&chunk[..n]);
+                    if n == 0 || head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                let body = files.iter().find(|(p, _)| *p == path).map(|(_, b)| b);
+                log.lock().unwrap().push(path);
+                let (status, body) = body.map_or(("404 Not Found", &[][..]), |b| ("200 OK", b));
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(body);
+            }
+        });
+        (base, asked)
     }
 
-    /// Oversize is refused whole, never truncated to the cap.
+    /// The committed SLH-DSA vector's bytes as the manifest, signed by all three algorithms.
+    /// The bytes are not JSON, so a fetch whose signatures pass ends at the parse.
+    fn three_signed() -> (Vec<PublicKey>, Vec<(&'static str, Vec<u8>)>) {
+        use crate::sig::tests::{keypair, mldsa_keypair, slh_vector, SLH_BODY};
+        use base64::Engine as _;
+        let (ed_key, ed) = keypair();
+        let (pq_key, pq_sign) = mldsa_keypair();
+        let (slh_key, slh_sig) = slh_vector();
+        let keys = [ed_key.as_str(), &pq_key, slh_key].map(|k| PublicKey::parse(k).unwrap());
+        let ed_sig = base64::engine::general_purpose::STANDARD.encode(ed.sign(SLH_BODY));
+        let files = vec![
+            ("/stable/manifest.json", SLH_BODY.to_vec()),
+            ("/stable/manifest.json.sig", ed_sig.into_bytes()),
+            (
+                "/stable/manifest.json.mldsa65.sig",
+                pq_sign(SLH_BODY).into_bytes(),
+            ),
+            (
+                "/stable/manifest.json.slhdsa256s.sig",
+                slh_sig.as_bytes().to_vec(),
+            ),
+        ];
+        (keys.into(), files)
+    }
+
+    /// Each pinned algorithm's file is fetched and checked; an unpinned one is never asked for.
     #[test]
-    fn read_capped_refuses_oversize() {
-        assert_eq!(read_capped(&mut response(8), 8).unwrap().len(), 8);
-        assert!(read_capped(&mut response(9), 8).is_err());
-        assert!(read_capped(&mut response(100), 8).is_err());
+    fn fetches_one_signature_file_per_pinned_algorithm() {
+        let (keys, files) = three_signed();
+        let paths: Vec<_> = files.iter().map(|(p, _)| p.to_string()).collect();
+        let (base, asked) = serve(files);
+
+        let err = fetch_manifest_blocking(&base, "stable", &keys, "test").unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+        assert_eq!(*asked.lock().unwrap(), paths);
+
+        asked.lock().unwrap().clear();
+        let err = fetch_manifest_blocking(&base, "stable", &keys[..2], "test").unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+        assert_eq!(*asked.lock().unwrap(), paths[..3]);
+    }
+
+    /// A pinned algorithm whose file is missing refuses the manifest, naming the file.
+    #[test]
+    fn missing_third_signature_refuses() {
+        let (keys, mut files) = three_signed();
+        files.pop();
+        let (base, _) = serve(files);
+        let err = fetch_manifest_blocking(&base, "stable", &keys, "test").unwrap_err();
+        assert!(!err.is_not_published());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("manifest.json.slhdsa256s.sig: feed returned HTTP 404"),
+            "{msg}"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! pool: a download takes as long as it takes.
 use super::auth::{AuthLane, PluginIdentity};
 use super::shared::*;
+use crate::emulators::handover;
 use crate::events::{emit, EventKind};
 use axum::Extension;
 
@@ -77,11 +78,12 @@ pub(crate) struct PreparedCopy {
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct PreparedStep {
-    /// `first_run`, `firmware`, `firmware_install`, `players` or `config_root`.
+    /// hermir's name for the step, like `first_run`, `firmware`, `firmware_install`,
+    /// `config_root`, or `config` for the session's pads.
     pub kind: String,
     /// The file the step is about.
     pub target: String,
-    /// `applied`, `present`, `skipped` or `failed`.
+    /// `applied`, `present`, `skipped`, `conflict` or `failed`.
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -94,15 +96,10 @@ pub(crate) struct RemoveEmulatorRequest {
     pub purge: bool,
 }
 
-/// A hermir failure as an API error, by what went wrong rather than where. `what` is the sentence
-/// for a person, the English of the host message `apierr_<code>`; the error goes to the log.
-pub(crate) fn hermir_err(e: &hermir::Error, (code, what): (&str, &str)) -> Response {
-    api_error_logged(hermir_status(e), code, what, e)
-}
-
-/// [`hermir_err`] for a sentence with no host message: the error rides along.
-pub(crate) fn hermir_plain(e: &hermir::Error, what: &str) -> Response {
-    api_error(hermir_status(e), &format!("{what} — {e}"))
+/// A hermir failure as an API error, by what went wrong rather than where. `said` is the
+/// sentence for a person; the error goes to the log.
+pub(crate) fn hermir_err(e: &hermir::Error, said: Code) -> Response {
+    api_error_logged(hermir_status(e), said.0, e)
 }
 
 fn hermir_status(e: &hermir::Error) -> StatusCode {
@@ -177,10 +174,7 @@ fn statuses() -> hermir::Result<Vec<EmulatorStatus>> {
 pub(crate) async fn get_emulators() -> Response {
     match blocking("emulator_manager", statuses).await {
         Ok(Ok(rows)) => Json(rows).into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            ("emulators_not_listed", "The emulators couldn't be listed"),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulators_not_listed")),
         Err(r) => r,
     }
 }
@@ -209,7 +203,7 @@ pub(crate) async fn get_emulators() -> Response {
 pub(crate) async fn install_emulator(Path(id): Path<String>) -> Response {
     let target = id.clone();
     match blocking("emulator_manager", move || {
-        crate::emulators::install(&target)
+        crate::emulators::install(&target, &hermir::progress::Quiet)
     })
     .await
     {
@@ -224,10 +218,7 @@ pub(crate) async fn install_emulator(Path(id): Path<String>) -> Response {
             })
             .into_response()
         }
-        Ok(Err(e)) => hermir_err(
-            &e,
-            ("emulator_not_installed", "The emulator didn't install"),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_not_installed")),
         Err(r) => r,
     }
 }
@@ -268,18 +259,13 @@ pub(crate) async fn prepare_emulator(
     if let Some(p) = req.platform.as_deref()
         && !valid_platform(p)
     {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
-    let dir = match req.firmware_dir.as_deref() {
+    let plugin = who.map(|Extension(w)| w.0);
+    let firmware = match req.firmware_dir.as_deref() {
         None => None,
-        Some(d) => match state_path(
-            lane,
-            who.map(|Extension(w)| w.0).as_deref(),
-            d,
-            &plugin_states(),
-            Want::Dir,
-        ) {
-            Ok(p) => Some(p),
+        Some(d) => match folder(lane, plugin.as_deref(), d, &plugin_states(), false) {
+            Ok(f) => Some(f),
             Err((status, why)) => return api_error(status, why),
         },
     };
@@ -287,7 +273,21 @@ pub(crate) async fn prepare_emulator(
     // No session here: pads not up yet are taken as the default Xbox 360.
     let pad = punktfunk_core::config::GamepadPref::Xbox360;
     let prepared = blocking("emulator_manager", move || {
-        crate::emulators::prepare(&id, platform.as_deref(), dir.as_deref(), pad, None)
+        // hermir reads a copy of the firmware, never its folder: a writer's restricted thread
+        // reads the copy wherever the operator or plugin keeps it.
+        let copy = |dir: &handover::Dir| {
+            handover::staged(dir).map_err(|e| moved("copy", &handover::scratch_base(), e))
+        };
+        let staged = match &firmware {
+            Some(Folder::Held(dir)) => Some(copy(dir)?),
+            Some(Folder::Path(p)) => Some(copy(
+                &handover::Dir::open(p, std::path::Path::new(""), false)
+                    .map_err(|e| moved("open", p, e))?,
+            )?),
+            None => None,
+        };
+        let dir = staged.as_ref().map(handover::Scratch::path);
+        crate::emulators::prepare(&id, platform.as_deref(), dir, pad)
     })
     .await;
     match prepared {
@@ -310,10 +310,7 @@ pub(crate) async fn prepare_emulator(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            ("emulator_not_prepared", "The emulator wasn't prepared"),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_not_prepared")),
         Err(r) => r,
     }
 }
@@ -322,10 +319,8 @@ pub(crate) async fn prepare_emulator(
 /// list included: it is SYSTEM, and a plugin's state or game folder is the seat account's to
 /// point anywhere. Its emulators are the box's copies.
 fn seat_write_refusal(lane: AuthLane, seat: bool) -> Option<Response> {
-    (seat && !lane.is_operator()).then(|| {
-        let (code, why) = super::own_account::EMULATORS_YET;
-        api_error_coded(StatusCode::FORBIDDEN, code, why)
-    })
+    (seat && !lane.is_operator())
+        .then(|| api_error_coded(StatusCode::FORBIDDEN, super::own_account::EMULATORS_YET.0))
 }
 
 /// A platform id or alias: `ps2`, `ngc`, `Sony - PlayStation 2`.
@@ -347,17 +342,38 @@ enum Want {
     File,
 }
 
+/// Why a handed path is refused.
+type Refusal = (StatusCode, &'static str);
+const MISSING: Refusal = (StatusCode::BAD_REQUEST, "That file or folder doesn't exist");
+const NO_OWN_TOKEN: Refusal = (
+    StatusCode::FORBIDDEN,
+    "Handing over files needs a plugin's own token",
+);
+const NOT_RELATIVE: Refusal = (
+    StatusCode::FORBIDDEN,
+    "A plugin names files relative to its own state folder",
+);
+const OUTSIDE_STATE: Refusal = (
+    StatusCode::FORBIDDEN,
+    "A plugin may hand over only files in its own state folder",
+);
+const NOT_COPIED: Refusal = (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    "The host couldn't read or copy that file",
+);
+
 /// A path a caller hands the host, resolved. The operator's is absolute and may be anywhere. A
 /// plugin's is relative to its own state folder, which its sandbox mounts elsewhere, and must
-/// still resolve inside it: the host reads and writes only what that plugin already could.
+/// still resolve inside it: the host reads and writes only what that plugin already could. What
+/// the host itself opens of a plugin's goes through [`plugin_dir`] instead.
 fn state_path(
     lane: AuthLane,
     plugin: Option<&str>,
     rel: &str,
     plugin_states: &std::path::Path,
     want: Want,
-) -> Result<std::path::PathBuf, (StatusCode, &'static str)> {
-    let missing = (StatusCode::BAD_REQUEST, "That file or folder doesn't exist");
+) -> Result<std::path::PathBuf, Refusal> {
+    let missing = MISSING;
     let resolve = |p: &std::path::Path| {
         if want == Want::NewDir {
             // The deepest folder that is there decides where a new one would land.
@@ -387,21 +403,7 @@ fn state_path(
             Err(missing)
         };
     }
-    let own = plugin
-        .and_then(|id| plugin_states.join(id).canonicalize().ok())
-        .ok_or((
-            StatusCode::FORBIDDEN,
-            "Handing over files needs a plugin's own token",
-        ))?;
-    let inside = path
-        .components()
-        .all(|c| matches!(c, std::path::Component::Normal(_)));
-    if !inside {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "A plugin names files relative to its own state folder",
-        ));
-    }
+    let own = own_state(plugin, plugin_states, path)?;
     let mut base = own.join(path);
     while !base.exists() {
         base = match base.parent() {
@@ -411,19 +413,157 @@ fn state_path(
     }
     let escapes = |p: &std::path::Path| p.canonicalize().is_ok_and(|p| !p.starts_with(&own));
     if escapes(&base) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "A plugin may hand over only files in its own state folder",
-        ));
+        return Err(OUTSIDE_STATE);
     }
     let real = resolve(&own.join(path))?;
     if !real.starts_with(&own) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "A plugin may hand over only files in its own state folder",
-        ));
+        return Err(OUTSIDE_STATE);
     }
     Ok(real)
+}
+
+/// Plugin `plugin`'s own state folder, canonical, when `rel` is a plain path below it. Only the
+/// person can make that folder a link, since no sandbox binds the state root, so a state folder
+/// moved elsewhere by a link is followed.
+fn own_state(
+    plugin: Option<&str>,
+    plugin_states: &std::path::Path,
+    rel: &std::path::Path,
+) -> Result<std::path::PathBuf, Refusal> {
+    let own = plugin
+        .and_then(|id| plugin_states.join(id).canonicalize().ok())
+        .filter(|own| own.is_dir())
+        .ok_or(NO_OWN_TOKEN)?;
+    let inside = rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if inside {
+        Ok(own)
+    } else {
+        Err(NOT_RELATIVE)
+    }
+}
+
+/// The folder `rel` below plugin `plugin`'s own state folder, held open ([`handover::Dir`]) and
+/// made when `make` and missing. The host reads and writes there only through it: a link the
+/// plugin swaps in after this check reaches nothing.
+fn plugin_dir(
+    plugin: Option<&str>,
+    rel: &std::path::Path,
+    plugin_states: &std::path::Path,
+    make: bool,
+) -> Result<handover::Dir, Refusal> {
+    let own = own_state(plugin, plugin_states, rel)?;
+    handover::Dir::open(&own, rel, make).map_err(refusal)
+}
+
+/// A game file or folder a plugin hands to an emulator's add-on install, as hermir may open it.
+/// In a root it may only read, its real path. In its state folder or a root it may write:
+/// with `copy`, a scratch folder, a [`handover::mirror`] of it there, so nothing the plugin
+/// swaps in later is read; without, for an emulator that keeps the path, the file itself,
+/// checked and held in `held` until the install ends ([`handover::hold`]).
+fn plugin_content(
+    plugin: Option<&str>,
+    manifest: Option<&crate::plugins::manifest::PluginManifest>,
+    path: &std::path::Path,
+    plugin_states: &std::path::Path,
+    copy: Option<&std::path::Path>,
+    held: &mut Vec<handover::Held>,
+) -> Result<std::path::PathBuf, Refusal> {
+    let id = plugin.ok_or(NO_OWN_TOKEN)?;
+    let mut place = |root: &std::path::Path, rel: &std::path::Path, part: std::path::PathBuf| {
+        let Some(copy) = copy else {
+            let file = handover::hold(root, rel).map_err(refusal)?;
+            let path = file.path().to_path_buf();
+            held.push(file);
+            return Ok(path);
+        };
+        handover::mirror(root, rel, &copy.join(id).join(part)).map_err(refusal)
+    };
+    if !path.is_absolute() {
+        let own = own_state(plugin, plugin_states, path)?;
+        return place(&own, path, "state".into());
+    }
+    let reach = |write| manifest.and_then(|m| m.reaches(path, write));
+    if let Some((root, real)) = reach(true) {
+        let rel = real.strip_prefix(&root).map_err(|_| OUTSIDE_STATE)?;
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(root.as_os_str().as_encoded_bytes());
+        let part = std::path::Path::new("roots").join(hex::encode(&digest[..8]));
+        return place(&root, rel, part);
+    }
+    reach(false).map(|(_, real)| real).ok_or(NOT_RELATIVE)
+}
+
+/// A handover's failure as the caller reads it: a path that isn't there or isn't the kind
+/// asked for is missing, and a link leads out of the state folder. Anything else is the host
+/// failing to read or copy, a full disk or a locked file, and goes to the log with its cause.
+fn refusal(e: std::io::Error) -> Refusal {
+    use std::io::ErrorKind;
+    // A link met where none is followed.
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ELOOP) {
+        return OUTSIDE_STATE;
+    }
+    match e.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput => MISSING,
+        // The handover's own refusal carries no OS code; the OS refusing a read does.
+        ErrorKind::PermissionDenied if e.raw_os_error().is_none() => OUTSIDE_STATE,
+        _ => {
+            tracing::warn!(error = %e, "plugin file not read or copied");
+            NOT_COPIED
+        }
+    }
+}
+
+/// A folder a caller names: the operator's path ([`state_path`]), or a plugin's held open below
+/// its state folder ([`plugin_dir`]).
+enum Folder {
+    Path(std::path::PathBuf),
+    Held(handover::Dir),
+}
+
+fn folder(
+    lane: AuthLane,
+    plugin: Option<&str>,
+    rel: &str,
+    plugin_states: &std::path::Path,
+    make: bool,
+) -> Result<Folder, Refusal> {
+    if lane.is_operator() {
+        let want = if make { Want::NewDir } else { Want::Dir };
+        return state_path(lane, plugin, rel, plugin_states, want).map(Folder::Path);
+    }
+    plugin_dir(plugin, std::path::Path::new(rel), plugin_states, make).map(Folder::Held)
+}
+
+/// A file a caller names: the operator's path, or a plugin's opened below its state folder.
+enum Handed {
+    Path(std::path::PathBuf),
+    Open(std::fs::File),
+}
+
+fn handed_file(
+    lane: AuthLane,
+    plugin: Option<&str>,
+    rel: &str,
+    plugin_states: &std::path::Path,
+) -> Result<Handed, Refusal> {
+    if lane.is_operator() {
+        return state_path(lane, plugin, rel, plugin_states, Want::File).map(Handed::Path);
+    }
+    let rel = std::path::Path::new(rel);
+    let dir = plugin_dir(plugin, rel.parent().unwrap_or(rel), plugin_states, false)?;
+    let name = rel.file_name().ok_or(MISSING)?;
+    dir.read(name).map(Handed::Open).map_err(refusal)
+}
+
+/// A handover's I/O failure, as hermir's own.
+fn moved(op: &'static str, path: &std::path::Path, source: std::io::Error) -> hermir::Error {
+    hermir::Error::Io {
+        op,
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 /// Remove a managed emulator
@@ -459,7 +599,7 @@ pub(crate) async fn remove_emulator(
             emit(EventKind::EmulatorsChanged { id });
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(Err(e)) => hermir_err(&e, ("emulator_not_removed", "The emulator wasn't removed")),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_not_removed")),
         Err(r) => r,
     }
 }
@@ -488,13 +628,7 @@ pub(crate) struct EmulatorRegistry(hermir::Registry);
 pub(crate) async fn get_emulator_registry() -> Response {
     match blocking("emulator_manager", crate::emulators::registry).await {
         Ok(Ok(r)) => Json(EmulatorRegistry(r)).into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            (
-                "emulator_registry_not_read",
-                "The registry couldn't be read",
-            ),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_registry_not_read")),
         Err(r) => r,
     }
 }
@@ -528,9 +662,9 @@ async fn seat_saves(
         return Ok(None);
     };
     if pf_paths::seat::box_library_dir().is_some() {
-        return Err(api_error(
+        return Err(api_error_coded(
             StatusCode::CONFLICT,
-            "A seat host answers for its own saves; ask the host with the plugins",
+            "emulator_saves_on_seat_host",
         ));
     }
     let seat = st.app.profiles.get().and_then(|profiles| {
@@ -543,12 +677,7 @@ async fn seat_saves(
                 _ => None,
             })
     });
-    let no_seat = || {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "That profile has no seat on this box",
-        )
-    };
+    let no_seat = || api_error_coded(StatusCode::NOT_FOUND, "emulator_profile_no_seat");
     let Some(seat) = seat else {
         return Err(no_seat());
     };
@@ -612,7 +741,7 @@ pub(crate) async fn get_emulator_firmware(
     Query(q): Query<PlatformQuery>,
 ) -> Response {
     if !valid_platform(&q.platform) {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
     let seat = match seat_saves(&st, q.profile).await {
         Ok(seat) => seat,
@@ -625,17 +754,8 @@ pub(crate) async fn get_emulator_firmware(
     .await;
     match checked {
         Ok(Some(Ok(status))) => Json(status.map(firmware_view)).into_response(),
-        Ok(Some(Err(e))) => hermir_err(
-            &e,
-            (
-                "emulator_firmware_not_checked",
-                "The firmware couldn't be checked",
-            ),
-        ),
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            "That seat hasn't checked this platform's firmware yet",
-        ),
+        Ok(Some(Err(e))) => hermir_err(&e, Code("emulator_firmware_not_checked")),
+        Ok(None) => api_error_coded(StatusCode::NOT_FOUND, "emulator_seat_firmware_unchecked"),
         Err(r) => r,
     }
 }
@@ -772,7 +892,8 @@ fn wire<T: Serialize>(v: T) -> String {
         .unwrap_or_default()
 }
 
-/// Who may move saves: the operator, or a plugin holding the save grant.
+/// Who may move saves: the operator, or a plugin holding the save grant. A grant is stored
+/// resolved, so the host's own spelling of the folder is resolved before they meet.
 fn may_move_saves(
     st: &MgmtState,
     lane: AuthLane,
@@ -781,12 +902,13 @@ fn may_move_saves(
     if lane.is_operator() {
         return Ok(());
     }
-    let grant = crate::emulators::saves_grant();
+    let resolved = crate::plugins::access::resolve_unmade;
+    let grant = resolved(&crate::emulators::saves_grant());
     let held = plugin.is_some_and(|id| {
         st.access
             .grants_for(id)
             .iter()
-            .any(|g| std::path::Path::new(&g.path) == grant)
+            .any(|g| resolved(std::path::Path::new(&g.path)) == grant)
     });
     if held {
         Ok(())
@@ -798,26 +920,160 @@ fn may_move_saves(
     }
 }
 
-/// A game folder the caller names. A plugin's must sit under a root it may reach.
+/// A game folder the caller names: the operator's, its own root and writable; a plugin's in a
+/// root its runner binds (`PluginManifest::reaches`), noting whether a root it may write holds it.
 fn game_dir(
     lane: AuthLane,
     plugin: Option<&str>,
     game: Option<&str>,
-) -> Result<Option<std::path::PathBuf>, (StatusCode, &'static str)> {
+) -> Result<Option<HeldGame>, Refusal> {
     let Some(game) = game else { return Ok(None) };
     let path = std::path::PathBuf::from(game);
-    let ok = path.is_absolute()
-        && (lane.is_operator()
-            || plugin
-                .and_then(crate::plugins::manifest::for_provider)
-                .is_some_and(|m| m.confines(&path)));
-    if ok {
-        Ok(Some(path))
-    } else {
-        Err((
+    if path.is_absolute() && lane.is_operator() {
+        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+        return Ok(Some(HeldGame {
+            root: real.clone(),
+            real,
+            spelled: path,
+            writable: true,
+        }));
+    }
+    let reached = (plugin.and_then(crate::plugins::manifest::for_provider))
+        .and_then(|m| Some((m.reaches(&path, false)?, m.reaches(&path, true).is_some())));
+    match reached {
+        Some(((root, real), writable)) => Ok(Some(HeldGame {
+            root,
+            real,
+            spelled: path,
+            writable,
+        })),
+        None => Err((
             StatusCode::FORBIDDEN,
             "The game folder is outside the folders this plugin may reach",
-        ))
+        )),
+    }
+}
+
+/// [`game_dir`] for a save call. A folder the plugin may not reach is left out when no save of
+/// `platform` on the copy lies beside its game, since hermir would not read it then: a PS3 game
+/// on a network share still has its saves moved. Any doubt keeps the refusal.
+async fn save_game_dir(
+    lane: AuthLane,
+    plugin: Option<&str>,
+    game: Option<&str>,
+    seat: Option<&crate::emulators::exchange::Seat>,
+    id: &str,
+    platform: &str,
+) -> Result<Option<HeldGame>, Response> {
+    let (status, why) = match game_dir(lane, plugin, game) {
+        Ok(g) => return Ok(g),
+        Err(refused) => refused,
+    };
+    let (seat, id, platform) = (seat.cloned(), id.to_string(), platform.to_string());
+    let beside = blocking("emulator_manager", move || {
+        crate::emulators::saves_beside_game(seat.as_ref(), &id, &platform)
+    })
+    .await;
+    match beside {
+        Ok(Ok(false)) => Ok(None),
+        _ => Err(api_error(status, why)),
+    }
+}
+
+/// A game folder: `real` below `root`, both canonical. For a plugin's, `root` is the outermost
+/// root that holds it; an operator's is its own root. Its owner may rewrite it while the host
+/// works, so hermir gets copies of its units in the call's [`SaveWork`], and each copy moves
+/// through a [`handover::Dir`] opened beneath `root`: a link planted there reaches nothing.
+struct HeldGame {
+    root: std::path::PathBuf,
+    real: std::path::PathBuf,
+    spelled: std::path::PathBuf,
+    /// A root the plugin may write holds it, so a save may land in it.
+    writable: bool,
+}
+
+impl HeldGame {
+    /// The folder `rel` below the game folder, held open beneath the root.
+    fn dir(&self, rel: &std::path::Path, make: bool) -> std::io::Result<handover::Dir> {
+        let below = (self.real.strip_prefix(&self.root))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+        handover::Dir::open(&self.root, &below.join(rel), make)
+    }
+
+    /// A copy in `into` of each of `units` that lies in the game folder, at its place there.
+    fn copy_in<'a>(
+        &self,
+        units: impl IntoIterator<Item = &'a hermir::SaveUnit>,
+        into: &std::path::Path,
+    ) -> std::io::Result<()> {
+        for unit in units {
+            let Ok(rel) = unit.path.strip_prefix(&self.real) else {
+                continue;
+            };
+            let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+                continue;
+            };
+            let to = into.join(rel);
+            if to.exists() {
+                continue; // one file listed under two kinds
+            }
+            let mut from = self.dir(parent, false)?.read(name)?;
+            std::fs::create_dir_all(into.join(parent))?;
+            std::io::copy(&mut from, &mut std::fs::File::create_new(&to)?)?;
+        }
+        Ok(())
+    }
+
+    /// The file hermir wrote at `written` in the copy `copy`, put at the same place in the game
+    /// folder: where it landed, as the caller spells it. `None` for a file outside `copy`,
+    /// one in the emulator's own folder. Refused in a game folder the plugin may only read.
+    fn put_back(
+        &self,
+        copy: &std::path::Path,
+        written: &std::path::Path,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        let Ok(rel) = written.strip_prefix(copy) else {
+            return Ok(None);
+        };
+        if !self.writable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the plugin may only read this game folder",
+            ));
+        }
+        let parent = rel.parent().unwrap_or(std::path::Path::new(""));
+        handover::place(written, &self.dir(parent, true)?)?;
+        Ok(Some(self.spelled.join(rel)))
+    }
+}
+
+/// The game folder hermir exports from or imports into: `work`'s `game` folder, holding a copy of
+/// each unit `listed` in `game` that `asked` names.
+fn hermir_game(
+    game: Option<&HeldGame>,
+    work: &crate::emulators::SaveWork,
+    listed: impl FnOnce(&std::path::Path) -> hermir::Result<Vec<hermir::SaveUnit>>,
+    asked: impl Fn(&hermir::SaveUnit) -> bool,
+) -> hermir::Result<Option<std::path::PathBuf>> {
+    let Some(held) = game else { return Ok(None) };
+    let copy = work.path().join("game");
+    let units = listed(&held.real)?;
+    (std::fs::create_dir_all(&copy))
+        .and_then(|()| held.copy_in(units.iter().filter(|u| asked(u)), &copy))
+        .map_err(|e| moved("copy", &held.spelled, e))?;
+    Ok(Some(copy))
+}
+
+/// The units hermir lists on this host's best copy, or on `seat`'s.
+fn list_units(
+    seat: Option<&crate::emulators::exchange::Seat>,
+    id: &str,
+    platform: &str,
+    game: &std::path::Path,
+) -> hermir::Result<Vec<hermir::SaveUnit>> {
+    match seat {
+        None => crate::emulators::units(None, id, platform, Some(game)),
+        Some(seat) => crate::emulators::exchange::units(seat, id, platform, Some(game)),
     }
 }
 
@@ -866,16 +1122,27 @@ pub(crate) async fn get_emulator_saves(
         return api_error(status, why);
     }
     if !valid_platform(&q.platform) {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
-    let game = match game_dir(lane, plugin.as_deref(), q.game.as_deref()) {
-        Ok(g) => g,
-        Err((status, why)) => return api_error(status, why),
-    };
     let seat = match seat_saves(&st, q.profile).await {
         Ok(seat) => seat,
         Err(r) => return r,
     };
+    let asked = q.game.as_deref();
+    let game = match save_game_dir(
+        lane,
+        plugin.as_deref(),
+        asked,
+        seat.as_ref(),
+        &id,
+        &q.platform,
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let game = game.as_ref().map(|g| g.real.clone());
     match blocking("emulator_manager", move || match &seat {
         None => crate::emulators::units(None, &id, &q.platform, game.as_deref()),
         Some(seat) => crate::emulators::exchange::units(seat, &id, &q.platform, game.as_deref()),
@@ -897,10 +1164,7 @@ pub(crate) async fn get_emulator_saves(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            ("emulator_saves_not_listed", "The saves couldn't be listed"),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_saves_not_listed")),
         Err(r) => r,
     }
 }
@@ -945,37 +1209,70 @@ pub(crate) async fn export_emulator_saves(
         return api_error(status, why);
     }
     if !valid_platform(&req.platform) {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
-    let game = match game_dir(lane, plugin.as_deref(), req.game.as_deref()) {
-        Ok(g) => g,
-        Err((status, why)) => return api_error(status, why),
-    };
     let seat = match seat_saves(&st, q.profile).await {
         Ok(seat) => seat,
         Err(r) => return r,
     };
-    let out = match state_path(
+    let asked = req.game.as_deref();
+    let game = match save_game_dir(
         lane,
         plugin.as_deref(),
-        &req.dir,
-        &plugin_states(),
-        Want::NewDir,
-    ) {
-        Ok(p) => p,
+        asked,
+        seat.as_ref(),
+        &id,
+        &req.platform,
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let out = match folder(lane, plugin.as_deref(), &req.dir, &plugin_states(), true) {
+        Ok(f) => f,
         Err((status, why)) => return api_error(status, why),
     };
     let units: Vec<(hermir::SaveKind, String)> =
         req.units.into_iter().map(|u| (u.kind, u.name)).collect();
     let dir = req.dir;
     let exported = blocking("emulator_manager", move || {
-        let (platform, game) = (&req.platform, game.as_deref());
-        match &seat {
-            None => crate::emulators::export_units(None, &id, platform, game, &units, &out),
+        let platform = &req.platform;
+        let work = crate::emulators::SaveWork::new()
+            .map_err(|e| moved("create", &handover::scratch_base(), e))?;
+        // hermir exports from copies of the game folder's units.
+        let game = hermir_game(
+            game.as_ref(),
+            &work,
+            |game| list_units(seat.as_ref(), &id, platform, game),
+            |u| {
+                units
+                    .iter()
+                    .any(|(kind, name)| u.kind == *kind && u.name == *name)
+            },
+        )?;
+        let game = game.as_deref();
+        // hermir writes into the call's own folder; each file then lands where it was asked.
+        let rows = match &seat {
+            None => crate::emulators::export_units(None, &work, &id, platform, game, &units),
             Some(seat) => {
-                crate::emulators::exchange::export_units(seat, &id, platform, game, &units, &out)
+                crate::emulators::exchange::export_units(seat, &work, &id, platform, game, &units)
             }
+        }?;
+        let opened;
+        let into = match &out {
+            Folder::Path(p) => {
+                std::fs::create_dir_all(p).map_err(|e| moved("create", p, e))?;
+                opened = handover::Dir::open(p, std::path::Path::new(""), false)
+                    .map_err(|e| moved("open", p, e))?;
+                &opened
+            }
+            Folder::Held(held) => held,
+        };
+        for (_, unit) in &rows {
+            handover::place(&unit.file, into).map_err(|e| moved("write", &unit.file, e))?;
         }
+        Ok(rows)
     })
     .await;
     match exported {
@@ -1000,13 +1297,7 @@ pub(crate) async fn export_emulator_saves(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            (
-                "emulator_saves_not_exported",
-                "The saves weren't copied out",
-            ),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_saves_not_exported")),
         Err(r) => r,
     }
 }
@@ -1052,30 +1343,34 @@ pub(crate) async fn import_emulator_saves(
         return api_error(status, why);
     }
     if !valid_platform(&req.platform) {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
-    let game = match game_dir(lane, plugin.as_deref(), req.game.as_deref()) {
-        Ok(g) => g,
-        Err((status, why)) => return api_error(status, why),
-    };
     let seat = match seat_saves(&st, q.profile).await {
         Ok(seat) => seat,
         Err(r) => return r,
     };
+    let asked = req.game.as_deref();
+    let game = match save_game_dir(
+        lane,
+        plugin.as_deref(),
+        asked,
+        seat.as_ref(),
+        &id,
+        &req.platform,
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
     // One row per name, its kinds in the order given.
-    let mut rows: Vec<(String, std::path::PathBuf, Vec<hermir::SaveKind>)> = Vec::new();
+    let mut rows: Vec<(String, Handed, Vec<hermir::SaveKind>)> = Vec::new();
     for u in req.units {
         if let Some(row) = rows.iter_mut().find(|r| r.0 == u.name) {
             row.2.push(u.kind);
             continue;
         }
-        match state_path(
-            lane,
-            plugin.as_deref(),
-            &u.file,
-            &plugin_states(),
-            Want::File,
-        ) {
+        match handed_file(lane, plugin.as_deref(), &u.file, &plugin_states()) {
             Ok(file) => rows.push((u.name, file, vec![u.kind])),
             Err((status, why)) => return api_error(status, why),
         }
@@ -1083,17 +1378,58 @@ pub(crate) async fn import_emulator_saves(
     let others = req.others;
     let platform = req.platform;
     let imported = blocking("emulator_manager", move || {
+        // hermir reads a copy of each file in the call's own folder: its thread can't read a
+        // plugin's state, nor an operator's path the account can't.
+        let work = crate::emulators::SaveWork::new()
+            .map_err(|e| moved("create", &handover::scratch_base(), e))?;
+        // The units there now, so hermir backs each up before it writes the new one.
+        let dir = hermir_game(
+            game.as_ref(),
+            &work,
+            |game| list_units(seat.as_ref(), &id, &platform, game),
+            |u| rows.iter().any(|row| row.0 == u.name),
+        )?;
         rows.into_iter()
-            .map(|(name, file, kinds)| {
-                let game = game.as_deref();
-                let step = match &seat {
+            .enumerate()
+            .map(|(n, (name, handed, kinds))| {
+                let to = work.path().join(n.to_string());
+                let from = match handed {
+                    Handed::Path(p) => std::fs::File::open(&p),
+                    Handed::Open(from) => Ok(from),
+                };
+                from.and_then(|mut from| {
+                    std::io::copy(&mut from, &mut std::fs::File::create_new(&to)?)
+                })
+                .map_err(|e| moved("copy", &to, e))?;
+                let (dir, file) = (dir.as_deref(), &to);
+                let mut step = match &seat {
                     None => crate::emulators::import_unit(
-                        None, &id, &platform, game, &kinds, &name, &file, &others,
+                        None,
+                        Some(&work),
+                        &id,
+                        &platform,
+                        dir,
+                        &kinds,
+                        &name,
+                        file,
+                        &others,
                     ),
                     Some(seat) => crate::emulators::exchange::import_unit(
-                        seat, &id, &platform, game, &kinds, &name, &file, &others,
+                        seat, &work, &id, &platform, dir, &kinds, &name, file, &others,
                     ),
                 }?;
+                // What hermir wrote in the copy lands in the game folder.
+                if let (Some(held), Some(copy)) = (&game, &dir) {
+                    match held.put_back(copy, &step.target) {
+                        Ok(placed) => step.target = placed.unwrap_or(step.target),
+                        // This save alone fails, and says why; the others still go back.
+                        Err(e) => {
+                            let folder = held.spelled.display();
+                            step.outcome = hermir::StepOutcome::Failed;
+                            step.note = Some(format!("not written into {folder}: {e}"));
+                        }
+                    }
+                }
                 Ok(EmulatorStep {
                     name: Some(name),
                     source: None,
@@ -1107,10 +1443,7 @@ pub(crate) async fn import_emulator_saves(
     .await;
     match imported {
         Ok(Ok(steps)) => Json(steps).into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            ("emulator_saves_not_imported", "The saves weren't put back"),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_saves_not_imported")),
         Err(r) => r,
     }
 }
@@ -1145,32 +1478,84 @@ pub(crate) async fn install_emulator_content(
         return refused;
     }
     if !valid_platform(&req.platform) {
-        return api_error(StatusCode::BAD_REQUEST, "That isn't a platform id");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_platform_invalid");
     }
     if !matches!(req.kind.as_str(), "update" | "dlc") {
-        return api_error(StatusCode::BAD_REQUEST, "The kind is `update` or `dlc`");
+        return api_error_coded(StatusCode::BAD_REQUEST, "emulator_kind_invalid");
     }
     let plugin = who.map(|Extension(w)| w.0);
-    let manifest = plugin
-        .as_deref()
-        .and_then(crate::plugins::manifest::for_provider);
-    let mut files = Vec::with_capacity(req.files.len());
-    for f in &req.files {
-        let path = std::path::Path::new(f);
-        let file = if path.is_absolute()
-            && (lane.is_operator() || manifest.as_ref().is_some_and(|m| m.confines(path)))
-        {
-            Ok(path.to_path_buf())
-        } else {
-            state_path(lane, plugin.as_deref(), f, &plugin_states(), Want::File)
+    let named = req.files.clone();
+    let (cid, cplatform, ckind) = (id.clone(), req.platform.clone(), req.kind.clone());
+    let resolved = blocking("emulator_manager", move || {
+        let manifest = plugin
+            .as_deref()
+            .and_then(crate::plugins::manifest::for_provider);
+        // An emulator that copies the add-on in reads a mirror that goes after the install.
+        // One that keeps the path it is given gets the file where it lies, and nothing is copied.
+        // The writer's restricted thread reads the mirror, and an operator's file it can't read
+        // where it lies is mirrored too.
+        let keeps = crate::emulators::content_keeps_path(&cid, &cplatform, &ckind);
+        let new_scratch = || -> Result<handover::Scratch, Refusal> {
+            let scratch = handover::Scratch::new().map_err(refusal)?;
+            crate::emulators::let_store_read(scratch.path()).map_err(refusal)?;
+            Ok(scratch)
         };
-        match file {
-            Ok(p) => files.push(p),
-            Err((status, why)) => return api_error(status, why),
-        }
-    }
+        let mut scratch = match lane.is_operator() || keeps {
+            true => None,
+            false => Some(new_scratch()?),
+        };
+        let mut held = Vec::new();
+        let files = if lane.is_operator() {
+            let mut files = Vec::new();
+            for f in &named {
+                let path = std::path::Path::new(f);
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(MISSING);
+                };
+                if !path.is_absolute() {
+                    return Err(MISSING);
+                }
+                if crate::emulators::store_reads(path) {
+                    files.push(path.to_path_buf());
+                    continue;
+                }
+                let into = match &scratch {
+                    Some(s) => s,
+                    None => scratch.insert(new_scratch()?),
+                };
+                let name = std::path::Path::new(name);
+                files.push(handover::mirror(parent, name, into.path()).map_err(refusal)?);
+            }
+            files
+        } else {
+            let copy = scratch.as_ref().map(handover::Scratch::path);
+            let (id, states) = (plugin.as_deref(), plugin_states());
+            named
+                .iter()
+                .map(|f| {
+                    let path = std::path::Path::new(f);
+                    plugin_content(id, manifest.as_ref(), path, &states, copy, &mut held)
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?
+        };
+        Ok((files, (scratch, held)))
+    })
+    .await;
+    let (files, scratch) = match resolved {
+        Ok(Ok(files)) => files,
+        Ok(Err((status, why))) => return api_error(status, why),
+        Err(r) => return r,
+    };
+    // A step names the file as the caller did, never the host's mirror of it.
+    let spelled: Vec<(std::path::PathBuf, String)> = files
+        .iter()
+        .cloned()
+        .zip(req.files.iter().cloned())
+        .collect();
     let installed = blocking("emulator_manager", move || {
-        crate::emulators::install_content(&id, &req.platform, &req.kind, &files)
+        let installed = crate::emulators::install_content(&id, &req.platform, &req.kind, &files);
+        drop(scratch);
+        installed
     })
     .await;
     match installed {
@@ -1179,7 +1564,7 @@ pub(crate) async fn install_emulator_content(
                 .into_iter()
                 .map(|s| EmulatorStep {
                     name: None,
-                    source: Some(s.source.to_string_lossy().into_owned()),
+                    source: Some(spelled_source(&spelled, &s.source)),
                     target: s.target.to_string_lossy().into_owned(),
                     outcome: wire(s.outcome),
                     note: s.note,
@@ -1187,15 +1572,20 @@ pub(crate) async fn install_emulator_content(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Ok(Err(e)) => hermir_err(
-            &e,
-            (
-                "emulator_addons_not_installed",
-                "The add-ons weren't installed",
-            ),
-        ),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_addons_not_installed")),
         Err(r) => r,
     }
+}
+
+/// `source`, a path hermir reports on, as the caller spelled it: a file it handed over, or a
+/// folder above one (a title folder), spelled as many levels above the caller's own file. A
+/// path of neither kind is given as it is.
+fn spelled_source(spelled: &[(std::path::PathBuf, String)], source: &std::path::Path) -> String {
+    let caller = spelled.iter().find_map(|(at, file)| {
+        let up = at.strip_prefix(source).ok()?.components().count();
+        std::path::Path::new(file).ancestors().nth(up)
+    });
+    caller.unwrap_or(source).to_string_lossy().into_owned()
 }
 
 /// Adopt a copy of an emulator
@@ -1226,12 +1616,7 @@ pub(crate) async fn adopt_emulator(
     ApiJson(req): ApiJson<AdoptRequest>,
 ) -> Response {
     if pf_paths::seat::own_account() && !req.forget && lane != AuthLane::Person {
-        return api_error_coded(
-            StatusCode::FORBIDDEN,
-            "emulator_adopt_own_account",
-            "An emulator copy can't be added by hand on a profile that uses an existing account, \
-             because it would run as that person.",
-        );
+        return api_error_coded(StatusCode::FORBIDDEN, "emulator_adopt_own_account");
     }
     let target = id.clone();
     let adopted = blocking("emulator_manager", move || {
@@ -1250,7 +1635,7 @@ pub(crate) async fn adopt_emulator(
             }))
             .into_response()
         }
-        Ok(Err(e)) => hermir_err(&e, ("emulator_copy_not_adopted", "The copy wasn't adopted")),
+        Ok(Err(e)) => hermir_err(&e, Code("emulator_copy_not_adopted")),
         Err(r) => r,
     }
 }
@@ -1346,5 +1731,144 @@ mod tests {
             assert_eq!(plugin("link/new", Want::NewDir), Err(StatusCode::FORBIDDEN));
             assert!(!elsewhere.path().join("new").exists());
         }
+    }
+
+    /// What the host opens for a plugin is held open below its state folder: a folder or file
+    /// through a link is refused, and nothing lands outside.
+    #[test]
+    fn a_plugin_s_files_open_only_below_its_own_state_folder() {
+        let states = tempfile::tempdir().unwrap();
+        let own = states.path().join("rom-manager");
+        std::fs::create_dir_all(own.join("firmware/ps2")).unwrap();
+        std::fs::write(own.join("save.srm"), b"x").unwrap();
+        let lane = AuthLane::Plugin;
+        let dir = |rel: &str, make| {
+            folder(lane, Some("rom-manager"), rel, states.path(), make).map_err(|(s, _)| s)
+        };
+        let file = |rel: &str| {
+            handed_file(lane, Some("rom-manager"), rel, states.path()).map_err(|(s, _)| s)
+        };
+        assert!(matches!(dir("firmware/ps2", false), Ok(Folder::Held(_))));
+        assert!(matches!(dir("saves/out", true), Ok(Folder::Held(_))));
+        assert!(own.join("saves/out").is_dir());
+        assert_eq!(
+            dir("firmware/none", false).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(dir("../escape", true).err(), Some(StatusCode::FORBIDDEN));
+        assert!(matches!(file("save.srm"), Ok(Handed::Open(_))));
+        assert_eq!(file("firmware").err(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(file("/etc/passwd").err(), Some(StatusCode::FORBIDDEN));
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::write(elsewhere.path().join("token"), b"secret").unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), own.join("link")).unwrap();
+            std::os::unix::fs::symlink(elsewhere.path().join("token"), own.join("t")).unwrap();
+            assert_eq!(dir("link/new", true).err(), Some(StatusCode::FORBIDDEN));
+            assert!(!elsewhere.path().join("new").exists());
+            assert_eq!(file("t").err(), Some(StatusCode::FORBIDDEN));
+            assert_eq!(file("link/token").err(), Some(StatusCode::FORBIDDEN));
+        }
+    }
+
+    /// A step names what the plugin handed over, never the host's copy of it: the file, or the
+    /// title folder as many levels above it.
+    #[test]
+    fn a_step_s_source_is_the_caller_s_spelling() {
+        use std::path::{Path, PathBuf};
+        let copy = PathBuf::from("/host/copy/roots/ab/wiiu/Title/code/app.rpx");
+        let spelled = [(copy.clone(), "/games/wiiu/Title/code/app.rpx".to_string())];
+        let named = |source: &str| spelled_source(&spelled, Path::new(source));
+        assert_eq!(
+            named(copy.to_str().unwrap()),
+            "/games/wiiu/Title/code/app.rpx"
+        );
+        assert_eq!(named("/host/copy/roots/ab/wiiu/Title"), "/games/wiiu/Title");
+        assert_eq!(named("/elsewhere/file"), "/elsewhere/file");
+    }
+
+    /// A state folder the person moved elsewhere by a link is followed to where it lies.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_state_folder_is_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let states = tmp.path().join("plugin-state");
+        std::fs::create_dir_all(states.join("real")).unwrap();
+        std::os::unix::fs::symlink(states.join("real"), states.join("linked")).unwrap();
+        let rel = std::path::Path::new("x");
+        let real = states.join("real").canonicalize().unwrap();
+        assert_eq!(own_state(Some("real"), &states, rel), Ok(real.clone()));
+        assert_eq!(own_state(Some("linked"), &states, rel), Ok(real));
+        assert_eq!(own_state(Some("gone"), &states, rel), Err(NO_OWN_TOKEN));
+    }
+
+    /// hermir works on copies of a plugin's game folder: a link planted there is neither read
+    /// nor written through, and a save hermir wrote lands beside the game, as the plugin spells
+    /// it.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_s_game_folder_moves_only_beneath_its_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (root, outside) = (tmp.join("roms"), tmp.join("outside"));
+        let game = root.join("gba");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("hooks.json"), b"theirs").unwrap();
+        std::fs::write(game.join("Emerald.sav"), b"old").unwrap();
+        symlink(outside.join("hooks.json"), game.join("Ruby.sav")).unwrap();
+        symlink(&outside, game.join("sub")).unwrap();
+        let held = HeldGame {
+            root: root.clone(),
+            real: game.clone(),
+            spelled: game.clone(),
+            writable: true,
+        };
+        let unit = |rel: &str| hermir::SaveUnit {
+            kind: hermir::SaveKind::Save,
+            name: rel.replace('/', "__"),
+            shared: false,
+            written_at_start: false,
+            size: 0,
+            files: 1,
+            modified: 0,
+            path: game.join(rel),
+        };
+        let scratch = handover::Scratch::new_in(&tmp.join("scratch")).unwrap();
+        let copy = scratch.path();
+        for linked in ["Ruby.sav", "sub/hooks.json"] {
+            assert!(held.copy_in([&unit(linked)], copy).is_err(), "{linked}");
+        }
+        held.copy_in([&unit("Emerald.sav")], copy).unwrap();
+        assert_eq!(std::fs::read(copy.join("Emerald.sav")).unwrap(), b"old");
+
+        let back = |rel: &str| {
+            let written = copy.join(rel);
+            std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+            std::fs::write(&written, b"new").unwrap();
+            held.put_back(copy, &written)
+        };
+        for rel in ["Emerald.sav", "Ruby.sav", "new/y.sav"] {
+            assert_eq!(back(rel).unwrap(), Some(game.join(rel)));
+            assert_eq!(std::fs::read(game.join(rel)).unwrap(), b"new", "{rel}");
+        }
+        assert!(back("sub/x.sav").is_err());
+        assert_eq!(
+            std::fs::read(outside.join("hooks.json")).unwrap(),
+            b"theirs"
+        );
+        assert!(!outside.join("x.sav").exists());
+        let skipped = held.put_back(copy, std::path::Path::new("Emerald.sav"));
+        assert_eq!(skipped.unwrap(), None);
+        // A folder the plugin may only read takes no save; one in the emulator's folder goes.
+        let read_only = HeldGame {
+            writable: false,
+            ..held
+        };
+        assert!(read_only.put_back(copy, &copy.join("Emerald.sav")).is_err());
+        let elsewhere = read_only.put_back(copy, std::path::Path::new("Emerald.sav"));
+        assert_eq!(elsewhere.unwrap(), None);
     }
 }

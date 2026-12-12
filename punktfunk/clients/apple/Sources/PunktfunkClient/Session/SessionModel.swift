@@ -1,8 +1,7 @@
-// Session state for the app shell: owns the connection, the input capture, the trust
-// handshake phase, and the pump-thread → main-actor stats relay.
+// Session state for the app shell: owns the connection, the parts a streaming session starts
+// (`resources`), the trust handshake phase, and the pump-thread → main-actor stats relay.
 
-// AVFoundation: AVCaptureDevice.authorizationStatus (the mic TCC grant behind `micAvailable`)
-// and, on tvOS, AVPlayer.eligibleForHDRPlayback (the TV-capability HDR gate).
+// AVFoundation: AVCaptureDevice.authorizationStatus (the mic TCC grant behind `micAvailable`).
 import AVFoundation
 import Foundation
 import GameController
@@ -17,13 +16,11 @@ import SwiftUI
 #endif
 
 /// 1 Hz latency-stage line mirrored to the unified log so the stages can be read WITHOUT the
-/// on-screen HUD (Console.app, wirelessly on an iPad/Apple TV). The HUD is not a neutral
-/// instrument: any visible overlay forces the metal layer through the compositor, which costs a
-/// refresh period on the vsync-latched platforms — this is how to measure with it off.
+/// on-screen HUD (Console.app, wirelessly on an iPad; tvOS has `statsToStdout`). The HUD is not a
+/// neutral instrument: any visible overlay forces the metal layer through the compositor, which
+/// costs a refresh period on the vsync-latched platforms — this is how to measure with it off.
 private let statsLog = ClientLog(category: "stats")
-/// The session's lifecycle — connect asked/landed/refused, how it ended. Until this existed a
-/// client log bundle had a 1 Hz stats line and no sentence saying which host it was streaming
-/// from, with what, or why it stopped; the host's own log has always said all three.
+/// The session's lifecycle — connect asked/landed/refused, how it ended.
 private let sessionLog = ClientLog(category: "session")
 /// Mirror the 1 Hz vitals line to STDOUT as well as the unified log.
 ///
@@ -79,7 +76,8 @@ struct LaunchHoldTarget: Equatable {
 }
 
 /// The values the views read for one session, each documented on its `SessionModel` property.
-/// `disconnect` assigns a fresh one, so the next session starts with no hold, hint or mute.
+/// `disconnect` assigns a fresh one, so the next session starts with no hold or hint. The mic
+/// mute is the exception: `beginStreaming` reads it back from `DefaultsKey.micMuted`.
 struct SessionUI {
     var phase: SessionPhase = .idle
     var launchHold: LaunchHoldTarget?
@@ -140,8 +138,8 @@ final class SessionModel: ObservableObject {
     #endif
     /// The launched title whose game is not up yet: its cover flies out of the shelf tile at the
     /// tap and holds the screen — through the dial, and then over the stream — until the host's
-    /// `/status` says the game left `launching` (`punktfunk-host::gamelease`), or the player asks
-    /// to see. nil for a desktop connect, a launcher tile, and once revealed.
+    /// `/status` says the game left `launching` (`punktfunk-host::game::gamelease`), or the
+    /// player asks to see. nil for a desktop connect, a launcher tile, and once revealed.
     ///
     /// Raised at `connect`, not at first frame: the shelf is still on screen at the tap, which is
     /// the only moment the cover has somewhere to fly FROM, and holding from there means one
@@ -170,7 +168,7 @@ final class SessionModel: ObservableObject {
     private static var activeHosts: [ObjectIdentifier: StoredHost.ID] = [:]
 
     /// One connect's arguments, kept so a lost session or a waking host can dial them again,
-    /// and which redial attempt that is.
+    /// and the redial budget the dial carries.
     struct Redial {
         var host: StoredHost
         let effective: EffectiveSettings
@@ -179,7 +177,8 @@ final class SessionModel: ObservableObject {
         let launchID: String?
         let profileID: String?
         let shelf: LibraryTarget?
-        var attempt: UInt32 = 0
+        /// New for a dial the player starts; a loss redial carries the lost session's on.
+        var budget = RedialBudget()
         var allowTofu = false
         /// Auto-wake was on: a host that refuses setup before streaming is dialed again.
         var autoWake = false
@@ -222,8 +221,9 @@ final class SessionModel: ObservableObject {
     /// HUD's "click to capture" / "⌘⎋ releases" hint).
     var mouseCaptured: Bool { get { ui.mouseCaptured } set { ui.mouseCaptured = newValue } }
     /// The USER's in-stream mic mute (the HUD button, the Stream menu's ⌃⌥⇧A, the captured-state
-    /// chord, the iOS mic disc) — session state, deliberately NOT persisted: a mute is for the
-    /// people in the room right now, so every new session starts live if the mic is on at all.
+    /// chord, the iOS mic disc). `setMicMuted` saves each change as `DefaultsKey.micMuted` and
+    /// `beginStreaming` starts the next session from it, so a player who muted stays muted on
+    /// this device until they unmute.
     /// One of the two inputs to the effective mute; `isBackgrounded` is the other, and
     /// `applyMicMute` composes them — a user mute survives a trip through the background, and the
     /// background's privacy mute never clears the user's choice. Local and instant: it gates
@@ -231,11 +231,10 @@ final class SessionModel: ObservableObject {
     private(set) var micMuted: Bool { get { ui.micMuted } set { ui.micMuted = newValue } }
     /// The stream's hints, notices and access chip.
     private(set) var notices: SessionNotices { get { ui.notices } set { ui.notices = newValue } }
-    /// Resize overlay (design/midstream-resolution-resize.md — client resize UX): true from the
-    /// instant a Match-window resize starts steering toward a new size until a frame at that size
-    /// decodes (or a safety timeout). Drives the blur+spinner so the unavoidable host-rebuild delay
-    /// reads as a deliberate, acknowledged transition instead of a stutter. Pure state lives in
-    /// `ResizeIndicator`; this mirrors its `active` for SwiftUI.
+    /// Resize overlay: true from the instant a Match-window resize starts steering toward a new
+    /// size until a frame at that size decodes (or a safety timeout). Drives the blur+spinner so
+    /// the unavoidable host-rebuild delay reads as a deliberate, acknowledged transition instead
+    /// of a stutter. Pure state lives in `ResizeIndicator`; this mirrors its `active` for SwiftUI.
     private(set) var resizing: Bool { get { ui.resizing } set { ui.resizing = newValue } }
     /// START = follower steering (main actor), END = a new-mode IDR's coded dims (decode pump,
     /// hopped to main), TIMEOUT = safety net for a rejected/capped switch that never yields a
@@ -264,12 +263,15 @@ final class SessionModel: ObservableObject {
     /// The in-stream ring's remote path (design/touch-client-overlay.md §2.6): the Siri Remote's
     /// short Back. Wired by the view once per session.
     var onRingChord: ((UInt32?) -> Void)?
-    /// A pad or Steam Controller shortcut the session runs (design/client-shortcuts.md): the
-    /// action, its phase and the wire pad that fired it, `nil` for a captured Steam Controller.
+    /// A pad or Steam Controller shortcut the session runs (`Shortcuts`): the action, its
+    /// phase and the wire pad that fired it, `nil` for a captured Steam Controller.
     var onShortcut: ((Shortcuts.Action, Shortcuts.Phase, UInt32?) -> Void)?
     var onRingNav: ((RingNav) -> Void)?
     /// A connect the host parked for its operator: the view shows the approval wait.
     var onAwaitingApproval: ((StoredHost) -> Void)?
+    /// Runs as `disconnect` ends a session. A backgrounded scene gets no view updates, so the
+    /// Live Activity ends from here, not from a watched phase.
+    var onEnded: (() -> Void)?
     /// The saved record for a host as it is now, which a redial dials. Unset, a redial dials the
     /// copy its first dial took.
     var currentRecord: (@MainActor (StoredHost.ID) -> StoredHost?)?
@@ -359,8 +361,6 @@ final class SessionModel: ObservableObject {
     /// Whether clipboard sync is live (host-acked `ClipState.enabled`) — drives the Stream menu
     /// item's title and the settings footnote. Always false on tvOS, which has no pasteboard.
     private(set) var clipboardEnabled: Bool { get { ui.clipboardEnabled } set { ui.clipboardEnabled = newValue } }
-    /// The host's last `ClipState.reason` (`CLIP_REASON_*`) — why an enable was refused
-    /// (backend unavailable / policy disabled / …); 0 = OK.
 
     #if os(tvOS)
     /// Siri Remote → host pointer while streaming (touch surface moves, press = left click,
@@ -418,6 +418,8 @@ final class SessionModel: ObservableObject {
                  autoWake: Bool = false,
                  /// When the host first refused as still waking; nil on a first dial.
                  wakeSince: ContinuousClock.Instant? = nil,
+                 /// The redial budget a redial carries on; nil starts a new one.
+                 budget: RedialBudget? = nil,
                  /// A wake redial's launch hold, still up from the dial it repeats. nil raises
                  /// the launch's own from `LaunchedEntry`.
                  hold: LaunchHoldTarget? = nil,
@@ -444,7 +446,8 @@ final class SessionModel: ObservableObject {
         let attempt = connectSeq
         lastDial = Redial(
             host: host, effective: effective, gamepad: gamepad, overrides: overrides,
-            launchID: launchID, profileID: profileID, shelf: shelf, allowTofu: allowTofu,
+            launchID: launchID, profileID: profileID, shelf: shelf,
+            budget: budget ?? RedialBudget(), allowTofu: allowTofu,
             autoWake: autoWake && !requestAccess, wakeSince: wakeSince)
         phase = .connecting
         activeHost = host
@@ -469,6 +472,14 @@ final class SessionModel: ObservableObject {
         let native = NativeDisplay.mode
         #endif
         let own = effective.streamMode(native: native)
+        // Native's exact rate rides beside the mode's whole hertz: 59.94 Hz on a Mac display
+        // that runs it. The other platforms state whole hertz.
+        #if os(macOS)
+        let nativeMilliHz = NativeDisplay.refreshMilliHz
+        #else
+        let nativeMilliHz = native.hz * 1000
+        #endif
+        let refreshMilliHz = effective.streamRefreshMilliHz(nativeMilliHz: nativeMilliHz)
         let mode = overrides?.fit(
             own, native: native, codecMax: RenderScale.maxDimension(codec: effective.codec)) ?? own
         let view = effective.streamView(native: native, mode: mode)
@@ -479,9 +490,25 @@ final class SessionModel: ObservableObject {
         let showsScreens = effective.screens == "all"
         let scale = (effective.renderScale, RenderScale.maxDimension(codec: effective.codec))
         let screenAsk = showsScreens ? ScreenAsk.ofThisMac(mode: mode, scale: scale) : .none
+        // The picture's size on this display, over the session's fullscreen or this window,
+        // and the display's own.
+        let displayMM = NSScreen.main.map {
+            $0.pictureSizeMM(
+                mode: (mode.width, mode.height), fit: VideoFit(name: effective.videoFit),
+                fullscreen: effective.fullscreenWhileStreaming, window: NSApp.keyWindow)
+        } ?? PictureMM()
         #else
         let showsScreens = false
         let screenAsk = ScreenAsk.none
+        #if os(iOS)
+        // The picture's size on this device's own screen, and that screen's. A monitor's is
+        // unknown.
+        let displayMM = DevicePanel.pictureSizeMM(
+            mode: (mode.width, mode.height), fit: VideoFit(name: effective.videoFit),
+            onExternal: ExternalDisplay.nativeMode != nil)
+        #else
+        let displayMM = PictureMM()
+        #endif
         #endif
         // Main actor: a screen read. HDR is advertised only to a display that presents it.
         let displayHDR = NativeDisplay.presentsHDR
@@ -492,6 +519,10 @@ final class SessionModel: ObservableObject {
             // host recognizes this Mac (nil = anonymous, fine for hosts without
             // --require-pairing; Keychain/generation failure must not block connecting).
             let identity = (try? ClientIdentityStore.shared.load())?.identity
+            // The ML-DSA-87 identity is offered on every connect, and the host's saved pin, if
+            // any, is dialed first.
+            let pq = ClientIdentityStore.pqTrust(for: host)
+            let pqState = pq?.hostPin.map { $0.confirmed ? "confirmed" : "pending" } ?? "-"
             // The decoder probes run here too: each is a one-off decode or shader compile.
             let offer = ConnectOffer.resolve(
                 effective, mode: mode, displayHDR: displayHDR,
@@ -500,18 +531,24 @@ final class SessionModel: ObservableObject {
                 hw444TenBit: Stage444Probe.hwDecode444_10bit)
             let connectLine = "connect \(host.displayName) \(host.address):\(host.port) "
                 + "mode=\(offer.width)x\(offer.height)@\(offer.hz) "
-                + "view=\(view.map { "\($0.width)x\($0.height)" } ?? "-") codec=\(effective.codec) "
+                + "view=\(view.map { "\($0.width)x\($0.height)" } ?? "-") "
+                + "mm=\(displayMM.width)x\(displayMM.height) "
+                + "monitor=\(displayMM.monitor.width)x\(displayMM.monitor.height) "
+                + "codec=\(effective.codec) "
                 + "bitrate=\(offer.bitrateKbps)kbps "
                 + "hdr=\(offer.hdr) 10bit=\(offer.tenBit) 444=\(offer.want444) "
                 + "audio=\(offer.audioChannels)ch/\(offer.audioRateHz)Hz/\(offer.audioBits)bit "
-                + "pinned=\(pin != nil) tofu=\(allowTofu) launch=\(launchID ?? "-") "
+                + "pinned=\(pin != nil) pq=\(pqState) "
+                + "tofu=\(allowTofu) launch=\(launchID ?? "-") "
                 + "overrides=\(overrides.map { !$0.isEmpty } ?? false) "
                 + "unlock=\(unlock.map { "\($0.kind)" } ?? "-")"
             sessionLog.info("\(connectLine, privacy: .public)")
             let result = Result { try PunktfunkConnection(
                 host: host.address, port: host.port,
-                width: offer.width, height: offer.height, refreshHz: offer.hz, view: view,
-                pinSHA256: pin, identity: identity, compositor: offer.compositor,
+                width: offer.width, height: offer.height, refreshHz: offer.hz,
+                refreshMilliHz: refreshMilliHz, view: view,
+                displayMM: (displayMM.width, displayMM.height), monitorMM: displayMM.monitor,
+                pinSHA256: pin, identity: identity, pq: pq, compositor: offer.compositor,
                 gamepad: gamepad, bitrateKbps: offer.bitrateKbps, videoCaps: offer.videoCaps,
                 audioChannels: offer.audioChannels,
                 audioRateHz: offer.audioRateHz, audioBits: offer.audioBits,
@@ -613,6 +650,7 @@ final class SessionModel: ObservableObject {
     private func adopt(
         _ conn: PunktfunkConnection, host: StoredHost, trusted: Bool, allowTofu: Bool
     ) {
+        let learnedPQ = conn.pqPin.map { $0.confirmed ? "confirmed" : "pending" } ?? "-"
         let landed = "connected \(host.displayName) "
             + "mode=\(conn.width)x\(conn.height)@\(conn.refreshHz) "
             + "codec=\(conn.videoCodec) bitrate=\(conn.resolvedBitrateKbps)kbps "
@@ -620,7 +658,10 @@ final class SessionModel: ObservableObject {
             + "audio=\(conn.resolvedAudioChannels)ch/\(conn.resolvedAudioRateHz)Hz/\(conn.resolvedAudioBits)bit "
             + "shard=\(conn.shardPayload) compositor=\(conn.resolvedCompositor.rawValue) "
             + "gamepad=\(conn.resolvedGamepad.rawValue) mgmt=\(conn.hostMgmtPort)"
+            + " pen=\(conn.hostSupportsPen)"
+            + " pq=\(learnedPQ)"
         sessionLog.info("\(landed, privacy: .public)")
+        lastDial?.budget.streamed()
         redial = nil
         if trusted {
             connection = conn
@@ -692,7 +733,7 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    // MARK: - Microphone mute (in-stream, per session)
+    // MARK: - Microphone mute (in-stream, remembered)
 
     /// Whether this session has a mic uplink there is any point in muting (`SessionMic`): drives
     /// whether the mute control is offered.
@@ -703,17 +744,18 @@ final class SessionModel: ObservableObject {
     }
 
     /// Flip the user's mute. The in-stream surfaces (HUD button, Stream menu, ⌃⌥⇧A while
-    /// captured, the iOS mic disc, the dial) all land here.
+    /// captured, the iOS mic disc, the dial) all land here, and so reach `setMicMuted`'s save.
     func toggleMicMute() {
         setMicMuted(!micMuted)
     }
 
-    /// Set the user's mute, and say so for a moment in either direction. Ignored when the
-    /// session has no microphone, so a stale surface can't raise a "muted" notice over a
-    /// session that was never sending anything.
+    /// Set the user's mute, save it for the next session, and say so for a moment in either
+    /// direction. Ignored when the session has no microphone, so a stale surface can't raise a
+    /// "muted" notice over a session that was never sending anything, nor save a mute for it.
     func setMicMuted(_ muted: Bool) {
         guard micAvailable, micMuted != muted else { return }
         micMuted = muted
+        UserDefaults.standard.set(muted, forKey: DefaultsKey.micMuted)
         applyMicMute()
         flash(\.micMute, muted)
     }
@@ -834,8 +876,9 @@ final class SessionModel: ObservableObject {
     /// called by the 1 Hz stats tick, which is also what makes a mid-session `AccessUpdate`
     /// (a console edit) reach the chip and the capture gates within a second. Every write is
     /// guarded: `notices` publishes on any assignment, and a full-and-permanent session (every
-    /// old host) must publish nothing. The capture release and the T−5 m / T−1 m toasts (§7)
-    /// are `AccessWarning`'s; engaging a capture is gated at the stream views.
+    /// old host) must publish nothing. The capture release and the T−5 m / T−1 m toasts
+    /// (design/per-client-access.md §7) are `AccessWarning`'s; engaging a capture is gated at
+    /// the stream views.
     private func updateAccessState() {
         guard let conn = connection else { return }
         let grants = conn.accessGrants
@@ -868,7 +911,7 @@ final class SessionModel: ObservableObject {
         flash(\.launch, text, for: SessionNotices.launchSeconds)
     }
 
-    /// "1 h 58 m" / "12 m" — the countdown wording the chip and the warnings share, for a
+    /// "1 h 58 min" / "12 min" — the countdown wording the chip and the warnings share, for a
     /// minute or more.
     static func accessCountdown(_ secs: UInt32) -> String {
         let s = Int(secs)
@@ -879,7 +922,7 @@ final class SessionModel: ObservableObject {
         return L10n.grantRemainingMinutes(minutes: String(s / 60))
     }
 
-    /// The chip's tail: "ends in 12 m", or "ends in under 1 m" in the last minute.
+    /// The chip's tail: "ends in 12 min", or "ends in under 1 min" in the last minute.
     static func accessChipEnd(_ secs: UInt32) -> String {
         secs < 60
             ? String(localized: L10n.grantChipEndsSoon)
@@ -915,7 +958,9 @@ final class SessionModel: ObservableObject {
         return fingerprint
     }
 
+    /// Drops the session the trust card asked about; a no-op once the choice is made.
     func rejectTrust() {
+        guard case .awaitingTrust = phase else { return }
         disconnect()
     }
 
@@ -970,6 +1015,7 @@ final class SessionModel: ObservableObject {
         resizeIndicator = ResizeIndicator() // no stale target/timer into the next session
         picture = nil
         pictureText = ""
+        onEnded?()
     }
 
     /// Called (via the main actor) when the pump hits end-of-session: reads why off the ended
@@ -1010,31 +1056,30 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    /// Dial a lost session again on the schedule every client shares: the dial that started it,
-    /// to the host's record as it is now, pinned as the session proved. The host resumes the
-    /// session it still holds. A redial that can't reach the host is the next attempt, and a
-    /// spent schedule says the connection is lost.
+    /// Dial a lost session again after the wait its budget gives: the dial that started it, to
+    /// the host's record as it is now, pinned as the session proved. The host resumes the session
+    /// it still holds. A redial that can't reach the host asks the budget again, and a spent
+    /// budget says the connection is lost.
     private func redialAfterLoss(_ plan: Redial) {
-        guard let wait = PunktfunkConnection.SessionEndReason.lost.redialDelay(attempt: plan.attempt)
-        else {
+        guard let wait = plan.budget.next() else {
             redial = nil
             errorMessage = L10n.appleEndedLost(host: plan.host.displayName)
             return
         }
-        var next = plan
-        next.attempt += 1
-        redial = next
-        sessionLog.info("connection lost — redial \(next.attempt) after \(wait, privacy: .public)")
+        redial = plan
+        let seq = connectSeq
+        sessionLog.info("connection lost — dialing again after \(wait, privacy: .public)")
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: wait)
-            guard let self, self.redial?.attempt == next.attempt, self.phase == .idle else { return }
+            guard let self, self.connectSeq == seq, self.redial != nil, self.phase == .idle
+            else { return }
             self.connect(
-                to: next.host.redialed(
-                    current: self.currentRecord?(next.host.id), pin: next.host.pinnedSHA256),
-                effective: next.effective, gamepad: next.gamepad,
-                overrides: next.overrides, launchID: next.launchID, profileID: next.profileID,
-                shelf: next.shelf,
-                onUnreachable: { [weak self] in self?.redialAfterLoss(next) })
+                to: plan.host.redialed(
+                    current: self.currentRecord?(plan.host.id), pin: plan.host.pinnedSHA256),
+                effective: plan.effective, gamepad: plan.gamepad,
+                overrides: plan.overrides, launchID: plan.launchID, profileID: plan.profileID,
+                shelf: plan.shelf, budget: plan.budget,
+                onUnreachable: { [weak self] in self?.redialAfterLoss(plan) })
         }
     }
 
@@ -1042,9 +1087,9 @@ final class SessionModel: ObservableObject {
     private var sinceFirstWake: Duration? { lastDial?.wakeSince.map { ContinuousClock.Instant.now - $0 } }
 
     /// Dial `plan` again after `wait`, to the host's record as it is now: the core's answer for
-    /// a woken host that answered before it could stream. The connect overlay stays up for the
-    /// redial, and Cancel ends it. The launch hold still up rides into the redial; one the player
-    /// dismissed stays down.
+    /// a woken host that answered before it could stream, on the same redial budget. The connect
+    /// overlay stays up for the redial, and Cancel ends it. The launch hold still up rides into the
+    /// redial; one the player dismissed stays down.
     private func redialWhileWaking(_ plan: Redial, after wait: Duration) {
         var next = plan
         next.wakeSince = next.wakeSince ?? .now
@@ -1061,7 +1106,7 @@ final class SessionModel: ObservableObject {
                 overrides: next.overrides, launchID: next.launchID, profileID: next.profileID,
                 shelf: next.shelf,
                 allowTofu: next.allowTofu, autoWake: next.autoWake, wakeSince: next.wakeSince,
-                hold: self.launchHold)
+                budget: next.budget, hold: self.launchHold)
         }
     }
 
@@ -1215,6 +1260,11 @@ final class SessionModel: ObservableObject {
         // Devices and the mic switch come from the session's resolved settings ("" = system
         // default), so a preset that turns the mic on applies to the uplink too.
         let audio = SessionAudio(connection: conn)
+        // The saved mute reaches the UI and the engine's latch before any engine exists, so no
+        // audio leaves ahead of it, and the mic permission prompt can answer whenever.
+        micMuted = micAvailable && UserDefaults.standard.bool(forKey: DefaultsKey.micMuted)
+        audio.setMicMuted(SessionMic.muted(user: micMuted, backgrounded: isBackgrounded))
+        if micMuted { flash(\.micMute, true) }
         audio.start(
             speakerUID: settings.speakerUID,
             micUID: settings.micUID,
@@ -1225,7 +1275,7 @@ final class SessionModel: ObservableObject {
             echoCancel: settings.echoCancel,
             spatialAudio: settings.spatialAudio,
             // The A/V sync reference: the presenter's own capture→on-glass meter. The stage-1
-            // fallback stamps nothing, so the loop then declines to correct.
+            // pump stamps capture→enqueue into it instead.
             videoLatency: endToEnd)
         resources.add(audio, join: { audio.stop() })
         #if os(tvOS)
@@ -1371,7 +1421,7 @@ final class SessionModel: ObservableObject {
         _ conn: PunktfunkConnection, tier: StatsVerbosity, advanced: Bool
     ) -> [PunktfunkConnection.HudLine] {
         PunktfunkConnection.HudLine.naming(
-            picture: picture, mode: conn.currentMode(),
+            picture: picture, mode: conn.currentMode(), milliHz: conn.currentRefreshMilliHz(),
             in: conn.hudLines(tier: tier, advanced: advanced, facts: hudFacts()))
     }
 

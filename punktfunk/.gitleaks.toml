@@ -25,7 +25,19 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Made-up console password in the door switch tests"
+regexes = [
+  '''Ab3dEf9hIjKlMnOpQrSt''',
+]
+
+[[allowlists]]
 description = "Placeholder key in clients/shared/connect-request-vectors.json"
 regexes = [
   '''-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Made-up host fingerprint in the console app's stored-settings fixtures"
+regexes = [
+  '''a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90''',
 ]

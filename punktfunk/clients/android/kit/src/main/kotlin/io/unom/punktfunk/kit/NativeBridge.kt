@@ -19,6 +19,12 @@ object NativeBridge {
     external fun nativeGenerateIdentity(): String
 
     /**
+     * Mint this device's ML-DSA-87 identity, in [nativeGenerateIdentity]'s form, or `""` on error.
+     * Kept beside the P-256 one (`IdentityStore`), and handed to every connect with it.
+     */
+    external fun nativeGenerateIdentityMldsa87(): String
+
+    /**
      * Connect as [ConnectRequest.toJson] describes. Returns an opaque session handle, or `0` on
      * failure ([nativeTakeLastError] says why). Pair with exactly one [nativeClose].
      */
@@ -74,6 +80,13 @@ object NativeBridge {
     /** 64-hex SHA-256 of the cert the host presented on [handle]; valid after a successful connect. */
     external fun nativeHostFingerprint(handle: Long): String
 
+    /**
+     * The host's ML-DSA-87 pin the connect on [handle] learned: 33 bytes, `1` (pending: the next
+     * connect dials it) or `2` (confirmed: this connect ran on it), then the pin. Null: nothing
+     * learned, keep what is saved. Read with [io.unom.punktfunk.kit.security.parsePqPin].
+     */
+    external fun nativePqPin(handle: Long): ByteArray?
+
     /** The session on [handle] started on a screen another device opened and sized. */
     external fun nativeSharesScreen(handle: Long): Boolean
 
@@ -84,27 +97,40 @@ object NativeBridge {
 
     /**
      * Has the underlying QUIC session ended? `true` once the connection closed — a host suspend /
-     * crash / network drop idle-timed it out (~8 s), or the host closed it — from then on no frame
-     * ever arrives and the video sits frozen on its last one. The stream watchdog polls this (~1 Hz)
-     * to leave a dead stream and return to the menu, where the user can Wake-on-LAN the host, instead
-     * of stranding them on a frozen frame. `false` on a `0` handle. Cheap (one atomic load); UI-safe.
+     * crash / network drop idle-timed it out (`quic::endpoint::DEFAULT_IDLE_TIMEOUT`), or the host
+     * closed it — from then on no frame ever arrives and the video sits frozen on its last one.
+     * The stream watchdog polls this (~1 Hz) to leave a dead stream and return to the menu, where
+     * the user can Wake-on-LAN the host, instead of stranding them on a frozen frame. `false` on a
+     * `0` handle. Cheap (one atomic load); UI-safe.
      */
     external fun nativeSessionEnded(handle: Long): Boolean
 
     /**
-     * WHY the session ended, as a [SessionEndReason] ordinal — decode with
-     * [SessionEndReason.fromNative]. `0` (NONE) before it ends, or on a `0` handle.
-     *
-     * The companion to [nativeSessionEnded], which only says THAT it ended. Both are needed: the
-     * flag to leave a dead stream, this to decide what to tell the user. A player quitting their
-     * game and a host falling off the network both end the session, and with no way to separate
-     * them the watchdog said "the host may be asleep" for all of them — wrong for every deliberate
-     * ending. Cheap (one atomic load); UI-safe.
+     * What the session's end means, as a [SessionEndClass] ordinal — decode with
+     * [SessionEndClass.fromNative]. The core reads the end reason and the typed close together.
+     * `0` (UNKNOWN) before it ends, or on a `0` handle. Cheap; UI-safe.
      */
-    external fun nativeEndReason(handle: Long): Int
+    external fun nativeEndClass(handle: Long): Int
 
-    /** Milliseconds before redial [attempt] of a session that ended with [endReason]; -1 = stay ended. */
-    external fun nativeRedialDelayMs(endReason: Int, attempt: Int): Long
+    /** The token of the session's typed close, as `ConnectErrors` reads it; `""` for none. */
+    external fun nativeEndReject(handle: Long): String
+
+    /**
+     * What the host said with that close, as [nativeLaunchRefusal]'s `{"id", "message", "params"}`
+     * ([HostText.message]); `""` when it said nothing.
+     */
+    external fun nativeEndRejectMessage(handle: Long): String
+
+    /** A new [RedialBudget]'s key. Free it with [nativeRedialFree]. */
+    external fun nativeRedialNew(): Long
+
+    external fun nativeRedialFree(key: Long)
+
+    /** Milliseconds before the next redial; -1 once the budget is spent, or for a stale key. */
+    external fun nativeRedialNextMs(key: Long): Long
+
+    /** A redial connected and its stream is up. */
+    external fun nativeRedialStreamed(key: Long)
 
     /**
      * Milliseconds before dialing again a host that refused a connect with [token]
@@ -122,8 +148,8 @@ object NativeBridge {
      * expiry (`0` = permanent); `updateSeq` increments once per `AccessUpdate` the host sent
      * (latest-wins — the state IS the fold, this counter is how a poller tells a fresh T−5 m /
      * T−1 m warning arrived and owes a toast). Seeded from the Welcome's access advert; an old
-     * host — or an old native lib — reads as full control, permanent, exactly what such a host
-     * enforces. Poll ~1 Hz alongside [nativeSessionEnded]. Cheap; safe on the UI thread.
+     * host reads as full control, permanent, exactly what such a host enforces. Poll ~1 Hz
+     * alongside [nativeSessionEnded]. Cheap; safe on the UI thread.
      */
     external fun nativeAccessState(handle: Long): IntArray?
 
@@ -135,30 +161,37 @@ object NativeBridge {
     external fun nativeLaunchRefusal(handle: Long): String
 
     /**
-     * Run the SPAKE2 PIN ceremony, presenting [certPem]/[keyPem]. Returns the host's verified
-     * fingerprint (64-hex) to persist + pin, or `""` on failure (wrong PIN / MITM / unreachable).
-     * Blocking — call off the main thread.
+     * Run the SPAKE2 PIN ceremony, presenting [certPem]/[keyPem] and offering the ML-DSA-87
+     * identity [pqCertPem]/[pqKeyPem] when both are set. Returns the host's verified fingerprint
+     * (64-hex) to persist + pin, then, when the host answered the offer, ` 1 ` (pending) or ` 2 `
+     * (confirmed) and its ML-DSA-87 pin (64-hex): `parsePaired` reads it. `""` on failure (wrong
+     * PIN / MITM / unreachable). Blocking — call off the main thread.
      */
     external fun nativePair(
         host: String,
         port: Int,
         certPem: String,
         keyPem: String,
+        pqCertPem: String,
+        pqKeyPem: String,
         pin: String,
         name: String,
     ): String
 
     /**
-     * Ask for access with no PIN and wait (up to ~185 s) for the host's operator to approve.
-     * [pinHex] is the advertised fingerprint, `""` to trust on first use. Returns the host's
-     * fingerprint (64-hex) to persist as paired, or `""` with the cause in [nativeTakeLastError].
-     * Never streams. Blocking — call off the main thread.
+     * Ask for access with no PIN and wait (up to `pf_client_core::trust::REQUEST_ACCESS_TIMEOUT`)
+     * for the host's operator to approve. [pinHex] is the host's advertised fingerprint; a host
+     * that advertised none pairs by PIN, and `""` comes back for it at once. Otherwise returns
+     * what [nativePair] does, to persist as paired, or `""` with the cause in
+     * [nativeTakeLastError]. Never streams. Blocking — call off the main thread.
      */
     external fun nativeRequestAccess(
         host: String,
         port: Int,
         certPem: String,
         keyPem: String,
+        pqCertPem: String,
+        pqKeyPem: String,
         pinHex: String,
         name: String,
     ): String
@@ -166,13 +199,13 @@ object NativeBridge {
     /**
      * The native client's log rendered as one text bundle, oldest first, prefixed by [header]
      * (this app's identity line) — the body for "Send logs to host" (`POST /api/v1/client-logs`
-     * over the same mTLS client the library fetch uses). It is the newest 768 KiB of the file
-     * [nativeOpenLogFile] opened, earlier runs included, or the in-memory ring when none is open.
-     * Never empty; reads the file, so call it off the main thread.
+     * over the same mTLS client the library fetch uses). It is the newest `logring::MAX_BYTES` of
+     * the file [nativeOpenLogFile] opened, earlier runs included, or the in-memory ring when none
+     * is open. Never empty; reads the file, so call it off the main thread.
      */
     external fun nativeRenderLogs(header: String): String
 
-    /** Keep every native log line in [dir]`/client.log` from now on, rotated at 768 KiB. */
+    /** Keep every native log line in [dir]`/client.log` from now on, rotated at `MAX_BYTES`. */
     external fun nativeOpenLogFile(dir: String)
 
     /** Each line of [text] as an ERROR `pf.crash` line in the log, on disk before this returns. */
@@ -203,17 +236,25 @@ object NativeBridge {
     external fun nativeLogDisplay(line: String)
 
     /**
+     * One `pf.caps` line in the log ring above, as written: what this device brings, its
+     * decoders and each controller it forwards.
+     */
+    external fun nativeLogCaps(line: String)
+
+    /**
      * The machine token of the most recent failed [nativeConnect]/[nativePair], cleared on read
      * (`""` when none) — call right after a `0` handle / `""` fingerprint. A typed host rejection
-     * yields its wire token ("not-armed", "denied", "approval-timeout", "superseded", "busy",
-     * "rate-limited", "bound-other", "identity-required", "wire-version"); transport-level causes
-     * yield "crypto" (wrong PIN / identity mismatch), "timeout", "io", or "error". Lets the UI say
-     * WHY instead of the old catch-all that blamed the PIN for dead network paths.
+     * yields its `RejectReason::as_str` token ("not-armed", "denied", "busy", …);
+     * transport-level causes yield "crypto" (wrong PIN / identity mismatch), "timeout", "io", or
+     * "error". Lets the UI say WHY a connect or pairing failed.
      */
     external fun nativeTakeLastError(): String
 
-    /** The host's own sentence with the last refusal, cleared on read; "" when it said none. */
-    external fun nativeTakeLastSaid(): String
+    /**
+     * What the host said with the last refusal, as [nativeLaunchRefusal]'s `{"id", "message",
+     * "params"}` ([HostText.message]), cleared on read; "" when it said nothing.
+     */
+    external fun nativeTakeLastRefusal(): String
 
     /**
      * Signal a **deliberate** user disconnect on [handle] before [nativeClose]: the session closes
@@ -238,6 +279,7 @@ object NativeBridge {
         width: Int,
         height: Int,
         refreshHz: Int,
+        refreshMilliHz: Int,
         viewWidth: Int,
         viewHeight: Int,
     ): Boolean
@@ -246,13 +288,13 @@ object NativeBridge {
     external fun nativeClose(handle: Long)
 
     // ---- LAN discovery: mDNS browse of `_punktfunk._udp` in Rust (mdns-sd), polled by Kotlin ----
-    // Replaces NsdManager. The caller holds the Wi-Fi MulticastLock for the browse lifetime; raw
-    // multicast *reception* needs it. See io.unom.punktfunk.kit.discovery.HostDiscovery.
+    // The caller holds the Wi-Fi MulticastLock for the browse lifetime; raw multicast *reception*
+    // needs it. See io.unom.punktfunk.kit.discovery.HostDiscovery.
 
     /**
      * Start browsing `_punktfunk._udp` on the LAN. Returns an opaque discovery handle, or `0` on
      * failure. Pair with exactly one [nativeDiscoveryStop]. Cheap + non-blocking (spawns the mDNS
-     * daemon + a fold thread).
+     * daemon + a worker thread).
      */
     external fun nativeDiscoveryStart(): Long
 
@@ -265,12 +307,15 @@ object NativeBridge {
 
     /**
      * The current resolved-host snapshot for [handle]: newline-joined records, each
-     * `key␟name␟addr␟port␟fp␟pair␟mac` (`␟` = U+001F). Empty string = no hosts / `0` handle. Poll ~1 Hz;
-     * cheap (a lock + string build), safe to call on the main thread.
+     * `key␟name␟addr␟port␟fp␟pair␟mac␟os␟mgmt` (`␟` = U+001F). Empty string = no hosts / `0`
+     * handle. Poll ~1 Hz; cheap (a lock + string build), safe to call on the main thread.
      */
     external fun nativeDiscoveryPoll(handle: Long): String
 
-    /** Stop the browse, shut the mDNS daemon down and join its thread. No-op on `0`. */
+    /**
+     * Stop the browse. The worker thread sees the dropped receiver within 250 ms and shuts the
+     * mDNS daemon down; this does not wait for it. No-op on `0`.
+     */
     external fun nativeDiscoveryStop(handle: Long)
 
     /**
@@ -300,6 +345,53 @@ object NativeBridge {
         body: ByteArray,
         timeoutMs: Int,
     ): ByteArray?
+
+    /**
+     * [nativeMgmtRequest]'s arguments, sent over HTTPS to the host's management port on core's
+     * pinned TLS, which Android's own has no ML-DSA-87 certificates to match. The reply as two
+     * bytes of big-endian status, then its body; `[0, 0]` when the host is not the pinned one;
+     * null when it did not answer. At most four calls to one host run at once, and the rest wait.
+     * Blocking; never on the main thread.
+     */
+    external fun nativeHttpsRequest(
+        host: String,
+        port: Int,
+        certPem: String,
+        keyPem: String,
+        pinHex: String,
+        method: String,
+        path: String,
+        contentType: String,
+        body: ByteArray,
+        timeoutMs: Int,
+    ): ByteArray?
+
+    /**
+     * A watch on the host's library over its stream port, as this device, refusing any host but
+     * [pinHex], from [since]: the `event_seq` of the catalog on screen. `0` when none opened.
+     * [io.unom.punktfunk.kit.library.LibraryWatch] drives it.
+     */
+    external fun nativeLibraryWatchOpen(
+        host: String,
+        port: Int,
+        certPem: String,
+        keyPem: String,
+        pinHex: String,
+        since: Long,
+    ): Long
+
+    /**
+     * Waits up to [timeoutMs], 1000 at most, for a change: `1` the library changed since the last
+     * `1`, `0` nothing yet, `-1` the host refused the watch, so stop asking. Blocking; one thread
+     * calls it.
+     */
+    external fun nativeLibraryWatchNext(handle: Long, timeoutMs: Int): Int
+
+    /** The seq a watch opened later on the same host resumes from; `0` for a gone handle. */
+    external fun nativeLibraryWatchCursor(handle: Long): Long
+
+    /** Ends the watch. Zero, stale and repeated closes are no-ops. */
+    external fun nativeLibraryWatchClose(handle: Long)
 
     /**
      * Bounded QUIC reachability probe to [host]:[port] (mDNS-independent): the lowercase-hex
@@ -364,12 +456,12 @@ object NativeBridge {
     external fun nativeVideoMime(handle: Long): String
 
     /**
-     * The negotiated video mode as `[width, height, refreshHz]`, or `null` on a `0` handle.
+     * The negotiated video mode as `[width, height, refreshHz, refreshMilliHz]`, or `null` on a
+     * `0` handle. `refreshMilliHz` is the exact rate the host delivers, `59940` at 59.94 Hz.
      * Resolved at the handshake, so it is known before the first frame — the stream view sizes
      * itself to THIS aspect rather than stretching the picture to the panel's, and pins the
-     * panel's display mode to the stream refresh. The trailing `refreshHz` was appended later
-     * (an older native lib returns only `[width, height]` — index defensively). Follows an
-     * accepted [nativeRequestMode] switch once the host's ack lands. Cheap; UI-safe.
+     * panel's display mode to the stream refresh. Follows an accepted [nativeRequestMode] switch
+     * once the host's ack lands. Cheap; UI-safe.
      */
     external fun nativeVideoSize(handle: Long): IntArray?
 
@@ -388,10 +480,9 @@ object NativeBridge {
      * emits a codec nothing here can decode.
      *
      * Unlike every other codec on this client, PyroWave is not a `MediaCodec`: it decodes as
-     * Vulkan compute and presents through its own swapchain on the same `SurfaceView`. Always
-     * false on the 32-bit ABI, where the codec is not built. The first call creates and destroys
-     * a Vulkan instance and native caches the answer for the process — do that one off the main
-     * thread; later calls are free.
+     * Vulkan compute and presents through its own swapchain on the same `SurfaceView`. The first
+     * call creates and destroys a Vulkan instance and native caches the answer for the process —
+     * do that one off the main thread; later calls are free.
      */
     external fun nativePyrowaveCapable(): Boolean
 
@@ -399,10 +490,12 @@ object NativeBridge {
      * Start the decode thread rendering onto [surface] (a SurfaceView's surface). Decode runs
      * entirely in Rust (NDK AMediaCodec → ANativeWindow) — no per-frame JNI. [decoderName] is the
      * decoder Kotlin ranked from `MediaCodecList` (`""` = let the platform resolve the default for
-     * the MIME — what the pre-overhaul client always did); [lowLatencyMode] is the user's
-     * "Low-latency mode" master toggle (ON by default: per-SoC tuning + thread boosts; off runs
-     * the same loop with plain keys, the per-device escape hatch); [lowLatencyFeature] is whether
-     * [decoderName] advertised `FEATURE_LowLatency` (HUD label only). [isTv] drives an active HDMI
+     * the MIME); [lowLatencyMode] is the user's "Low-latency mode" master toggle
+     * (`Settings.lowLatencyMode`: per-SoC tuning + thread boosts; off runs the same loop with
+     * plain keys, the per-device escape hatch); [lowLatencyFeature] is whether
+     * [decoderName] advertised `FEATURE_LowLatency` (HUD label only); [decoderPixelRate] is the
+     * most pixels a second it declares (0 = none), which automatic bitrate weighs the stream
+     * against. [isTv] drives an active HDMI
      * mode switch to the stream refresh on TV boxes when the toggle is on (vs. the softer seamless
      * hint otherwise). [presentPriority]/[smoothBuffer] are the timeline presenter's intent
      * (0 = lowest latency / 1 = smoothness; buffer 0 = automatic, else 1..3 frames) — the Apple
@@ -414,6 +507,7 @@ object NativeBridge {
         decoderName: String,
         lowLatencyMode: Boolean,
         lowLatencyFeature: Boolean,
+        decoderPixelRate: Long,
         isTv: Boolean,
         /** ChromeOS (`org.chromium.arc`): present through [surface] itself, never an
          *  ASurfaceControl child layer, which ARC accepts but Chrome can leave undrawn. */
@@ -423,6 +517,11 @@ object NativeBridge {
         /** The display mode's own refresh rate (0 = unknown) — the latch grid the presenter
          *  subdivides onto when the platform down-rates the app's choreographer stream. */
         panelFps: Int,
+        /** `Display.getAppVsyncOffsetNanos` and `Display.getPresentationDeadlineNanos` (0 =
+         *  unknown): where the display refreshes against the choreographer's frame time, and how
+         *  long before a refresh a buffer must be queued. Below API 33 they aim each frame. */
+        appVsyncOffsetNs: Long,
+        presentationDeadlineNs: Long,
         /** The video SurfaceView's on-screen pixel size (0 = not laid out yet). The ASurfaceControl
          *  present backend composites its layer in this coordinate space — the aspect-fitted display
          *  footprint — rather than the window's rotated/scaled buffer geometry. */
@@ -496,6 +595,14 @@ object NativeBridge {
     external fun nativeVideoDecoderStuck(handle: Long): Boolean
 
     /**
+     * Whether the stream's current mode has shown no picture: `0` it has, or it is too soon to
+     * say; `1` frames have arrived at it for 5 s and none decoded; `2` every decoder configuration
+     * at it was refused. A new mode starts over. Only the MediaCodec lane reports it, so a
+     * PyroWave session reads `0`, as does a `0` handle.
+     */
+    external fun nativeVideoNoPicture(handle: Long): Int
+
+    /**
      * The background keep-alive's video drain: pop access units and discard them while no decode
      * thread runs. Without it the frame queue stands, the client jumps to live and asks the host
      * for a keyframe every two seconds for as long as the app is away. Idempotent; no-op on `0`.
@@ -558,12 +665,13 @@ object NativeBridge {
     const val STAT_WIDTH = 21
     const val STAT_HEIGHT = 22
     const val STAT_RFIS_LAST_MIN = 23
-    /** Frames behind the end-to-end figures; 0 = nothing displayed this window. */
+    /** Frames behind the end-to-end figures (displayed, else decoded); 0 = none this window. */
     const val STAT_E2E_SAMPLES = 24
     const val STAT_COUNT = 25
 
     /**
-     * Start host→client audio: Opus decode → jitter ring → AAudio, all in Rust.
+     * Start host→client audio: decode (Opus, or PCM on the `0xD3` plane) → jitter ring → AAudio
+     * (or an AudioTrack rung), all in Rust.
      * [lowLatencyMode] (the experimental toggle) additionally tags the stream usage=Game for the
      * HAL's game-audio routing. No-op if already started. Best-effort — a failure leaves video
      * streaming.
@@ -608,8 +716,8 @@ object NativeBridge {
      *
      * Sticky for the SESSION — the flag lives on the handle, not on the capture — so the mic
      * restart a surface recreate performs comes back muted, with no window for an unmuted frame to
-     * escape; a fresh session always starts unmuted. Nothing here is persisted. No-op on `0`.
-     * Cheap (one atomic store); UI-safe.
+     * escape. A fresh handle starts unmuted; the app sets the mute the player last left before it
+     * starts the mic. Nothing here is persisted. No-op on `0`. Cheap (one atomic store); UI-safe.
      *
      * One honest consequence of keeping the stream open: the platform's own recording indicator
      * stays lit while muted, because the mic really is still open. What stops is the encode and the
@@ -691,6 +799,10 @@ object NativeBridge {
 
     /** Relative mouse move; dx/dy are device-pixel deltas (screen +y down). */
     external fun nativeSendPointerMove(handle: Long, dx: Int, dy: Int)
+
+    /** A mouse's own counts, captured at [timeUs] on the event clock: the host's pointer
+     *  speed and acceleration apply where it has a mouse of its own. */
+    external fun nativeSendMouseCounts(handle: Long, dx: Int, dy: Int, timeUs: Long)
 
     /**
      * Absolute mouse position — the host moves the cursor to (x, y) in a [surfaceWidth]×[surfaceHeight]
@@ -777,7 +889,56 @@ object NativeBridge {
     external fun nativeHostSupportsTouch(handle: Long): Boolean
 
     /**
-     * One stylus batch of STATE-FULL samples (the pen plane; design/pen-tablet-input.md §7):
+     * Whether the host presents a touchpad of its own (`FEATURE_TOUCHPAD`): a touch surface then
+     * sends its contacts through [nativeTouchpadSurface] instead of mouse motion and scroll
+     * (design/touchpad-passthrough.md §4). Live: false while [nativeSetInvertScroll] is on, so
+     * read it after that flag is set and again whenever it changes. False on `0`.
+     */
+    external fun nativeHostPresentsTouchpad(handle: Long): Boolean
+
+    /**
+     * Whether the host OS clicks on a tap on that touchpad (`FEATURE_TOUCHPAD_TAPS`). When it
+     * does, a touchscreen sends no clicks of its own; when not, it keeps clicking and core takes
+     * its taps back from the host. False on `0`.
+     */
+    external fun nativeHostTapsClick(handle: Long): Boolean
+
+    /**
+     * Every touch down on a touch surface now: the first [count] of [ids] (platform ids, stable
+     * while down) with [xs]/[ys] in 0..1 of the surface, origin top-left. Core forwards up to
+     * [maxContacts]; more, or [keep] (a local gesture owns them), takes a forwarded gesture back.
+     * [retractTaps]: this source clicks on taps itself. [widthDmm]×[heightDmm] is the surface in
+     * tenths of a millimetre (`0` unknown); [timeUs] the touches' capture time on the uptime
+     * clock. Call on every change and once with no touches when the source appears or goes.
+     * Answers [SURFACE_FORWARDED], [SURFACE_KEPT] (the gesture is the caller's) or
+     * [SURFACE_REFUSED]: no frames land now, so the source takes the path it has without them.
+     */
+    external fun nativeTouchpadSurface(
+        handle: Long,
+        ids: LongArray,
+        xs: FloatArray,
+        ys: FloatArray,
+        count: Int,
+        maxContacts: Int,
+        button: Boolean,
+        keep: Boolean,
+        retractTaps: Boolean,
+        widthDmm: Int,
+        heightDmm: Int,
+        timeUs: Long,
+    ): Int
+
+    /** [nativeTouchpadSurface]: core refused the update; also a gone session or a bad call. */
+    const val SURFACE_REFUSED = 0
+
+    /** [nativeTouchpadSurface]: core took the update and the gesture is the caller's. */
+    const val SURFACE_KEPT = 1
+
+    /** [nativeTouchpadSurface]: core took the update and forwarded it. */
+    const val SURFACE_FORWARDED = 2
+
+    /**
+     * One stylus batch of STATE-FULL samples (the pen plane; design/pen-tablet-input.md §2, §3):
      * [count] × 10 floats, oldest first — `[state, tool, x, y, pressure, distance, tilt_deg,
      * azimuth_deg, roll_deg, dt_us]`. `state` = the wire in-range/touching/barrel bits; `tool`
      * 0=pen 1=eraser; x/y/pressure/distance normalized 0..1; distance/tilt/azimuth/roll < 0 =
@@ -841,9 +1002,9 @@ object NativeBridge {
     external fun nativeNextClip(handle: Long): String?
 
     // ---- Gamepad: each controller forwarded on its own wire pad index (0..15, low byte of flags) ----
-    // The pad index is assigned per Android device by GamepadRouter; a single controller lands on 0,
-    // so its wire is byte-identical to the old single-pad path. The core folds the per-transition
-    // events into seq'd GamepadState snapshots keyed on this index and owns the per-pad seq.
+    // The pad index is assigned per Android device by GamepadRouter. The core folds the
+    // per-transition events into seq'd GamepadState snapshots keyed on this index and owns the
+    // per-pad seq.
 
     /** One gamepad button transition on wire pad [pad] (0..15). bit: a [Gamepad].BTN_* bit. down: press/release. */
     external fun nativeSendGamepadButton(handle: Long, bit: Int, down: Boolean, pad: Int)
@@ -867,8 +1028,8 @@ object NativeBridge {
     /**
      * Declare the controller KIND presented on wire pad [pad] (0..15) so the host builds a matching
      * virtual device (mixed types across pads). pref: a [Gamepad].PREF_* wire byte. Send ONCE when a
-     * pad opens, BEFORE any of its input; an older host ignores it (that pad then uses the handshake's
-     * session-default kind — the pre-existing single-pad behaviour on pad 0).
+     * pad opens, BEFORE any of its input; an older host ignores it, and a pad that never declared
+     * gets the handshake's session-default kind.
      */
     external fun nativeSendGamepadArrival(handle: Long, pref: Int, pad: Int)
 
@@ -913,7 +1074,8 @@ object NativeBridge {
      * One raw HID input report from a client-captured controller (the as-is Steam Controller 2
      * passthrough), forwarded verbatim on the rich-input plane. [buf] is a DIRECT ByteBuffer whose
      * first [len] bytes are the report, id byte first (0x42/0x45/0x47 state, 0x43 battery, …);
-     * len is clamped to 64. Called from the capture thread at the controller's own report rate.
+     * len is clamped to `HID_REPORT_MAX`. Called from the capture thread at the controller's own
+     * report rate.
      */
     external fun nativeSendPadHidReport(handle: Long, pad: Int, buf: java.nio.ByteBuffer, len: Int)
 
@@ -977,9 +1139,10 @@ object NativeBridge {
 
     /**
      * Block up to ~100 ms for the next rumble update. Returns a packed positive long: bits 49..52 =
-     * wire pad index (0..15), bit 48 = has a v2 lease, bits 32..47 = ttl_ms, bits 16..31 = low, bits
-     * 0..15 = high (each amplitude 0..0xFFFF; 0/0 = stop), or -1 on timeout / session closed. Kotlin
-     * routes the update to the controller holding that pad index. Call from a dedicated poll thread.
+     * wire pad index (0..15), bits 32..47 = backstop_ms (the one-shot duration), bits 16..31 = low,
+     * bits 0..15 = high (each amplitude 0..0xFFFF; 0/0 = stop), or -1 on timeout / session closed.
+     * Kotlin routes the update to the controller holding that pad index. Call from a dedicated
+     * poll thread. The layout is `pack_rumble` in `clients/android/native/src/feedback.rs`.
      */
     external fun nativeNextRumble(handle: Long): Long
 
@@ -994,18 +1157,18 @@ object NativeBridge {
     external fun nativeNextHidout(handle: Long, buf: java.nio.ByteBuffer): Int
 
     // ---- The Skia console UI (crates/client/pf-console-ui over EGL/GLES — clients/android/native/src/console) ----
-    //
-    // The same console shell the Linux/Windows session binary shows, drawn by native onto a
-    // SurfaceView. Kotlin keeps the services and feeds the console's models as JSON in the model
-    // types' own serde shape (HostRow, LibraryGame, ConsoleCmd, OverlayAction, Settings — see
-    // `crates/client/pf-console-ui/src/model.rs` and `pf-client-core/src/trust.rs`); what the console
-    // raises comes back through [nativeConsoleNextEvent]. Every call is main-thread-safe and cheap
-    // except the two polls, which block ~100 ms and belong on their own threads.
+
+    // The console shell the Linux and Windows clients show, drawn by native onto a SurfaceView.
+    // Kotlin feeds its models as JSON in their serde shape (`pf-console-ui/src/model.rs`,
+    // `pf-client-core/src/trust.rs`). Every call is main-thread-safe and cheap except
+    // [nativeConsoleNextEvent], which blocks until the console raises something and belongs on
+    // its own thread, and [nativeConsoleSurfaceDestroyed], which waits for the render thread.
 
     /**
-     * Whether this `.so` carries the console host at all. Present on EVERY ABI — armeabi-v7a has no
-     * prebuilt Skia archive yet, so there the rest of these symbols DO NOT EXIST and calling one is
-     * an UnsatisfiedLinkError. Ask this first.
+     * Whether this `.so` carries the console host at all. Every shipping ABI does today (the
+     * armeabi-v7a Skia archive is self-hosted — see `kit/build.gradle.kts`); ask first anyway, so
+     * a build that drops the host on some ABI falls back to the touch UI instead of an
+     * UnsatisfiedLinkError.
      */
     external fun nativeConsoleAvailable(): Boolean
 
@@ -1018,9 +1181,10 @@ object NativeBridge {
 
     /**
      * Build the console: [optionsJson] = `{device_name, gpu_cache_bytes, settings: <trust::Settings>,
-     * presets: [[id, name]], known_hosts: <KnownHosts>, entry: {} | {"library": <HostRow>}}`.
-     * Returns a handle (its render thread parked until a surface arrives), or `0` on a bad options
-     * document. EGL/Skia failures arrive later as a `{"dead": …}` event.
+     * presets: [{id, name, overrides}], known_hosts: <KnownHosts>, entry: {} | {"library":
+     * <HostRow>}, …}`; `CreateOptions` in `crates/client/pf-console-ui/src/bridge.rs` lists the
+     * rest. Returns a handle (its render thread parked until a surface arrives), or `0` on a bad
+     * options document. EGL/Skia failures arrive later as a `{"dead": …}` event.
      */
     external fun nativeConsoleCreate(optionsJson: String): Long
 
@@ -1059,8 +1223,9 @@ object NativeBridge {
     external fun nativeConsoleMenu(handle: Long, event: Int)
 
     /**
-     * Pointer input in surface pixels: [kind] 0 move, 1 primary down, 2 primary up, 3 secondary
-     * down (= Back), 4 wheel ([dy] steps, + = up), 5 cancel.
+     * Pointer input in surface pixels: [kind] 0 move, 1 primary down (a mouse — acts at once),
+     * 2 primary up, 3 secondary down (= Back), 4 wheel ([dy] steps, + = up), 5 cancel, 6 primary
+     * down from a finger or stylus on the glass (the shell defers it so a swipe scrolls).
      */
     external fun nativeConsolePointer(handle: Long, kind: Int, x: Float, y: Float, dy: Float)
 
@@ -1076,15 +1241,14 @@ object NativeBridge {
     /**
      * Where the session the console asked for stands: 0 connecting, 1 streaming, 2 failed([message]),
      * 3 ended ([message] = the abnormal reason, or "" for a clean end), 4 reconnecting([message]),
-     * 5 failed as profile-unknown([message]), 6 awaiting the host operator's approval, 7 failed as
-     * profile-locked ([message] = the host's sentence, "" when it said none): the console's
-     * password prompt opens again.
+     * 6 awaiting the host operator's approval. A refusal the host typed goes as
+     * [ConsolePush.DIAL_END].
      */
     external fun nativeConsoleSessionPhase(handle: Long, phase: Int, message: String)
 
     /**
      * Whether the console's launch hold is up: the session it launched waits for its `ShowStream`
-     * action. False for a launch the shell raised no hold for, such as a link's.
+     * action. False for a launch the shell raised no hold for, such as a desktop's.
      */
     external fun nativeConsoleHoldsLaunch(handle: Long): Boolean
 
@@ -1095,103 +1259,56 @@ object NativeBridge {
      */
     external fun nativeConsoleTakeUnlock(handle: Long, stays: BooleanArray): ByteArray?
 
-    /** Re-root the console: `{}` = Home, `{"library": <HostRow>}` = that host's shelf over Home. */
-    external fun nativeConsoleNavigate(handle: Long, entryJson: String)
-
     /**
-     * The connected controllers: `{"label": "DualSense", "pref": 2, "pads": [{name, key, pref,
-     * steam_virtual, battery: {percent, charging} | null}]}` — the chip and the settings rows.
+     * One model update for the console: [kind] a [ConsolePush] code, [json] the JSON that kind
+     * takes (`Push` in `crates/client/pf-console-ui/src/bridge.rs` names each shape). A bad kind or
+     * bad JSON is a logged no-op.
      */
-    external fun nativeConsoleSetPads(handle: Long, padsJson: String)
+    external fun nativeConsolePush(handle: Long, kind: Int, json: String)
+
+    /** The [nativeConsolePush] kinds, as `codes.push` in `clients/shared/console-bridge-vectors.json` lists them. */
+    object ConsolePush {
+        const val HOSTS = 0
+        const val PAIR = 1
+        const val WAKE = 2
+        const val NOTICE = 3
+        const val SPEED = 4
+        const val LIBRARY_BEGIN = 5
+        const val LIBRARY_PHASE = 6
+        const val LIBRARY_GAMES = 7
+        const val LIBRARY_CACHED = 8
+        const val LIBRARY_RUNNING = 9
+        const val LIBRARY_STALE = 10
+        const val SETTINGS = 11
+        const val PRESETS = 12
+        const val KNOWN_HOSTS = 13
+        const val PADS = 14
+        const val NAVIGATE = 15
+        const val PROMPT = 16
+        const val LICENSES = 17
+        const val PAD_TEST = 18
+        const val LIBRARY_DOWNLOADS = 19
+        const val PROFILES = 20
+        const val HIDDEN = 21
+        const val HIDE = 22
+        const val LAUNCH_REFUSED = 23
+        const val DEVICE_CODE = 24
+        const val DIAL_END = 25
+        const val SEAT_WAKE = 26
+    }
 
     /**
-     * Block up to ~100 ms for the next event: `{"action": <OverlayAction>}`, `{"pulse": "move" |
-     * "confirm" | "boundary"}`, `{"editing": bool}`, `{"announce": "<focused row>"}` (speak it),
-     * `{"settings": <Settings>}` (persist it), `{"gles": 2 | 3}`, `{"dead": "<why>"}`. `""` on
-     * timeout. Call from a dedicated poll thread.
+     * Block until the next event: `{"action": <OverlayAction>}`, `{"pulse": "move" | "confirm" |
+     * "boundary"}`, `{"editing": bool}`, `{"edit_text": <EditField>}`,
+     * `{"announce": "<focused row>"}` (speak it), `{"settings": <Settings>}` (persist it),
+     * `{"cmds": [<ConsoleCmd>]}` (run them), `{"gles": 2 | 3}`, `{"dead": "<why>"}`. `""` for an
+     * unknown handle. Call from a thread of its own.
      */
     external fun nativeConsoleNextEvent(handle: Long): String
-
-    /** Every `ConsoleCmd` queued since the last call, as a JSON array (`[]` when none). */
-    external fun nativeConsoleDrainCmds(handle: Long): String
-
-    /** The home carousel's rows: `[HostRow]`. */
-    external fun nativeConsoleSetHosts(handle: Long, json: String)
-
-    /** The pairing ceremony's phase: `"Idle"`, `"Busy"`, `{"Failed": "why"}`, `{"Paired": {"key": …}}`. */
-    external fun nativeConsoleSetPair(handle: Long, json: String)
-
-    /** The wake card's status (`WakeStatus` JSON) or `null` to clear it. */
-    external fun nativeConsoleSetWake(handle: Long, json: String)
-
-    /**
-     * A new phase for the speed test the console already raised: `"Connecting"`, `"Measuring"`,
-     * `{"Failed": "why"}`, or `{"Done": {"throughput_kbps": …, "loss_pct": …,
-     * "recommended_kbps": …}}`. There is no setter for the test itself — the shell owns that
-     * slot, so a phase for a dismissed test, or for a host other than [key], is dropped.
-     */
-    external fun nativeConsoleAdvanceSpeed(handle: Long, key: String, json: String)
-
-    /**
-     * The answer to `FetchProfiles` for the host pinned to [fpHex]: `{"Listed": [rows]}`,
-     * `"NoProfiles"` or `{"Failed": "why"}`.
-     */
-    external fun nativeConsoleSetProfiles(handle: Long, fpHex: String, json: String)
-
-    /**
-     * The answer to `FetchHidden` for [profile] on the host pinned to [fpHex]:
-     * `{"Listed": [LibraryGame]}` or `{"Failed": "why"}`. Posters follow as a shelf's do.
-     */
-    external fun nativeConsoleSetHiddenList(handle: Long, fpHex: String, profile: String, json: String)
-
-    /** What a `SetHidden` came to: `{fp_hex, profile, app_id, hidden, done, notice}`. */
-    external fun nativeConsoleSetHideAnswer(handle: Long, json: String)
-
-    /** A one-shot toast from a service worker. */
-    external fun nativeConsoleNotice(handle: Long, text: String)
-
-    /** The host's sentence for the held launch it did not start: the hold says it and stops waiting. */
-    external fun nativeConsoleLaunchRefused(handle: Long, text: String)
-
-    /** This device's code, once its identity has loaded: shown while a request waits for approval. */
-    external fun nativeConsoleSetDeviceCode(handle: Long, code: String)
-
-    /** `[{"heading", "text"}]`: what this app bundles, for the console's Licences screen. */
-    external fun nativeConsoleSetLicenses(handle: Long, json: String)
-
-    /** `{"held": [..], "axes": [[name, v]]}`: the pad's reading while the input test is on. */
-    external fun nativeConsoleSetPadTest(handle: Long, json: String)
-
-    /** A library fetch is starting for the shelf on screen (bumps the epoch, sets Loading). */
-    external fun nativeConsoleLibraryBegin(handle: Long)
-
-    /** `"Loading"`, `"Empty"`, `"Ready"`, or `{"Error": {"title", "body", "can_retry"}}`. */
-    external fun nativeConsoleLibraryPhase(handle: Long, json: String)
-
-    /** The catalog `[LibraryGame]`; [cached] = the last-known list shown while the fetch runs. */
-    external fun nativeConsoleLibraryGames(handle: Long, json: String, cached: Boolean)
 
     /** One title's poster, encoded (JPEG/PNG bytes). */
     external fun nativeConsoleLibraryArt(handle: Long, id: String, bytes: ByteArray)
 
     /** A profile's picture, encoded, under the URL `FetchAvatar` named. */
     external fun nativeConsoleAvatar(handle: Long, url: String, bytes: ByteArray)
-
-    /** The host's `/status` games: `[{"app_id": "steam:570", "state": "running"}, …]`. */
-    external fun nativeConsoleLibraryRunning(handle: Long, json: String)
-
-    /** The host's `/status` downloads, before the same read's [nativeConsoleLibraryRunning]. */
-    external fun nativeConsoleLibraryDownloads(handle: Long, json: String)
-
-    /** 0 fresh, 1 waking, 2 offline — the cached shelf's staleness note. */
-    external fun nativeConsoleLibraryStale(handle: Long, stale: Int)
-
-    /** A settings change made elsewhere (touch UI, deep link): the shell reads it next. Not a save. */
-    external fun nativeConsoleSetSettings(handle: Long, json: String)
-
-    /** The preset catalog `[[id, name]]`. */
-    external fun nativeConsoleSetPresets(handle: Long, json: String)
-
-    /** The known-hosts records (`KnownHosts` JSON) the console builds `punktfunk://` links from. */
-    external fun nativeConsoleSetKnownHosts(handle: Long, json: String)
 }

@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 
 // Declared here so we skip the Win32_System_Diagnostics_Debug feature for one call.
-// DXGI runs the hooked export on the encode worker, possibly another core;
+// DXGI runs the hooked export on other threads, possibly on another core;
 // FlushInstructionCache after the patch so that core does not keep the old bytes.
 #[cfg(target_arch = "x86_64")]
 #[link(name = "kernel32")]
@@ -108,7 +108,7 @@ unsafe fn patch_hybrid_query() {
     let Ok(lib) = (unsafe { LoadLibraryA(s!("win32u.dll")) }) else {
         tracing::warn!(
             "GPU-pref hook: win32u.dll not loadable — skipping (on a hybrid-GPU box DXGI may \
-             reparent the virtual display off the pinned render adapter → TEX_FAIL rebinds)"
+             reparent the virtual display off the pinned render adapter)"
         );
         return;
     };
@@ -161,12 +161,12 @@ unsafe fn patch_hybrid_query() {
             found = %format!("{found:02x?}"),
             "GPU-pref hook: the export does not start with the win32u syscall stub — skipping \
              (on a hybrid-GPU box DXGI may reparent the virtual display off the pinned render \
-             adapter → TEX_FAIL rebinds)"
+             adapter)"
         );
         return;
     };
-    // Patch is on the main thread; DXGI calls the export from the encode worker,
-    // possibly another core with a stale i-cache that would still run the original.
+    // Patch is on the main thread; DXGI calls the export from other threads, possibly on
+    // another core with a stale i-cache that would still run the original.
     // SAFETY: this process's pseudo-handle, and the 12 bytes just written, still mapped.
     let _ = unsafe { FlushInstructionCache(GetCurrentProcess(), stub as *const c_void, PATCH_LEN) };
     if readback == patch {
@@ -177,8 +177,8 @@ unsafe fn patch_hybrid_query() {
     } else {
         tracing::error!(
             want = %format!("{patch:02x?}"), got = %format!("{readback:02x?}"),
-            "GPU-pref hook patch did NOT land — hook is DEAD (on a hybrid-GPU box DXGI can \
-             still reparent the virtual display off the pinned render adapter)"
+            "GPU-pref hook patch did not apply (on a hybrid-GPU box DXGI can still \
+             reparent the virtual display off the pinned render adapter)"
         );
     }
 }

@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { ChevronDown, Cpu, Download } from "lucide-react";
+import { motion } from "motion/react";
 import { type FC, type FormEvent, useState } from "react";
 import {
 	getGetEmulatorsQueryKey,
@@ -12,7 +13,7 @@ import {
 import type { AdoptRequest } from "@/api/gen/model/adoptRequest";
 import type { EmulatorStatus } from "@/api/gen/model/emulatorStatus";
 import { PasswordConfirmDialog } from "@/components/password-confirm";
-import { ROW_GAP, Stagger } from "@/components/stagger";
+import { ROW, ROW_GAP, Stagger } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MenuItem, MenuSeparator, RowMenu } from "@/components/ui/menu";
@@ -82,7 +83,7 @@ const Adopt: FC<{ id: string; onDone: () => void }> = ({ id, onDone }) => {
 					type="submit"
 					disabled={!exe.trim() || adopt.isPending}
 				>
-					{m.emulators_adopt_add()}
+					{m.common_add()}
 				</Button>
 			</form>
 			<PasswordConfirmDialog
@@ -90,7 +91,7 @@ const Adopt: FC<{ id: string; onDone: () => void }> = ({ id, onDone }) => {
 				id="emulator-adopt-password"
 				title={m.emulators_adopt_confirm_title()}
 				body={m.emulators_adopt_confirm_body()}
-				submitLabel={m.emulators_adopt_add()}
+				submitLabel={m.common_add()}
 				failedText={m.emulators_adopt_failed()}
 				onSubmit={async (password) => {
 					// The console's server reads the password from the body and strips it.
@@ -121,13 +122,13 @@ export const EmulatorsCard: FC = () => {
 	const install = useInstallEmulator({
 		mutation: {
 			onSuccess: refresh,
-			onError: () => toast.error(m.emulators_install_failed()),
+			onError: () => toast.error(m.apierr_emulator_not_installed()),
 		},
 	});
 	const remove = useRemoveEmulator({
 		mutation: {
 			onSuccess: refresh,
-			onError: () => toast.error(m.emulators_remove_failed()),
+			onError: () => toast.error(m.apierr_emulator_not_removed()),
 		},
 	});
 	const busy = install.isPending || remove.isPending;
@@ -206,7 +207,7 @@ export const EmulatorsCard: FC = () => {
 						}
 					>
 						{adopting === e.id && (
-							<div className="mt-2">
+							<motion.div variants={ROW} className="mt-2">
 								<Adopt
 									id={e.id}
 									onDone={() => {
@@ -214,7 +215,7 @@ export const EmulatorsCard: FC = () => {
 										void refresh();
 									}}
 								/>
-							</div>
+							</motion.div>
 						)}
 					</SourceItem>
 				))}

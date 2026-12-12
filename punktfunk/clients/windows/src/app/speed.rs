@@ -1,11 +1,13 @@
-//! Per-host network speed test (the GTK/Swift clients' "Test Network Speed…"): connect over the
-//! real data plane, have the host burst probe filler for 2 s up to its 3 Gbps ceiling, and
-//! report goodput · loss · a recommended bitrate (≈70 % of measured), applied in one tap.
+//! Per-host network speed test (the GTK/Swift clients' "Test network speed…"): connect over the
+//! real data plane, measure the ceiling (the bring-up ramp's, or one blast's when no ramp
+//! proved one) and, under a ramp's ceiling, a clean round's loss and jitter, then report them
+//! and a recommended bitrate (`recommended_kbps`), applied in one tap.
 
 use super::style::*;
 use super::{saved, Screen, Svc};
 use crate::trust::KnownHosts;
 use pf_client_core::presets::PresetsFile;
+use pf_client_core::settings::{bitrate_layer, BitrateLayer};
 use pf_fluent::Token;
 use pf_l10n::{client, common, desktop};
 use windows_reactor::*;
@@ -54,7 +56,7 @@ impl Component for SpeedPage {
         SpeedPage
     }
 
-    fn view(&self, props: &SpeedProps, _cx: &mut ViewContext<'_, Self>) -> View {
+    fn view(&self, props: &SpeedProps, _cx: &mut ViewContext<Self>) -> View {
         speed_page(props)
     }
 }
@@ -78,8 +80,9 @@ fn start_probe(svc: &Svc) {
             let outcome = pf_client_core::speed::run_network_check_with(
                 &target.host.addr,
                 target.host.port,
-                target.host.fp_hex.as_deref(),
+                target.host.pin(),
                 identity,
+                pf_client_core::video::decodable_codecs(),
                 |_| {},
             );
             if shared.speed_gen.load(Ordering::SeqCst) != generation {
@@ -154,24 +157,8 @@ fn speed_page(props: &SpeedProps) -> View {
             findings,
         } => {
             let recommended_mbps = f64::from(*recommended_kbps) / 1000.0;
-            // A measured bitrate belongs in the layer the TESTED host actually reads it from
-            // (design/client-settings-profiles.md §5.3) — writing the global here is what made
-            // measuring one host re-tune every other one. Resolved the way a connect resolves
-            // it: the one-off this test was started with, else the host's binding.
             let target = ctx.shared.target.lock().unwrap().clone();
-            let bound = KnownHosts::load()
-                .resolve(
-                    target.host.fp_hex.as_deref(),
-                    &target.host.addr,
-                    target.host.port,
-                )
-                .and_then(|h| h.preset_id.clone());
-            let preset = match target.preset.as_deref() {
-                Some("") => None,
-                Some(id) => Some(id.to_string()),
-                None => bound,
-            }
-            .and_then(|reference| PresetsFile::load().resolve(&reference).0.cloned());
+            let layer = bitrate_layer(&target, &KnownHosts::load(), &PresetsFile::load());
             let kbps = *recommended_kbps;
             let write_global = {
                 let (ctx, ss) = (ctx.clone(), set_screen.clone());
@@ -197,14 +184,9 @@ fn speed_page(props: &SpeedProps) -> View {
                     ss.call(Screen::Home);
                 }
             };
-            // Which button(s): no binding → the global; a binding that already overrides
-            // bitrate → that override (it's what this host reads). Bound but INHERITING
-            // bitrate could legitimately mean either layer — offer both rather than
-            // guessing (the GTK client's Ask tier; this shell used to silently CREATE an
-            // override on the preset).
             let mut buttons: Vec<View> = Vec::new();
-            match &preset {
-                None => buttons.push(
+            match &layer {
+                BitrateLayer::Global => buttons.push(
                     icon_button(
                         "check",
                         client::speedtest_use_rate(format!("{recommended_mbps:.0} Mbit/s")),
@@ -213,13 +195,13 @@ fn speed_page(props: &SpeedProps) -> View {
                     .on_click(write_global.clone())
                     .into(),
                 ),
-                Some(p) if p.overrides.bitrate_kbps.is_some() => buttons.push(
+                BitrateLayer::Preset(p) => buttons.push(
                     icon_button("check", client::speedtest_apply_to_preset(&p.name))
                         .style(ButtonStyle::Accent)
                         .on_click(write_preset(p.id.clone()))
                         .into(),
                 ),
-                Some(p) => {
+                BitrateLayer::Ask(p) => {
                     buttons.push(
                         icon_button("check", client::speedtest_set_default())
                             .on_click(write_global.clone())

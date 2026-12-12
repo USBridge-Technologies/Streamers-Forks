@@ -16,7 +16,7 @@ import {
 	superviseUnit,
 } from "../src/runner.js";
 import { adoptNestedState, writePluginToken } from "../src/runner-linux.js";
-import { pipeName } from "../src/runner-windows.js";
+import { containerEnv, ownProcessEnv, pipeName } from "../src/runner-windows.js";
 
 const TOKEN = "runner-token";
 // Fixtures live under sdk/ so the generated plugin files can resolve "effect" and the SDK.
@@ -131,10 +131,9 @@ describe("discovery", () => {
 	});
 
 	test("a plugin's LIBRARY is not a unit — top-level dependencies win", () => {
-		// Regression from a live install: `@punktfunk/plugin-kit` is the framework kit-built
-		// plugins depend on. It matches the `plugin-*` convention exactly and lands in
-		// node_modules transitively, so a convention-only scan would import and run the framework
-		// as if it were a plugin.
+		// `@punktfunk/plugin-kit` is the framework kit-built plugins depend on. It matches the
+		// `plugin-*` convention exactly and lands in node_modules transitively, so a
+		// convention-only scan would import and run the framework as if it were a plugin.
 		const d = mkdirs("discover-toplevel");
 		for (const name of ["plugin-real", "plugin-kit"]) {
 			write(
@@ -171,7 +170,7 @@ describe("discovery", () => {
 		// `bun remove` drops the `dependencies` key when the last plugin goes, while orphaned
 		// transitive packages linger in node_modules. Falling back to the naming convention there
 		// would start running a plugin's LIBRARY right after the operator removed the only real
-		// plugin — seen on-glass.
+		// plugin.
 		const d = mkdirs("discover-emptied");
 		write(
 			path.join(d.pluginsDir, "node_modules", "@punktfunk", "plugin-kit", "package.json"),
@@ -596,7 +595,7 @@ describe("supervision", () => {
 			expect(starts.two).toBe(1);
 			expect(active).toEqual({ one: 1, two: 1 });
 			const restartLines = () =>
-				logs.filter((line) => line.includes("[runner] one: folder access changed — restarting"));
+				logs.filter((line) => line.includes("[runner] one: access changed — restarting"));
 			expect(restartLines()).toHaveLength(1);
 			expect(logs.some((line) => line.includes("[one] restarting (attempt 2)"))).toBe(false);
 			fs.writeFileSync(grantsFile, changed);
@@ -607,6 +606,103 @@ describe("supervision", () => {
 			await Effect.runPromise(Fiber.interrupt(fiber));
 		}
 		expect(active).toEqual({ one: 0, two: 0 });
+	});
+
+	test("a declared folder that appears or goes restarts only its plugin", async () => {
+		const d = mkdirs("late-folder");
+		const late = path.join("/tmp", `pf-late-folder-${process.pid}-${Date.now()}`);
+		const reads: Record<string, string[]> = { one: [late], two: [] };
+		for (const id of ["one", "two"]) {
+			const pkg = path.join(d.pluginsDir, "node_modules", `punktfunk-plugin-${id}`);
+			write(
+				path.join(pkg, "package.json"),
+				JSON.stringify({
+					name: `punktfunk-plugin-${id}`,
+					main: "index.js",
+					punktfunk: { schema: 1, id, reads: reads[id] },
+				}),
+			);
+			write(path.join(pkg, "index.js"), "export default {};");
+		}
+		write(
+			path.join(d.pluginsDir, "package.json"),
+			JSON.stringify({
+				dependencies: { "punktfunk-plugin-one": "1.0.0", "punktfunk-plugin-two": "1.0.0" },
+			}),
+		);
+		const starts: Record<string, number> = { one: 0, two: 0 };
+		const fiber = Effect.runFork(
+			runner({
+				...d,
+				sandbox: "on",
+				configDir: d.dir,
+				grantPollInterval: "20 millis",
+				log: () => {},
+				sandboxProbe: () => ({ ok: true }),
+				sandboxRun: (_unit, manifest) =>
+					Effect.sync(() => {
+						starts[manifest.id as "one" | "two"] += 1;
+					}).pipe(Effect.andThen(Effect.never), Effect.as("plugin" as const)),
+			}),
+		);
+		try {
+			await waitFor(() => starts.one === 1 && starts.two === 1);
+			fs.mkdirSync(late);
+			await waitFor(() => starts.one === 2);
+			fs.rmdirSync(late);
+			await waitFor(() => starts.one === 3);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(starts).toEqual({ one: 3, two: 1 });
+		} finally {
+			fs.rmSync(late, { recursive: true, force: true });
+			await Effect.runPromise(Fiber.interrupt(fiber));
+		}
+	});
+
+	test("shutdown stops every sandboxed plugin at once", async () => {
+		const d = mkdirs("stop-together");
+		const packages = ["one", "two"];
+		for (const id of packages) {
+			const pkg = path.join(d.pluginsDir, "node_modules", `punktfunk-plugin-${id}`);
+			write(
+				path.join(pkg, "package.json"),
+				JSON.stringify({ name: `punktfunk-plugin-${id}`, main: "index.js", punktfunk: { schema: 1, id } }),
+			);
+			write(path.join(pkg, "index.js"), "export default {};");
+		}
+		write(
+			path.join(d.pluginsDir, "package.json"),
+			JSON.stringify({
+				dependencies: Object.fromEntries(packages.map((id) => [`punktfunk-plugin-${id}`, "1.0.0"])),
+			}),
+		);
+		let running = 0;
+		let stopping = 0;
+		let most = 0;
+		const fiber = Effect.runFork(
+			runner({
+				...d,
+				sandbox: "on",
+				configDir: d.dir,
+				log: () => {},
+				sandboxProbe: () => ({ ok: true }),
+				// A sandbox whose plugin takes a while to stop.
+				sandboxRun: () =>
+					Effect.callback<"plugin">(() => {
+						running += 1;
+						return Effect.sync(() => {
+							stopping += 1;
+							most = Math.max(most, stopping);
+						}).pipe(
+							Effect.andThen(Effect.sleep("100 millis")),
+							Effect.andThen(Effect.sync(() => void (stopping -= 1))),
+						);
+					}),
+			}),
+		);
+		await waitFor(() => running === 2);
+		await Effect.runPromise(Fiber.interrupt(fiber));
+		expect(most).toBe(2);
 	});
 
 	test("a bare script is one-shot: runs on import, never restarts", async () => {
@@ -902,4 +998,34 @@ test("a seat's runner dials its seat's pipe, never the box's", () => {
 	expect(pipeName("steam", seat)).toBe(`\\\\.\\pipe\\punktfunk-seat-${seat}-plugin-steam`);
 	expect(pipeName("steam", undefined)).toBe("\\\\.\\pipe\\punktfunk-plugin-steam");
 	expect(pipeName("steam", "../x")).toBe("\\\\.\\pipe\\punktfunk-plugin-steam");
+});
+
+describe("a Windows plugin child's way to the host", () => {
+	const unit = {
+		name: "steam",
+		file: "/p/index.js",
+		manifest: { id: "steam" },
+	};
+
+	// It sends a bearer, and a pipe's server is whoever holds the name first.
+	test("a process of its own never gets a pipe", () => {
+		const saved = process.env.PUNKTFUNK_MGMT_UNIX;
+		process.env.PUNKTFUNK_MGMT_UNIX = pipeName("steam", undefined);
+		try {
+			const env = ownProcessEnv({ configDir: "/cfg" });
+			expect(env.PUNKTFUNK_MGMT_UNIX).toBeUndefined();
+			expect(env.PUNKTFUNK_CONFIG_DIR).toBe("/cfg");
+		} finally {
+			if (saved === undefined) delete process.env.PUNKTFUNK_MGMT_UNIX;
+			else process.env.PUNKTFUNK_MGMT_UNIX = saved;
+		}
+	});
+
+	test("a container keeps its pipe, and its page goes over it", () => {
+		const env = containerEnv(unit, {}, () => true);
+		expect(env.PUNKTFUNK_MGMT_UNIX).toBe(pipeName("steam", process.env.PUNKTFUNK_SEAT_ID));
+		expect(env.PUNKTFUNK_MGMT_URL).toBe("http://punktfunk.host");
+		expect(env.PUNKTFUNK_UI_CHANNEL).toBe("steam");
+		expect(containerEnv(unit, {}, () => false).PUNKTFUNK_MGMT_UNIX).toBeUndefined();
+	});
 });

@@ -3,7 +3,7 @@
 //! Video rides UDP. Everything else here is a QUIC datagram: 0xC9 audio, 0xCA rumble,
 //! 0xCB mic, 0xCC rich input, 0xCD HID output, 0xCE HDR metadata, 0xCF host timing,
 //! 0xD0 cursor, 0xD1 pad audio, 0xD2 redundant audio, 0xD3 PCM, 0xD4 AC-3 / E-AC-3
-//! passthrough. Input 0xC8 lives in [`crate::input`].
+//! passthrough, 0xD5 PCM in parts. Input 0xC8 lives in [`crate::input`].
 //!
 //! Unknown tags and short buffers decode to `None`. Length-tolerant tails (rumble,
 //! host timing, cursor) take the prefix the peer knows. Evidence:
@@ -13,7 +13,8 @@ use super::wire::{Rd, Wr};
 
 pub const AUDIO_MAGIC: u8 = 0xC9;
 pub const RUMBLE_MAGIC: u8 = 0xCA;
-/// Client → host Opus. The host feeds a virtual PipeWire source so apps can record it.
+/// Client → host Opus. The host feeds a virtual microphone (a PipeWire source on Linux, a
+/// virtual audio device on Windows) so apps can record it.
 pub const MIC_MAGIC: u8 = 0xCB;
 pub const RICH_INPUT_MAGIC: u8 = 0xCC;
 pub const HIDOUT_MAGIC: u8 = 0xCD;
@@ -134,17 +135,10 @@ pub const AUDIO_BITSTREAM_MAGIC: u8 = 0xD4;
 /// The [`AUDIO_MAGIC`] header plus the part byte.
 pub const AUDIO_BITSTREAM_HEADER: usize = 1 + 4 + 8 + 1;
 
-/// Part `index` of `count` of the access unit at `seq`; every part carries the unit's `seq`
-/// and `pts_ns`.
-pub fn encode_audio_bitstream_datagram(
-    seq: u32,
-    pts_ns: u64,
-    index: u8,
-    count: u8,
-    bytes: &[u8],
-) -> Vec<u8> {
+/// `[tag][u32 seq LE][u64 pts_ns LE][u8 part][bytes]`: one part of a unit on a parted plane.
+fn encode_part(tag: u8, seq: u32, pts_ns: u64, index: u8, count: u8, bytes: &[u8]) -> Vec<u8> {
     debug_assert!(index < count && count <= 15, "part {index} of {count}");
-    Wr::tag(AUDIO_BITSTREAM_MAGIC, AUDIO_BITSTREAM_HEADER + bytes.len())
+    Wr::tag(tag, AUDIO_BITSTREAM_HEADER + bytes.len())
         .u32(seq)
         .u64(pts_ns)
         .bytes(&[(index << 4) | (count & 0x0F)])
@@ -154,11 +148,53 @@ pub fn encode_audio_bitstream_datagram(
 
 /// `(seq, pts_ns, index, count, bytes)`. `None` for a short datagram, `count == 0` or
 /// `index >= count`.
-pub fn decode_audio_bitstream_datagram(b: &[u8]) -> Option<(u32, u64, u8, u8, &[u8])> {
-    let (seq, pts_ns, rest) = decode_seq_pts(b, AUDIO_BITSTREAM_MAGIC)?;
+fn decode_part(b: &[u8], tag: u8) -> Option<(u32, u64, u8, u8, &[u8])> {
+    let (seq, pts_ns, rest) = decode_seq_pts(b, tag)?;
     let (&part, bytes) = rest.split_first()?;
     let (index, count) = (part >> 4, part & 0x0F);
     (index < count).then_some((seq, pts_ns, index, count, bytes))
+}
+
+/// Part `index` of `count` of the access unit at `seq`; every part carries the unit's `seq`
+/// and `pts_ns`.
+pub fn encode_audio_bitstream_datagram(
+    seq: u32,
+    pts_ns: u64,
+    index: u8,
+    count: u8,
+    bytes: &[u8],
+) -> Vec<u8> {
+    encode_part(AUDIO_BITSTREAM_MAGIC, seq, pts_ns, index, count, bytes)
+}
+
+/// `(seq, pts_ns, index, count, bytes)`. `None` for a short datagram, `count == 0` or
+/// `index >= count`.
+pub fn decode_audio_bitstream_datagram(b: &[u8]) -> Option<(u32, u64, u8, u8, &[u8])> {
+    decode_part(b, AUDIO_BITSTREAM_MAGIC)
+}
+
+/// A lossless PCM frame no [`crate::audio::pcm::frame_us_for`] rung fits, as parts: the
+/// [`AUDIO_BITSTREAM_MAGIC`] layout under its own tag, the bytes those of one `0xD3` payload.
+/// The parts share the frame's `seq` and `pts`, so the client joins them into the packet a
+/// `0xD3` datagram would have been; a missing part costs its frame. Sent only under
+/// [`FEATURE_PCM_PARTS`](super::v2::registry::FEATURE_PCM_PARTS).
+/// cbindgen:ignore
+pub const AUDIO_PCM_PARTS_MAGIC: u8 = 0xD5;
+
+/// Part `index` of `count` of the PCM frame at `seq`.
+pub fn encode_audio_pcm_part_datagram(
+    seq: u32,
+    pts_ns: u64,
+    index: u8,
+    count: u8,
+    bytes: &[u8],
+) -> Vec<u8> {
+    encode_part(AUDIO_PCM_PARTS_MAGIC, seq, pts_ns, index, count, bytes)
+}
+
+/// `(seq, pts_ns, index, count, bytes)`, as [`decode_audio_bitstream_datagram`].
+pub fn decode_audio_pcm_part_datagram(b: &[u8]) -> Option<(u32, u64, u8, u8, &[u8])> {
+    decode_part(b, AUDIO_PCM_PARTS_MAGIC)
 }
 
 /// Legacy rumble v1. Level-triggered — persists until superseded; the host re-sends as loss heal.
@@ -295,6 +331,9 @@ pub(super) const RICH_HID_REPORT: u8 = 0x04;
 /// returns `None` here so a pre-pen host drops it as unknown-kind. Listed so 0xCC
 /// kind bytes stay unique.
 pub(super) const RICH_PEN: u8 = 0x05;
+/// Touchpad plane ([`TouchpadFrame`](super::touchpad::TouchpadFrame)), outside
+/// [`RichInput`] like [`RICH_PEN`]: frames go to the session's virtual touchpad.
+pub(super) const RICH_TOUCHPAD_FRAME: u8 = 0x06;
 
 /// Longest raw HID report on [`RichInput::HidReport`] / [`HidOutput::HidRaw`].
 /// Valve interrupt/feature reports are 64 bytes.
@@ -325,7 +364,8 @@ pub enum RichInput {
     /// `surface`: 0 DualSense/single, 1 Steam left, 2 Steam right.
     /// `x`/`y` are signed (centred at 0), SCREEN (+x right, +y down). Device-raw
     /// quirks (Deck +y up) are the host applier's job — the wire is screen-y.
-    /// `pressure` is 0 if the surface has no force sensor.
+    /// `pressure` is the pad's raw force reading in its own report units, 0 if the surface has
+    /// no force sensor.
     TouchpadEx {
         pad: u8,
         surface: u8,
@@ -466,7 +506,7 @@ impl RichInput {
 }
 
 /// Longest [`HidOutput::Trigger`] `effect`: DualSense mode byte plus ten parameters.
-/// Encode and decode both clamp here — the only variable-length HID-output variant.
+/// Encode and decode both clamp here.
 pub const TRIGGER_EFFECT_MAX: usize = 11;
 
 const HIDOUT_LED: u8 = 0x01;
@@ -513,7 +553,8 @@ pub enum HidOutput {
         period: u16,
         count: u16,
     },
-    /// Raw report for as-is passthrough (reverse of [`RichInput::HidReport`]).
+    /// Raw report for as-is passthrough (reverse of [`RichInput::HidReport`]), or a virtual
+    /// Switch Pro Controller's `0x10` rumble report for a client that holds a Pro.
     /// `kind` is [`HID_RAW_OUTPUT`] or [`HID_RAW_FEATURE`]; `data` is the full report,
     /// id first, ≤ [`HID_REPORT_MAX`]. Triton rumble re-sends every ~40 ms against a
     /// ~50 ms hardware timeout, so a lost one heals. A feature report goes on the control
@@ -745,7 +786,7 @@ pub fn write_hdr_meta_body(m: &HdrMeta, b: &mut Vec<u8>) {
     b.extend_from_slice(&m.max_fall.to_le_bytes());
 }
 
-/// Caller guarantees `b` is at least [`HDR_META_BODY_LEN`] (both callers `get` an exact slice).
+/// Caller guarantees `b` is at least [`HDR_META_BODY_LEN`] (both callers check the length first).
 pub fn read_hdr_meta_body(b: &[u8]) -> HdrMeta {
     let u16at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
     let u32at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
@@ -794,6 +835,11 @@ pub struct HostTiming {
     /// Decode reads the 13-byte prefix and takes stages only when present — no
     /// capability bit: old client + new host reads the prefix.
     pub stages: Option<HostStages>,
+    /// Sunshine's host processing latency, µs: capture → the encoded AU taken up by the send
+    /// thread, before sealing, error correction and the paced send. `Some(0)` is a repeated
+    /// picture, which carries none, as in Sunshine. `None` from a host that predates it. Sent
+    /// only after `stages`.
+    pub ready_us: Option<u32>,
 }
 
 /// Per-stage split of [`HostTiming::host_us`], all µs from the same capture anchor.
@@ -810,12 +856,15 @@ pub struct HostStages {
 }
 
 const HOST_TIMING_LEN: usize = 1 + 8 + 4;
-/// With [`HostStages`] tail: + 3 × u32 = 25. Older hosts append 4 more bytes; decode skips them.
+/// With [`HostStages`] tail: + 3 × u32 = 25.
 const HOST_TIMING_STAGES_LEN: usize = HOST_TIMING_LEN + 12;
+/// With `ready_us`: 4 reserved zero bytes, then a u32 = 33. Older hosts put a phase hold in
+/// bytes 25..29, so the reserved slot is never read.
+const HOST_TIMING_READY_LEN: usize = HOST_TIMING_STAGES_LEN + 8;
 
-/// Extended form when `stages` is set — an older client parses the prefix and ignores the tail.
+/// Each form is a strict prefix of the next: an older client parses what it knows.
 pub fn encode_host_timing_datagram(t: &HostTiming) -> Vec<u8> {
-    let mut b = Vec::with_capacity(HOST_TIMING_STAGES_LEN);
+    let mut b = Vec::with_capacity(HOST_TIMING_READY_LEN);
     b.push(HOST_TIMING_MAGIC);
     b.extend_from_slice(&t.pts_ns.to_le_bytes());
     b.extend_from_slice(&t.host_us.to_le_bytes());
@@ -823,11 +872,15 @@ pub fn encode_host_timing_datagram(t: &HostTiming) -> Vec<u8> {
         b.extend_from_slice(&s.queue_us.to_le_bytes());
         b.extend_from_slice(&s.encode_us.to_le_bytes());
         b.extend_from_slice(&s.pace_us.to_le_bytes());
+        if let Some(r) = t.ready_us {
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(&r.to_le_bytes());
+        }
     }
     b
 }
 
-/// A 13-byte (legacy) datagram yields `stages: None`.
+/// A 13-byte (legacy) datagram yields `stages: None`; one under 33 bytes, `ready_us: None`.
 pub fn decode_host_timing_datagram(b: &[u8]) -> Option<HostTiming> {
     if b.len() < HOST_TIMING_LEN || b[0] != HOST_TIMING_MAGIC {
         return None;
@@ -837,10 +890,13 @@ pub fn decode_host_timing_datagram(b: &[u8]) -> Option<HostTiming> {
         encode_us: u32::from_le_bytes(b[17..21].try_into().unwrap()),
         pace_us: u32::from_le_bytes(b[21..25].try_into().unwrap()),
     });
+    let ready_us = (b.len() >= HOST_TIMING_READY_LEN)
+        .then(|| u32::from_le_bytes(b[29..33].try_into().unwrap()));
     Some(HostTiming {
         pts_ns: u64::from_le_bytes(b[1..9].try_into().unwrap()),
         host_us: u32::from_le_bytes(b[9..13].try_into().unwrap()),
         stages,
+        ready_us,
     })
 }
 
@@ -990,6 +1046,7 @@ mod tests {
             pts_ns: 1_751_500_000_123_456_789, // CLOCK_REALTIME-scale capture stamp
             host_us: 4_321,
             stages: None,
+            ready_us: None,
         };
         let d = encode_host_timing_datagram(&t);
         assert_eq!(d[0], HOST_TIMING_MAGIC);
@@ -1032,6 +1089,26 @@ mod tests {
         let mut old = ds.clone();
         old.extend_from_slice(&(-2_750_000i32).to_le_bytes());
         assert_eq!(decode_host_timing_datagram(&old), Some(ts));
+
+        // `ready_us` rides behind a reserved zero slot; anything shorter reads as the stages form.
+        let tr = HostTiming {
+            ready_us: Some(3_900),
+            ..ts
+        };
+        let dr = encode_host_timing_datagram(&tr);
+        assert_eq!(dr.len(), 33);
+        assert_eq!(&dr[..25], &ds[..], "stages form is a strict prefix");
+        assert_eq!(&dr[25..29], &[0; 4], "the old phase slot stays zero");
+        assert_eq!(decode_host_timing_datagram(&dr), Some(tr));
+        for n in 25..dr.len() {
+            assert_eq!(decode_host_timing_datagram(&dr[..n]), Some(ts), "{n} B");
+        }
+        // Unencodable without stages: the prefix cannot place it.
+        let bare = HostTiming {
+            ready_us: Some(1),
+            ..t
+        };
+        assert_eq!(encode_host_timing_datagram(&bare).len(), 13);
     }
 
     /// `[tag][u32 seq][u64 pts][payload]`, written out for the three planes that share it.
@@ -1161,6 +1238,27 @@ mod tests {
         wrong[0] = AUDIO_PCM_MAGIC;
         assert!(decode_audio_bitstream_datagram(&wrong).is_none());
         assert!(decode_audio_pcm_datagram(&d).is_none());
+    }
+
+    /// A PCM part is the `0xD4` layout under `0xD5`, and neither tag reads as the other.
+    #[test]
+    fn audio_pcm_part_datagram_roundtrip() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let d = encode_audio_pcm_part_datagram(0x0102_0304, 0x1122_3344_5566_7788, 2, 3, &[0xaa]);
+        assert_eq!(hex(&d), "d504030201887766554433221123aa");
+        assert_eq!(
+            d.len(),
+            crate::audio::pcm::PCM_PART_HEADER_LEN + 1,
+            "the header pcm sizes parts from"
+        );
+        assert_eq!(
+            decode_audio_pcm_part_datagram(&d),
+            Some((0x0102_0304, 0x1122_3344_5566_7788, 2, 3, &[0xaa][..]))
+        );
+        assert!(decode_audio_bitstream_datagram(&d).is_none());
+        assert!(decode_audio_pcm_datagram(&d).is_none());
+        let bitstream = encode_audio_bitstream_datagram(1, 2, 0, 1, &[0xaa]);
+        assert!(decode_audio_pcm_part_datagram(&bitstream).is_none());
     }
 
     /// Ladder pick must fit the budget it was sized for — keeps this plane off any fragmentation path.

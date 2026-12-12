@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import androidx.annotation.StringRes
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -16,6 +17,7 @@ import androidx.core.graphics.drawable.IconCompat
 import io.unom.punktfunk.R as AppR
 import io.unom.punktfunk.console.fetchArt
 import io.unom.punktfunk.kit.R
+import io.unom.punktfunk.kit.library.GameEntry
 import io.unom.punktfunk.kit.link.DeepLinkResult
 import io.unom.punktfunk.kit.link.DeepLinks
 import io.unom.punktfunk.kit.link.LinkError
@@ -49,7 +51,7 @@ internal fun putLinkOnClipboard(context: Context, url: String): Boolean {
 @StringRes
 internal fun linkCopyMessage(copied: Boolean): Int? = when {
     copied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> null
-    copied -> R.string.link_copied
+    copied -> R.string.hostcard_link_copied
     else -> R.string.link_copy_failed
 }
 
@@ -96,7 +98,7 @@ internal fun pinTitleShortcut(
 ): String? {
     val bytes = identity?.let { me ->
         runCatching {
-            fetchArt(posters, posterHttp(context, me, host.address, host.fpHex, host.port), offline = false)
+            fetchArt(posters, posterHttp(context, me, host.address, host.pins, host.port), offline = false)
         }.getOrNull()
     }
     val art = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
@@ -118,7 +120,10 @@ private fun squareIcon(art: Bitmap): Bitmap {
     return Bitmap.createScaledBitmap(square, 256, 256, true)
 }
 
-/** Any other type makes the file picker append its own extension to `.punktfunk`. */
+/**
+ * The local storage provider (AOSP main) appends a type's registered extension after
+ * `.punktfunk` (text/plain → `.txt`); octet-stream gets none.
+ */
 internal const val LAUNCHER_FILE_MIME = "application/octet-stream"
 
 /** `Halo: Reach` → `Halo Reach.punktfunk`: a name every SD-card file system takes. */
@@ -135,6 +140,46 @@ internal fun writeLauncherFile(context: Context, uri: Uri, url: String): Boolean
     val out = context.contentResolver.openOutputStream(uri, "wt") ?: error("no output stream")
     out.use { it.write("$url\n".toByteArray()) }
 }.isSuccess
+
+/**
+ * A launcher file for each title of [host]'s shelf: (file name, link), named and linked as the
+ * title's own Save launcher file does. A name already taken, in any case (SD cards ignore it),
+ * gets " (2)", so no title overwrites another.
+ */
+internal fun launcherFiles(host: KnownHost, games: List<GameEntry>, preset: String?): List<Pair<String, String>> {
+    val taken = HashMap<String, Int>()
+    return games.filterNot { it.isDesktop }.map { game ->
+        val name = launcherFileName(game.title)
+        val n = taken.merge(name.lowercase(), 1, Int::plus)!!
+        val unique = if (n == 1) name else "${name.removeSuffix(".punktfunk")} ($n).punktfunk"
+        unique to DeepLinks.forHost(host, launch = game.id, preset = preset).toUrl()
+    }
+}
+
+/**
+ * Write [files] (name, link) into the folder [tree] the user picked, replacing a file of the
+ * same name. Blocking. Returns how many were written.
+ */
+internal fun writeLauncherFiles(context: Context, tree: Uri, files: List<Pair<String, String>>): Int {
+    val resolver = context.contentResolver
+    val root = DocumentsContract.getTreeDocumentId(tree)
+    val dir = DocumentsContract.buildDocumentUriUsingTree(tree, root)
+    val existing = HashMap<String, Uri>()
+    val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+    runCatching {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, root)
+        resolver.query(children, columns, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                existing[c.getString(1).lowercase()] = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+            }
+        }
+    }
+    return files.count { (name, url) ->
+        val uri = existing[name.lowercase()]
+            ?: runCatching { DocumentsContract.createDocument(resolver, dir, LAUNCHER_FILE_MIME, name) }.getOrNull()
+        uri != null && writeLauncherFile(context, uri, url)
+    }
+}
 
 /**
  * The link inside a launcher file a frontend hands over as `content://`, or null when it holds

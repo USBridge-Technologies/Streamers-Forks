@@ -6,8 +6,8 @@
 use crate::*;
 
 /// Compositor the host resolved (`PUNKTFUNK_COMPOSITOR_*`; Welcome echo of
-/// [`punktfunk_connect_ex`]). `AUTO` = a host that didn't say. Gamescope PipeWire
-/// capture carries no cursor — default to a client-side cursor there.
+/// [`punktfunk_connect_ex`]). `AUTO` = a host that didn't say. Stock gamescope's
+/// PipeWire node carries no cursor, so the host composites one in.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `compositor` is writable (NULL is skipped).
@@ -82,6 +82,7 @@ pub unsafe extern "C" fn punktfunk_connection_request_mode(
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
         }))
     })
 }
@@ -108,9 +109,105 @@ pub unsafe extern "C" fn punktfunk_connection_request_mode_view(
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
         };
         let view = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
         status_of(c.inner.request_mode_view(mode, view))
+    })
+}
+
+/// A mode switch at an exact rate: `refresh_mhz` is the rate in millihertz, `59940` for
+/// 59.94 Hz, and the whole rate is its rounding. `keep_view` leaves the host's view in place
+/// as [`punktfunk_connection_request_mode`] does, and the view arguments are not read; without
+/// it they are [`punktfunk_connection_request_mode_view`]'s. A host that takes no fraction
+/// switches to the whole rate; [`punktfunk_connection_refresh_mhz`] reads which.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_request_mode_exact(
+    c: *const PunktfunkConnection,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    keep_view: bool,
+    view_width: u32,
+    view_height: u32,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        let mode = punktfunk_core::config::Mode::exact(width, height, refresh_mhz);
+        if keep_view {
+            return status_of(c.inner.request_mode(mode));
+        }
+        let view = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
+        status_of(c.inner.request_mode_view(mode, view))
+    })
+}
+
+/// [`punktfunk_connection_request_mode_exact`] for a picture that changed size on the glass,
+/// as a resized window or one moved to another screen does. `width_mm` and `height_mm` are
+/// the size the picture has at this mode, in millimetres, measured as
+/// `PunktfunkConnectOpts.display_width_mm` is: the host scales its desktop for that size. `0`
+/// on either is glass of no known size, and the host forgets the size it holds. Another mode
+/// on the same glass keeps its size: [`punktfunk_connection_request_mode_exact`] asks for that.
+/// The host keeps the monitor size it holds: a caller that states one asks through
+/// [`punktfunk_connection_request_mode_on_monitor`].
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_request_mode_sized(
+    c: *const PunktfunkConnection,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    keep_view: bool,
+    view_width: u32,
+    view_height: u32,
+    width_mm: u16,
+    height_mm: u16,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        let mode = punktfunk_core::config::Mode::exact(width, height, refresh_mhz);
+        let shown = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
+        let view = (!keep_view).then(|| shown.unwrap_or((width, height)));
+        let size = punktfunk_core::quic::DisplaySize::changed(Some((width_mm, height_mm)));
+        status_of(c.inner.request_mode_sized(mode, view, size))
+    })
+}
+
+/// [`punktfunk_connection_request_mode_sized`] that also states the monitor the picture is
+/// now on: `monitor_width_mm` and `monitor_height_mm` are that whole monitor's size, measured
+/// as `PunktfunkConnectOpts.monitor_width_mm` is. `0` on either is a monitor of no known size,
+/// and the host forgets the one it holds.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_request_mode_on_monitor(
+    c: *const PunktfunkConnection,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    keep_view: bool,
+    view_width: u32,
+    view_height: u32,
+    width_mm: u16,
+    height_mm: u16,
+    monitor_width_mm: u16,
+    monitor_height_mm: u16,
+) -> PunktfunkStatus {
+    use punktfunk_core::quic::DisplaySize;
+    with_conn!(c => {
+        let mode = punktfunk_core::config::Mode::exact(width, height, refresh_mhz);
+        let shown = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
+        let view = (!keep_view).then(|| shown.unwrap_or((width, height)));
+        let size = DisplaySize::changed(Some((width_mm, height_mm)));
+        let monitor = DisplaySize::changed(Some((monitor_width_mm, monitor_height_mm)));
+        status_of(c.inner.request_mode_on_monitor(mode, view, size, monitor))
     })
 }
 
@@ -294,6 +391,24 @@ pub unsafe extern "C" fn punktfunk_connection_recovery_reset(
     })
 }
 
+/// Whether an intra-refresh wave heals the decoder in use; `true` until told otherwise.
+/// `false` for a decoder the embedder keeps a wave's pictures off: the host then answers a
+/// loss it cannot anchor with a keyframe. Say it for each decoder opened.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_set_wave_heals(
+    c: *const PunktfunkConnection,
+    heals: bool,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        c.inner.set_wave_heals(heals);
+        PunktfunkStatus::Ok
+    })
+}
+
 /// Unrecoverable reassembler drops. For a client that reports through
 /// `punktfunk_connection_recovery_*` the core watches it: a climb past a gap's credit
 /// freezes and asks for a keyframe. Writes 0 on NULL.
@@ -331,7 +446,8 @@ pub struct PunktfunkHudFacts {
     pub struct_size: u32,
     /// The displayed stamps are true on-glass instants.
     pub on_glass: bool,
-    /// Take the measured OS present floor off end-to-end and display (iOS, tvOS).
+    /// Take the measured OS present floor off the Advanced end-to-end and display too (the
+    /// Apple clients set it on every OS but macOS). Standard always leaves it out.
     pub shave_os_floor: bool,
     /// Decoded audio queued ahead of the speaker, ms, for an embedder that plays audio itself.
     /// `0` keeps the core's reading.
@@ -449,8 +565,30 @@ pub unsafe extern "C" fn punktfunk_connection_hud_displayed(
     })
 }
 
+/// Stats overlay: Moonlight's frame queue delay and rendering time for one shown frame, client
+/// `CLOCK_REALTIME`: the decoder returned at `returned_ns`, rendering started at `started_ns` and
+/// the present call returned at `presented_ns`. Standard reads these as its display time.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_hud_rendered(
+    c: *const PunktfunkConnection,
+    returned_ns: u64,
+    started_ns: u64,
+    presented_ns: u64,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        c.inner
+            .hud()
+            .note_moonlight_render(returned_ns, started_ns, presented_ns);
+        PunktfunkStatus::Ok
+    })
+}
+
 /// Stats overlay: one sample of the OS present pipeline's depth, ns: how far ahead of glass the
-/// compositor takes a frame. Shaved off the shown figures when the facts ask for it.
+/// compositor takes a frame. Standard leaves it out of display; Advanced too when the facts ask.
 ///
 /// # Safety
 /// `c` is a valid connection handle.
@@ -701,9 +839,9 @@ pub struct PunktfunkHealthReport {
 }
 
 /// Run the network check over this connection and write its report into `*out`. Blocking
-/// for ten to twenty seconds — call it off the main thread. The connection should have been
-/// dialled for probes only (`delivery_flags` `2`). Errors: `Unsupported` when the host
-/// declined, `Timeout` when a round never reported.
+/// for several seconds, longer on a lossy link — call it off the main thread. The connection
+/// should have been dialled for probes only (`delivery_flags` `2`). Errors: `Unsupported`
+/// when the host declined, `Timeout` when a round never reported.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `out` is writable for one `PunktfunkHealthReport`

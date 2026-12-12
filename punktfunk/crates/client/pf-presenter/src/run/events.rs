@@ -7,13 +7,18 @@ use pf_client_core::shortcuts::Out;
 use sdl3::keyboard::{Scancode, TextInputOptions, TextInputType};
 
 impl Shell {
-    /// One SDL event: the console's verdict, then [`route`] picks who takes it, and this
-    /// performs. `Break` ends the session.
+    /// One SDL event: a held typed key goes out unless this is its text, a drag past its
+    /// window's edge lands on the window under it, the console gives its verdict, then
+    /// [`route`] picks who takes it, and this performs. `Break` ends the session.
     pub(super) fn on_event(
         &mut self,
         stream: &mut Option<StreamState>,
         event: Event,
     ) -> Result<ControlFlow<Outcome>> {
+        if !matches!(event, Event::TextInput { .. }) {
+            self.send_typed_key(stream);
+        }
+        let event = self.across_windows(stream, event);
         let screen = event
             .get_window_id()
             .and_then(|id| stream.as_ref()?.screens.screen_of(id));
@@ -111,10 +116,12 @@ impl Shell {
         }
     }
 
-    /// The stream's keys, buttons, motion and SDL wheel. Windows never auto-repeats injected
-    /// input, so a held key needs its repeats. A left click on a released stream engages
-    /// capture and is not forwarded; other buttons stay with the desktop (a side button
-    /// starts a desktop gesture). `engage` refuses without pointer or keyboard access.
+    /// The stream's keys, text, buttons, motion and SDL wheel. Windows never auto-repeats
+    /// injected input, so a held key needs its repeats. While SDL text input is on toward a
+    /// text host, a key press waits for the text SDL queues behind it: a soft keyboard's keys
+    /// are the client's layout, which the host's need not match. A left click on a released
+    /// stream engages capture and is not forwarded; other buttons stay with the desktop.
+    /// `engage` refuses without pointer or keyboard access.
     fn on_capture_event(&mut self, stream: &mut Option<StreamState>, event: Event) {
         if let Event::MouseMotion {
             which,
@@ -132,6 +139,17 @@ impl Shell {
             return;
         };
         match event {
+            Event::KeyDown {
+                scancode: Some(sc),
+                repeat,
+                ..
+            } if self.text_input_on.is_some() && cap.takes_text() => {
+                self.typed_key = Some((sc, repeat));
+            }
+            Event::TextInput { text, .. } => {
+                self.typed_key = None;
+                cap.on_text(&text);
+            }
             Event::KeyDown {
                 scancode: Some(sc),
                 repeat: true,
@@ -157,6 +175,20 @@ impl Shell {
             Event::MouseButtonUp { mouse_btn, .. } => cap.on_button_up(mouse_btn),
             Event::MouseWheel { x, y, .. } => cap.on_wheel(x, y),
             _ => {}
+        }
+    }
+
+    /// The held typed key no text followed: it goes as the key after all.
+    pub(super) fn send_typed_key(&mut self, stream: &mut Option<StreamState>) {
+        let Some((sc, repeat)) = self.typed_key.take() else {
+            return;
+        };
+        if let Some(cap) = capture_mut(stream) {
+            if repeat {
+                cap.on_key_repeat(sc);
+            } else {
+                cap.on_key_down(sc);
+            }
         }
     }
 
@@ -261,7 +293,8 @@ impl Shell {
                     self.overlay_frame.as_ref(),
                 )?;
                 // Match-window: restamp the debounce. The request fires once
-                // ~400 ms pass with no further size events, never per drag-frame.
+                // `resize_decision`'s DEBOUNCE passes with no further size events,
+                // never per drag-frame.
                 if self.opts.match_window {
                     if let Some(st) = stream.as_mut() {
                         st.resize_pending = Some(Instant::now());
@@ -432,6 +465,14 @@ impl Shell {
                 timestamp,
                 ..
             } => (FingerPhase::Up, touch_id, finger_id, x, y, timestamp),
+            Event::FingerCanceled {
+                touch_id,
+                finger_id,
+                x,
+                y,
+                timestamp,
+                ..
+            } => (FingerPhase::Cancel, touch_id, finger_id, x, y, timestamp),
             _ => return,
         };
         self.on_finger(stream, phase, touch_id, finger_id, x, y, timestamp);
@@ -497,22 +538,22 @@ impl Shell {
 
 impl Shell {
     /// Whether window focus, Gaming Mode's overlay or a released capture wants the pads
-    /// masked. The ring is the mask's third owner; [`Shell::pad_owner_tick`] joins them.
+    /// masked. The ring is another owner; [`Shell::pad_owner_tick`] joins them.
     pub(super) fn ui_wants_mask(&self, stream: &Option<StreamState>) -> bool {
         // Who owns the pad: capture, window focus, and Gaming Mode's overlay signal.
-        // Edge-triggered so an open QAM does not re-flush the pads every iteration.
+        // `pad_owner_tick` applies the mask on a change only, so an open QAM does not
+        // re-flush the pads every iteration.
         #[cfg(target_os = "linux")]
         let overlay_now = self.overlay_focus.as_ref().is_some_and(|of| of.is_open());
         #[cfg(not(target_os = "linux"))]
         let overlay_now = false;
-        // Remembered, not applied: the ring is a third owner of this same mask and is only
-        // known further down. Applying here too gave one boolean two latches, and whichever
-        // fell last unmasked the pads while the other still wanted them masked.
-        let capture_active = stream
+        // Not applied here: the ring is another owner of this mask, known only in
+        // `pad_owner_tick`, which applies the union once.
+        let capture = stream
             .as_ref()
             .and_then(|st| st.capture.as_ref())
-            .map(Capture::captured);
-        ui_wants_pad_mask(self.focus_lost, overlay_now, capture_active)
+            .map(|cap| (cap.can_capture(), cap.captured()));
+        crate::route::pad_mask(self.focus_lost, overlay_now, capture)
     }
 
     /// Drain forwarded cursor shape/state and drive the local OS cursor — only
@@ -613,10 +654,10 @@ impl Shell {
         self.mouse.warp_mouse_in_window(&self.window, wx, wy);
     }
 
-    /// SDL text input tracks overlay editing and the ring's Keyboard slot (IME / Steam
-    /// OSK), edge-wise. A password field starts it as a hidden password, so an IME neither
-    /// shows nor learns it ([`text_input_want`]). The IME's candidate window follows the
-    /// overlay's field, set only when it moved.
+    /// SDL text input tracks overlay editing, the ring's Keyboard slot (IME / Steam OSK) and
+    /// Steam's keyboard opened from Steam, edge-wise. A password field starts it as a hidden
+    /// password, so an IME neither shows nor learns it ([`text_input_want`]). The IME's
+    /// candidate window follows the overlay's field, set only when it moved.
     pub(super) fn text_input_tick(&mut self) {
         let overlay = self.overlay.as_ref();
         let ti = self.sdl_video.text_input();
@@ -631,9 +672,17 @@ impl Shell {
                 ti.set_rect(&self.window, area.0, area.1);
             }
         }
+        #[cfg(target_os = "linux")]
+        let following = self
+            .overlay_focus
+            .as_ref()
+            .is_some_and(|of| of.steam_keyboard());
+        #[cfg(not(target_os = "linux"))]
+        let following = false;
         let want = text_input_want(
             self.ring_keyboard,
             overlay.is_some_and(|o| o.text_input_active()),
+            following,
             overlay.is_some_and(|o| o.text_input_secure()),
             steam_keyboard,
         );
@@ -645,8 +694,8 @@ impl Shell {
         }
         self.text_input_on = want;
         match want {
-            Some(false) => ti.start(&self.window),
-            Some(true) => {
+            Some(TextWant::Asked(false)) => ti.start(&self.window),
+            Some(TextWant::Asked(true)) => {
                 let hidden = TextInputOptions {
                     input_type: Some(TextInputType::PasswordHidden),
                     autocorrect: Some(false),
@@ -658,17 +707,34 @@ impl Shell {
                     tracing::warn!(error = %e, "password text input did not start");
                 }
             }
+            // SDL would ask Steam for another keyboard: start with its screen keyboard off.
+            Some(TextWant::Following) => {
+                sdl3::hint::set(SCREEN_KEYBOARD, "0");
+                ti.start(&self.window);
+                // SAFETY: a NUL-terminated name SDL reads during the call and does not keep.
+                unsafe { sdl3::sys::hints::SDL_ResetHint(SCREEN_KEYBOARD_C.as_ptr()) };
+            }
             None => {}
         }
     }
 
-    /// Who owns the pads: what their shortcuts fire, the ring, the mask. `want_mask_ui` is
-    /// [`Shell::ui_wants_mask`] from before the pump tick.
+    /// Who owns the pads: what their shortcuts fire, the ring, the mask, and a title playing
+    /// here, which takes them from the console. `want_mask_ui` is [`Shell::ui_wants_mask`]
+    /// from before the pump tick.
     pub(super) fn pad_owner_tick(&mut self, stream: &mut Option<StreamState>, want_mask_ui: bool) {
         // The worker reads the pads' shortcuts before the mask: the exit chord still works
         // with input released or the ring up.
         while let Ok((pad, action, phase)) = self.shortcut_rx.try_recv() {
             self.fire_action(stream, Some(pad), &action, phase);
+        }
+        // A pad the console holds open is shared with the game, and a second writer fights it
+        // for rumble and lights: closed while the title plays here.
+        let let_go = self.browse
+            && stream.is_none()
+            && self.overlay.as_ref().is_some_and(|o| o.playing_here());
+        if let_go != self.let_go {
+            self.let_go = let_go;
+            self.gamepad.set_menu_mode(!let_go);
         }
         // While the ring is up, or the console holds a launch over the live stream, the
         // pad belongs to the overlay: masked off the wire, polled into menu events. The
@@ -717,17 +783,35 @@ impl Shell {
     }
 }
 
-/// SDL text input as it should stand: `Some(secure)` on, `None` off. The ring's Keyboard slot
-/// types to the host and is never a password. SDL hands a field to Steam's keyboard with no
-/// password mode, so a password starts none there and the console's tray types it.
+/// Why SDL text input is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextWant {
+    /// The console's field or the ring's Keyboard slot asked; `true` for a password.
+    Asked(bool),
+    /// Steam's keyboard is up, opened from Steam: SDL follows it and opens none.
+    Following,
+}
+
+/// SDL's screen keyboard hint, which [`Shell::text_input_tick`] turns off for one start.
+const SCREEN_KEYBOARD: &str = "SDL_ENABLE_SCREEN_KEYBOARD";
+const SCREEN_KEYBOARD_C: &std::ffi::CStr = c"SDL_ENABLE_SCREEN_KEYBOARD";
+
+/// SDL text input as it should stand, `None` off. The ring's Keyboard slot types to the host
+/// and is never a password. SDL hands a field to Steam's keyboard with no password mode, so a
+/// password asks for none there and the console's tray types it.
 fn text_input_want(
     ring: bool,
     editing: bool,
+    following: bool,
     secure: bool,
     steam: impl FnOnce() -> bool,
-) -> Option<bool> {
+) -> Option<TextWant> {
     let secure = secure && !ring;
-    ((ring || editing) && !(secure && steam())).then_some(secure)
+    if (ring || editing) && !(secure && steam()) {
+        Some(TextWant::Asked(secure))
+    } else {
+        following.then_some(TextWant::Following)
+    }
 }
 
 /// The overlay's text area, swapchain pixels, in window coordinates: what SDL places the
@@ -752,7 +836,7 @@ fn area_in_window(
 }
 
 /// SDL opens Steam's keyboard for text input: Steam sets this for a game it starts in Big
-/// Picture or Game Mode.
+/// Picture or Game Mode (SDL 3.4).
 fn steam_keyboard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -788,19 +872,13 @@ fn kind_of(event: &Event, chord: bool) -> Kind {
         Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. } => Kind::Button,
         Event::MouseMotion { .. } => Kind::Motion,
         Event::MouseWheel { .. } => Kind::Wheel,
-        Event::FingerDown { .. } | Event::FingerMotion { .. } | Event::FingerUp { .. } => {
-            Kind::Finger
-        }
+        Event::TextInput { .. } => Kind::Text,
+        Event::FingerDown { .. }
+        | Event::FingerMotion { .. }
+        | Event::FingerUp { .. }
+        | Event::FingerCanceled { .. } => Kind::Finger,
         _ => Kind::Other,
     }
-}
-
-pub(super) fn ui_wants_pad_mask(
-    focus_lost: bool,
-    overlay_open: bool,
-    capture_active: Option<bool>,
-) -> bool {
-    focus_lost || overlay_open || capture_active == Some(false)
 }
 
 /// One SDL mouse/touch event as the overlay wants it: swapchain pixels. `None` for
@@ -810,9 +888,9 @@ pub(super) fn ui_wants_pad_mask(
 /// window-normalized (0..1). Mixing them puts every click off by the display scale.
 /// Only DIRECT touch devices; an indirect trackpad already drives the mouse.
 pub(super) fn overlay_pointer(event: &Event, window: &sdl3::video::Window) -> Option<PointerInput> {
-    // SDL's mouse id on mouse events synthesized from a touch (`SDL_TOUCH_MOUSEID`,
-    // not re-exported by the sdl3 crate). The finger arms already forward the real
-    // touch; the synthesized twin would land every tap twice.
+    // SDL's mouse id on mouse events synthesized from a touch (`SDL_TOUCH_MOUSEID`, all
+    // bits set; the sdl3 events carry `which` as a bare `u32`). The finger arms already
+    // forward the real touch; the synthesized twin would land every tap twice.
     const TOUCH_MOUSEID: u32 = u32::MAX;
     let (pw, ph) = window.size_in_pixels();
     let (lw, lh) = window.size();
@@ -979,10 +1057,10 @@ pub(super) fn pointer_in_window(window: &sdl3::video::Window) -> (f32, f32) {
 }
 
 /// Route one SDL touchscreen finger into the session's [`Capture`]. SDL delivers
-/// window-normalized `x`/`y` (0..1); the dispatcher hands physical window pixels
-/// (trackpad ballistics) and the frame position under `fit` (pointer + passthrough).
-/// Down/Move before the first decoded frame are dropped; an Up always dispatches so
-/// a lift can release a held contact.
+/// window-normalized `x`/`y` (0..1) and a nanosecond `timestamp`; the dispatcher adds
+/// the view's size and the frame position under `fit` (pointer + passthrough).
+/// Down/Move before the first decoded frame are dropped; a lift or cancel always
+/// dispatches so it can release a held contact.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_finger(
     phase: FingerPhase,
@@ -998,10 +1076,9 @@ pub(super) fn dispatch_finger(
         return Vec::new();
     };
     let (pw, ph) = window.size_in_pixels();
-    let (wx, wy) = (x * pw as f32, y * ph as f32);
     let abs = match st.last_video {
         Some(video) => finger_to_frame(fit, (pw, ph), video, x, y),
-        None if phase == FingerPhase::Up => Abs {
+        None if matches!(phase, FingerPhase::Up | FingerPhase::Cancel) => Abs {
             x: 0,
             y: 0,
             w: 0,
@@ -1012,16 +1089,8 @@ pub(super) fn dispatch_finger(
     let Some(cap) = st.capture.as_mut() else {
         return Vec::new();
     };
-    // `wx`/`wy` are physical px; the gesture engine prices scroll in DIP.
-    cap.set_touch_density(window.display_scale());
-    cap.dispatch_finger(
-        phase,
-        finger_id,
-        wx,
-        wy,
-        abs,
-        timestamp as f64 / 1_000_000.0,
-    )
+    cap.set_touch_view((pw, ph), window.display_scale());
+    cap.dispatch_finger(phase, finger_id, x, y, abs, timestamp)
 }
 
 /// Three-finger tap bumps the stats tier; a two-finger twist turns the quick-action ring.
@@ -1054,7 +1123,7 @@ pub(super) fn on_touch_act(
 }
 
 /// A touchscreen finger while the ring is up goes to the ring as a pointer, not the
-/// gesture engine. Returns true when the ring took it.
+/// gesture engine. Returns true when the ring took it; a cancel is the engine's alone.
 pub(super) fn ring_finger(
     overlay: &mut Option<Box<dyn Overlay>>,
     window: &sdl3::video::Window,
@@ -1068,6 +1137,7 @@ pub(super) fn ring_finger(
     let (pw, ph) = window.size_in_pixels();
     let (x, y) = (x * pw as f32, y * ph as f32);
     let input = match phase {
+        FingerPhase::Cancel => return false,
         FingerPhase::Down => PointerInput::Down {
             x,
             y,
@@ -1128,8 +1198,8 @@ pub(super) fn content_to_window(
 }
 
 /// The scale the backend applies to a custom cursor surface on its own. Wayland applies the
-/// display scale: SDL hands the compositor the bitmap's pixel size as a surface-local viewport
-/// destination. X11 and Windows show the surface at 1:1 physical pixels.
+/// display scale: SDL 3.4 hands the compositor the bitmap's pixel size as a surface-local
+/// viewport destination. X11 and Windows show the surface at 1:1 physical pixels.
 ///
 /// `SDL_GetWindowDisplayScale` returns `0.0` when it cannot resolve the display; dividing by 0
 /// would blow the cursor up to nothing usable.
@@ -1157,15 +1227,6 @@ mod tests {
         assert!(!is_warp_device(b"xwayland-relative-pointer:13"));
         assert!(!is_warp_device(b"xwayland-pointer-gestures:13"));
         assert!(!is_warp_device(b"Logitech USB Receiver"));
-    }
-
-    #[test]
-    fn released_capture_masks_pads_until_capture_returns() {
-        assert!(ui_wants_pad_mask(false, false, Some(false)));
-        assert!(!ui_wants_pad_mask(false, false, Some(true)));
-        assert!(!ui_wants_pad_mask(false, false, None));
-        assert!(ui_wants_pad_mask(true, false, Some(true)));
-        assert!(ui_wants_pad_mask(false, true, Some(true)));
     }
 
     #[test]
@@ -1236,16 +1297,39 @@ mod tests {
     }
 
     /// A password field starts hidden text input, and none where Steam's keyboard would show
-    /// it. The ring's slot stays plain text.
+    /// it. The ring's slot stays plain text. A keyboard Steam opened itself is followed.
     #[test]
     fn a_password_starts_hidden_text_input_or_none_under_steam() {
+        use TextWant::{Asked, Following};
         let steam = || true;
         let elsewhere = || false;
-        assert_eq!(text_input_want(false, false, false, steam), None);
-        assert_eq!(text_input_want(false, true, false, steam), Some(false));
-        assert_eq!(text_input_want(false, true, true, elsewhere), Some(true));
-        assert_eq!(text_input_want(false, true, true, steam), None);
-        assert_eq!(text_input_want(true, false, true, steam), Some(false));
+        assert_eq!(text_input_want(false, false, false, false, steam), None);
+        assert_eq!(
+            text_input_want(false, true, false, false, steam),
+            Some(Asked(false))
+        );
+        assert_eq!(
+            text_input_want(false, true, false, true, elsewhere),
+            Some(Asked(true))
+        );
+        assert_eq!(text_input_want(false, true, false, true, steam), None);
+        assert_eq!(
+            text_input_want(true, false, false, true, steam),
+            Some(Asked(false))
+        );
+        // Steam's keyboard opened from Steam: followed, unless something asked first.
+        assert_eq!(
+            text_input_want(false, false, true, false, steam),
+            Some(Following)
+        );
+        assert_eq!(
+            text_input_want(true, false, true, false, steam),
+            Some(Asked(false))
+        );
+        assert_eq!(
+            text_input_want(false, true, true, true, steam),
+            Some(Following)
+        );
     }
 
     /// At 200 % a field drawn in swapchain pixels lands at half those numbers in window units.

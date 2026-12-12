@@ -4,6 +4,7 @@ import {
 	type ReactNode,
 	useContext,
 	useMemo,
+	useRef,
 	useState,
 } from "react";
 import { Button } from "@/components/ui/button";
@@ -23,16 +24,15 @@ import { m } from "@/paraglide/messages";
 /**
  * `window.confirm` / `window.prompt`, replaced by the console's own Dialog.
  *
- * WHY A PROVIDER AND NOT A COMPONENT PER SITE. The native calls this replaces are *expressions* —
- * `if (!confirm(…)) return;` — sixteen of them, threaded through mutation handlers and one router
- * navigation guard. Rewriting each into "hold the pending action in state, render a dialog, run the
- * action from its onConfirm" would have put a piece of dialog machinery in every section file and
- * turned each linear handler inside out. Handing back a PROMISE keeps the call sites the shape they
- * already are:
+ * A PROVIDER AND NOT A COMPONENT PER SITE. The native calls this replaces are *expressions* —
+ * `if (!confirm(…)) return;` — threaded through mutation handlers and a router navigation guard.
+ * "Hold the pending action in state, render a dialog, run the action from its onConfirm" would put
+ * a piece of dialog machinery in every section file and turn each linear handler inside out.
+ * Handing back a PROMISE keeps the call sites the shape they are:
  *
  *     if (!(await confirm({ title: … }))) return;
  *
- * which is also why the navigation guard could come along: TanStack's `shouldBlockFn` accepts
+ * which is also why a navigation guard can use it: TanStack's `shouldBlockFn` accepts
  * `Promise<boolean>`. The one native prompt that necessarily stays is `beforeunload` — a reload or
  * a tab close is the browser's dialog to draw, not ours.
  */
@@ -118,7 +118,11 @@ export const DialogsProvider: FC<{ children: ReactNode }> = ({ children }) => {
 	};
 
 	const cancelled = () => close(pending?.kind === "prompt" ? null : false);
-	const options = pending?.options;
+	// The last request stays rendered after it settles, so the dialog can play its exit.
+	const last = useRef(pending);
+	if (pending) last.current = pending;
+	const shown = pending ?? last.current;
+	const options = shown?.options;
 
 	return (
 		<DialogsContext.Provider value={api}>
@@ -129,7 +133,7 @@ export const DialogsProvider: FC<{ children: ReactNode }> = ({ children }) => {
 					if (!open) cancelled();
 				}}
 			>
-				{pending && options && (
+				{shown && options && (
 					<DialogContent className="max-w-md">
 						<DialogHeader>
 							<DialogTitle>{options.title}</DialogTitle>
@@ -144,9 +148,9 @@ export const DialogsProvider: FC<{ children: ReactNode }> = ({ children }) => {
 							)}
 						</DialogHeader>
 
-						{pending.kind === "prompt" && (
+						{shown.kind === "prompt" && (
 							<div className="space-y-2">
-								<Label htmlFor="dialog-prompt">{pending.options.label}</Label>
+								<Label htmlFor="dialog-prompt">{shown.options.label}</Label>
 								<Input
 									id="dialog-prompt"
 									// Autofocus is right here and nowhere else: a modal text prompt exists
@@ -154,7 +158,7 @@ export const DialogsProvider: FC<{ children: ReactNode }> = ({ children }) => {
 									autoFocus
 									autoComplete="off"
 									value={draft}
-									placeholder={pending.options.placeholder}
+									placeholder={shown.options.placeholder}
 									onChange={(e) => setDraft(e.target.value)}
 									onKeyDown={(e) => {
 										// Enter submits — the reflex `prompt()` trained everyone into.
@@ -173,14 +177,14 @@ export const DialogsProvider: FC<{ children: ReactNode }> = ({ children }) => {
 							</Button>
 							<Button
 								variant={
-									pending.kind === "confirm" && pending.options.destructive
+									shown.kind === "confirm" && shown.options.destructive
 										? "destructive"
 										: "default"
 								}
-								onClick={() => close(pending.kind === "prompt" ? draft : true)}
+								onClick={() => close(shown.kind === "prompt" ? draft : true)}
 							>
 								{options.confirmLabel ??
-									(pending.kind === "prompt"
+									(shown.kind === "prompt"
 										? m.common_save()
 										: m.common_confirm())}
 							</Button>

@@ -1,7 +1,8 @@
 //! Blocking data-plane pump: poll the session, run Adaptive-FEC / ABR /
 //! jump-to-live / standing-latency, and hand frames to the embedder.
 //!
-//! Dedicated user-interactive thread. Newest-frame drop on embedder lag.
+//! Dedicated user-interactive thread. A lagging embedder's standing backlog
+//! jumps to live (`frame_channel`).
 //! [`FLAG_PROBE`] filler never enters the decoder. The ABR window is
 //! assembled by [`crate::abr::feed::Feed`]: [`abr_feed`] reads what it hears
 //! and sends what it asks for. [`recovery_asks`] asks for what a short frame lost.
@@ -12,9 +13,9 @@ use super::*;
 mod abr_feed;
 mod recovery_asks;
 
-/// Data-plane pump on a blocking thread. `try_send` drops the newest frame
-/// when the embedder lags. [`FLAG_PROBE`] filler goes to the probe accumulator,
-/// not the decoder.
+/// Data-plane pump on a blocking thread. A lagging embedder's standing backlog
+/// jumps to live. [`FLAG_PROBE`] filler goes to the probe accumulator, not the
+/// decoder.
 pub(super) struct DataPump {
     pub(super) session: Session,
     pub(super) shared: Arc<ClientShared>,
@@ -25,12 +26,15 @@ pub(super) struct DataPump {
     /// mode through it, as the control task does.
     pub(super) events_tx: PumpTx,
     /// Host encode-stage window ([`super::super::frame_channel::EncodeLatAcc`]);
-    /// fed by the datagram task, not the overlay's lossy `host_timing_tx`.
+    /// fed by the datagram task, not the overlay's lossy `host_timing` plane.
     pub(super) encode_lat: Arc<Mutex<super::super::frame_channel::EncodeLatAcc>>,
     /// Embedder-requested rate. `0` = Automatic (the only case ABR arms).
     pub(super) bitrate_kbps: u32,
     /// Rate the host actually configured (Welcome echo; old host echoes 0).
     pub(super) resolved_bitrate_kbps: u32,
+    /// The embedder's Automatic bitrate bounds ([`crate::client::ConnectParams::abr_max_mbps`]).
+    pub(super) abr_max_mbps: Option<u32>,
+    pub(super) abr_probe_kbps: Option<u32>,
     pub(super) negotiated_codec: u8,
     /// Negotiated bit depth and chroma. Mode switches do not change them;
     /// carried so the stream-shape cap can be recomputed for a new geometry.
@@ -72,6 +76,12 @@ pub(super) struct DataPump {
 const HOLD_FOR: Duration = Duration::from_millis(250);
 /// Frames that wait at most. 16 is 67 ms at 240 Hz, longer than the paths' skew.
 const HOLD_MAX: usize = 16;
+/// The pump's wait on an idle wire while a timer it serves is armed ([`DataPump::timer_armed`]).
+const ARMED_WAIT: Duration = Duration::from_millis(1);
+/// The wait with none armed. A datagram wakes the pump at once, and so does another thread
+/// arming a timer ([`ClientShared::wake_pump`]). What comes due meanwhile on the pump's own
+/// clock is the 750 ms report window and the 100 ms socket sample.
+const IDLE_WAIT: Duration = Duration::from_millis(8);
 
 /// What one pump run carries from iteration to iteration.
 struct PumpLoop {
@@ -174,7 +184,8 @@ impl PerfWindow {
 
 impl DataPump {
     /// Poll the session until shutdown or a session error: feed the driver,
-    /// send what it asks for, close its windows, and queue frames.
+    /// send what it asks for, close its windows, and queue frames. Between datagrams it
+    /// waits [`ARMED_WAIT`] while a timer is armed, else [`IDLE_WAIT`].
     pub(super) fn run(mut self) {
         pin_thread_user_interactive(); // frame channel → user-interactive video pump
         register_hot_tid(&self.shared.hot_tids); // UDP receive + FEC reassembly
@@ -247,9 +258,14 @@ impl DataPump {
             }
             match polled {
                 Ok(frame) => self.on_frame(&mut lp, frame, clock_offset_ns, probe_active),
-                // Idle wire: a datagram wakes this at once; 1 ms bounds the timers above.
+                // Idle wire: a datagram wakes this at once.
                 Err(PunktfunkError::NoFrame) => {
-                    if self.session.wait_packets(Duration::from_millis(1)).is_err() {
+                    let wait = if self.timer_armed(probe_active, &lp.feed.driver) {
+                        ARMED_WAIT
+                    } else {
+                        IDLE_WAIT
+                    };
+                    if self.session.wait_packets(wait).is_err() {
                         break;
                     }
                 }
@@ -259,6 +275,25 @@ impl DataPump {
         // Wake a consumer blocked in `next_frame` with Closed, not a timeout.
         self.shared.frames.close();
         self.shared.screens.close();
+    }
+
+    /// Whether a timer the loop above serves is armed: a probe or ramp, a frame waiting for its
+    /// config or its head, a partial released for the next poll, a frame drop the recovery
+    /// tick has not seen, a NACK hold, an open ask, a recovery freeze or deferred RFI, or a
+    /// further screen. Each can come due before the next datagram; the pump-local checks go
+    /// first.
+    fn timer_armed(&self, probe_active: bool, driver: &crate::abr::Driver) -> bool {
+        probe_active
+            || driver.ramping()
+            || !self.partial_wait.is_empty()
+            || self.held_since.is_some()
+            || self.session.partial_pending()
+            || self.session.stats().frames_dropped
+                != self.shared.frames_dropped.load(Ordering::Relaxed)
+            || self.shared.frames.held().is_some()
+            || self.shared.feedback.lock().unwrap().asking()
+            || self.shared.recovery.lock().unwrap().pending()
+            || self.shared.screens.has_lanes()
     }
 
     /// One polled frame. Probe filler is skipped, a frame with no decoder
@@ -440,7 +475,7 @@ impl DataPump {
         if clock_offset_ns != 0 && lat_ns > 0 {
             lp.feed.driver.on_owd(frame.pts_ns, lat_ns);
             // Window MINIMUM, not mean: a standing state
-            // elevates the floor. 10 s clamp matches hn stats.
+            // elevates the floor. 10 s clamp matches the overlay's `hud::SANE_NS`.
             if lat_ns < 10_000_000_000 {
                 lp.standing_lat.note_frame(lat_ns);
             }
@@ -570,6 +605,8 @@ mod tests {
             encode_lat: Arc::new(Mutex::new(Default::default())),
             bitrate_kbps: 20_000,
             resolved_bitrate_kbps: 20_000,
+            abr_max_mbps: None,
+            abr_probe_kbps: None,
             negotiated_codec: codec,
             bit_depth: 8,
             chroma_format: 0,
@@ -644,6 +681,76 @@ mod tests {
         assert_eq!(assumed, Some(CODEC_H264), "in the newest configured format");
     }
 
+    /// An idle pump takes the long wait; each timer it serves keeps the 1 ms one. Not built
+    /// here: a ramp and a parked partial, which need a ramping host and a lossy frame.
+    #[test]
+    fn an_armed_timer_keeps_the_short_wait() {
+        let (_host_tp, session) = idle_client_session(0);
+        let shared = Arc::new(ClientShared::new(crate::config::Mode::default()));
+        let (mut pump, _ctrl, _fb) = test_pump(session, shared.clone(), crate::quic::CODEC_HEVC);
+        let driver = pump.feed(Instant::now()).driver;
+        let now = Instant::now();
+        let armed = |pump: &DataPump| pump.timer_armed(false, &driver);
+        assert!(!armed(&pump), "nothing armed");
+        assert!(pump.timer_armed(true, &driver), "a probe");
+        shared.frames_dropped.store(1, Ordering::Relaxed);
+        assert!(armed(&pump), "a drop the tick has not seen");
+        shared.frames_dropped.store(0, Ordering::Relaxed);
+        pump.partial_wait.push(3);
+        assert!(armed(&pump), "a frame waiting for its head");
+        pump.partial_wait.clear();
+        pump.held_since = Some(now);
+        assert!(armed(&pump), "a frame waiting for its config");
+        pump.held_since = None;
+        assert!(shared.frames.hold(1, now));
+        assert!(armed(&pump), "a NACK hold");
+        assert!(shared.frames.expire_hold(now));
+        {
+            let mut r = shared.recovery.lock().unwrap();
+            r.engage(0);
+            let _ = r.step(crate::client::RecoveryEvent::Lost, now);
+        }
+        assert!(armed(&pump), "a recovery freeze");
+        shared.recovery.lock().unwrap().reset();
+        let _ = shared.feedback.lock().unwrap().ask(None, true, now);
+        assert!(armed(&pump), "an open ask");
+        let key = u32::from(crate::packet::FLAG_SOF);
+        shared.feedback.lock().unwrap().on_frame(1, key);
+        assert!(!armed(&pump), "the keyframe answered it");
+        shared.screens.set_on(true);
+        shared.screens.config(crate::quic::v2::msg::StreamConfig {
+            stream: 1,
+            ..Default::default()
+        });
+        assert!(armed(&pump), "a further screen");
+    }
+
+    /// A timer another thread arms wakes the pump at once: a recovery event that arms the
+    /// freeze, and each ask an embedder's decoder opens.
+    #[test]
+    fn a_timer_armed_on_another_thread_wakes_the_pump() {
+        let (_host_tp, session) = idle_client_session(0);
+        let shared = Arc::new(ClientShared::new(crate::config::Mode::default()));
+        let (pump, _ctrl, _fb) = test_pump(session, shared.clone(), crate::quic::CODEC_HEVC);
+        let driver = pump.feed(Instant::now()).driver;
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = wakes.clone();
+        *shared.pump_wake.lock().unwrap() = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        let decoder = shared.clone();
+        std::thread::spawn(move || {
+            let _ = decoder.recovery_step(crate::client::RecoveryEvent::Lost, true);
+        })
+        .join()
+        .unwrap();
+        let after_lost = wakes.load(Ordering::Relaxed);
+        assert!(after_lost >= 1, "the freeze it armed");
+        assert!(pump.timer_armed(false, &driver));
+        shared.ask_rfi(4, 5);
+        assert_eq!(wakes.load(Ordering::Relaxed), after_lost + 1, "an RFI ask");
+    }
+
     /// Without format epochs nothing waits.
     #[test]
     fn without_format_epochs_no_frame_waits() {
@@ -680,6 +787,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let anchor = crate::packet::USER_FLAG_RECOVERY_ANCHOR;
         for (codec, flags, expect) in [
@@ -734,6 +842,7 @@ mod tests {
             width: 1280,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let origin = crate::quic::wall_clock_ns();
         let (host_tp, session) = idle_client_session(origin);
@@ -799,6 +908,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let origin = crate::quic::wall_clock_ns();
         let (host_tp, mut session) = idle_client_session(origin);
@@ -863,6 +973,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         for (codec, lost, expect_rfi) in [
             (CODEC_HEVC, 16usize, false),
@@ -938,6 +1049,67 @@ mod tests {
         }
     }
 
+    /// A short frame asks for no shards while an RFI nothing answered is open, so the RFI
+    /// keeps its copies. The answer itself, an anchor, still asks for its shards.
+    #[test]
+    fn a_short_frame_leaves_an_unanswered_rfi_open() {
+        use crate::transport::Transport;
+        let mode = crate::config::Mode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
+        let origin = crate::quic::wall_clock_ns();
+        let (host_tp, session) = idle_client_session(origin);
+        let shared = Arc::new(ClientShared::new(mode));
+        let _ = shared.frames.pop(Duration::ZERO); // a decoder is attached
+        shared.rtt_us.store(10_000, Ordering::Relaxed);
+        let (mut pump, _ctrl_rx, fb_rx) =
+            test_pump(session, shared.clone(), crate::quic::CODEC_HEVC);
+        pump.nack = true;
+        let pump_thread = std::thread::spawn(move || pump.run());
+        let (spare, _) = crate::transport::loopback_pair(0, 0);
+        let mut host = Session::new(
+            loopback_config(crate::config::Role::Host),
+            loopback_media(origin),
+            Box::new(spare),
+        )
+        .unwrap();
+        // 32 data and 8 parity shards; 16 lost is what a NACK covers.
+        let frame = vec![7u8; 32 * 1024];
+        let mut send_short = |flags: u32| {
+            let wires = host
+                .seal_frame(&frame, crate::quic::wall_clock_ns(), flags)
+                .unwrap();
+            for w in &wires[16..] {
+                host_tp.send(w).unwrap();
+            }
+        };
+        let nacked = |wait_ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            let mut rfis = 0;
+            while Instant::now() < deadline {
+                match fb_rx.recv_timeout(Duration::from_millis(1)) {
+                    Ok(fb) if fb.nack.is_some() => return (true, rfis),
+                    Ok(fb) => rfis += usize::from(fb.ask != 0 && fb.invalidate.is_some()),
+                    Err(_) => {}
+                }
+            }
+            (false, rfis)
+        };
+
+        shared.ask_rfi(5, 5);
+        send_short(0);
+        let (nack, rfis) = nacked(100);
+        assert!(!nack && rfis > 1, "the RFI repeats: {rfis} copies");
+        send_short(crate::packet::USER_FLAG_RECOVERY_ANCHOR);
+        assert!(nacked(500).0, "the anchor asks for its shards");
+
+        shared.shutdown.store(true, Ordering::SeqCst);
+        pump_thread.join().unwrap();
+    }
+
     /// Every report lost, and every other datagram after it: the acks a 60 Hz decoder sends
     /// still bring each window to the host, gap-free and in order.
     #[test]
@@ -946,6 +1118,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let (_host_tp, session) = idle_client_session(crate::quic::wall_clock_ns());
         let shared = Arc::new(ClientShared::new(mode));
@@ -994,6 +1167,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let (_host_tp, session) = idle_client_session(crate::quic::wall_clock_ns());
         let shared = Arc::new(ClientShared::new(mode));
@@ -1042,6 +1216,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         // Explicit bitrate (not Automatic): keep the controller and the
         // startup probe out. The probe would discard a window of its own.

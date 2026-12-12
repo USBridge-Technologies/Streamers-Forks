@@ -48,15 +48,16 @@ pub(crate) fn qti_fence_eligible(codec_name: &str, sdk: u32) -> bool {
 }
 
 /// The low-latency profile to apply: `forced` when it names one (`standard`, `off`, `mtk-tv`,
-/// `mtk-boost`, `qti-fence`), else `mtk-tv` for a `c2.mtk` decoder when `half_rate_tv` says the
-/// platform is one, else `standard`. `half_rate_tv` runs only for a `c2.mtk` decoder.
+/// `mtk-boost`, `qti-fence`, `rtk-lowdelay`), else `mtk-tv` for a `c2.mtk` decoder when
+/// `half_rate_tv` says the platform is one, else `standard`. `half_rate_tv` runs only for a
+/// `c2.mtk` decoder.
 pub(crate) fn low_latency_profile<'a>(
     forced: Option<&'a str>,
     codec_name: &str,
     half_rate_tv: impl FnOnce() -> bool,
 ) -> &'a str {
     match forced {
-        Some(p @ ("standard" | "off" | "mtk-tv" | "mtk-boost" | "qti-fence")) => p,
+        Some(p @ ("standard" | "off" | "mtk-tv" | "mtk-boost" | "qti-fence" | "rtk-lowdelay")) => p,
         _ if codec_name.to_ascii_lowercase().starts_with("c2.mtk") && half_rate_tv() => "mtk-tv",
         _ => "standard",
     }
@@ -66,13 +67,14 @@ pub(crate) fn low_latency_profile<'a>(
 /// `refresh_hz` is the stream rate (`mtk-tv`'s `operating-rate`), `sdk` the Android release
 /// (`qti-fence`'s gate).
 ///
-/// `aggressive` is the "Low-latency mode" master toggle. Off, the set is the plain profile every
-/// device once streamed with: the Qualcomm vendor twin set blind (other vendors ignore an unknown
-/// key), `priority = 0` and `operating-rate = MAX` together. That is the per-device escape hatch.
-/// On (the default), the set is Moonlight-Android's: MediaTek's `vdec-lowlatency`, the vendor keys
+/// `aggressive` is the "Low-latency mode" master toggle. Off, the set is the plain profile: the
+/// Qualcomm vendor twin set blind (other vendors ignore an unknown key), `priority = 0` and
+/// `operating-rate = MAX` together. That is the per-device escape hatch.
+/// On, the set is Moonlight-Android's: MediaTek's `vdec-lowlatency`, the vendor keys
 /// of the decoder's name prefix (a key one vendor honours means nothing to another) and one clock
-/// hint. NVIDIA Tegra, Rockchip and Realtek have no such key; the standard key, the clock hint
-/// and a first rank in `VideoDecoders` cover them.
+/// hint. NVIDIA Tegra and Rockchip have no such key, and Realtek's is set in `decode/` once
+/// the framework is read for it; the standard key, the clock hint and a first rank in
+/// `VideoDecoders` cover them.
 pub(crate) fn low_latency_keys(
     profile: &str,
     codec_name: &str,
@@ -82,7 +84,10 @@ pub(crate) fn low_latency_keys(
 ) -> Vec<(&'static str, i32)> {
     let mut keys = Vec::new();
     // The standard key asks the platform decoder for its no-reorder path.
-    if matches!(profile, "standard" | "mtk-boost" | "qti-fence") {
+    if matches!(
+        profile,
+        "standard" | "mtk-boost" | "qti-fence" | "rtk-lowdelay"
+    ) {
         keys.push(("low-latency", 1));
     }
     keys.extend(vendor_keys(codec_name, aggressive));
@@ -98,6 +103,8 @@ pub(crate) fn low_latency_keys(
             }
         }
         "mtk-boost" => keys.push(("vendor.mtk.vdec.cpu.boost.mode.value", 1)),
+        // Realtek's ACodec reads this key and no `vendor.` one; another ACodec ignores it.
+        "rtk-lowdelay" => keys.push(("video-lowdelay-mode", 1)),
         "qti-fence" if qti_fence_eligible(codec_name, sdk) => keys.extend([
             // Decode-order output is the fence's prerequisite. The sw-fence key is the 8 Gen 2
             // spelling, the output-fence pair the 8 Gen 3 / 8 Elite one (type 1: the driver
@@ -160,23 +167,92 @@ fn vendor_keys(codec_name: &str, aggressive: bool) -> Vec<(&'static str, i32)> {
     keys
 }
 
+/// Boxes that show HEVC about once a second under a low-latency key while the decoder reports
+/// the stream rate, as (`ro.product.manufacturer`, `ro.product.device` or `ro.product.model`):
+/// the Xiaomi TV Box S (3rd Gen).
+const KEYLESS_HEVC_BOXES: &[(&str, &[&str])] = &[("Xiaomi", &["twilight", "MiTV-AFMU0"])];
+
+/// Whether this box decodes `codec` with no low-latency key at all ([`KEYLESS_HEVC_BOXES`]).
+/// Its other codecs keep their keys.
+pub(crate) fn keyless(codec: u8, maker: &str, device: &str, model: &str) -> bool {
+    codec_mime(codec) == "video/hevc"
+        && KEYLESS_HEVC_BOXES.iter().any(|(m, names)| {
+            maker.eq_ignore_ascii_case(m) && names.iter().any(|&n| n == device || n == model)
+        })
+}
+
+/// A Realtek decoder, by its OMX or Codec2 name.
+pub(crate) fn is_realtek(codec_name: &str) -> bool {
+    let name = codec_name.to_ascii_lowercase();
+    name.starts_with("omx.realtek") || name.starts_with("c2.realtek")
+}
+
+/// Whether a decoder works several pictures at once with room to spare, for automatic
+/// bitrate: a Realtek one, which keeps up from over its frame period, that declares half
+/// again the pixel rate of the `width` x `height` stream at `hz`. `pixel_rate` is the most
+/// it declares, 0 for none.
+pub(crate) fn has_spare_capacity(
+    codec_name: &str,
+    pixel_rate: u64,
+    (width, height): (u32, u32),
+    hz: u32,
+) -> bool {
+    let stream = u64::from(width) * u64::from(height) * u64::from(hz);
+    is_realtek(codec_name) && stream > 0 && pixel_rate.saturating_mul(2) >= stream * 3
+}
+
+/// Whether `hay` holds `needle`. An empty needle is in nothing.
+pub(crate) fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The printable strings of 6 to 80 bytes in `bytes` that hold one of `marks`, each once, at
+/// most `cap`: what a library names, read from its file.
+pub(crate) fn marked_strings(bytes: &[u8], marks: &[&str], cap: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for run in bytes.split(|b| !(0x20..0x7F).contains(b)) {
+        let Ok(s) = std::str::from_utf8(run) else {
+            continue;
+        };
+        if out.len() < cap
+            && (6..=80).contains(&s.len())
+            && marks.iter().any(|m| s.contains(m))
+            && !out.iter().any(|o| o == s)
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+/// An Amlogic decoder, by its OMX or Codec2 name.
+fn is_amlogic(codec_name: &str) -> bool {
+    let name = codec_name.to_ascii_lowercase();
+    name.starts_with("omx.amlogic") || name.starts_with("c2.amlogic")
+}
+
 /// Whether the fed stream is recoded with a 16-bit POC: HEVC on an Amlogic decoder, whose
 /// long-term references fail behind a POC lsb wrap. `forced` is the debug override.
 pub(crate) fn widens_poc(codec: u8, codec_name: &str, forced: Option<bool>) -> bool {
-    let name = codec_name.to_ascii_lowercase();
-    let amlogic = name.starts_with("omx.amlogic") || name.starts_with("c2.amlogic");
-    codec == punktfunk_core::quic::CODEC_HEVC && forced.unwrap_or(amlogic)
+    codec == punktfunk_core::quic::CODEC_HEVC && forced.unwrap_or(is_amlogic(codec_name))
+}
+
+/// Whether a picture in several slices stays off the decoder: HEVC on an Amlogic one, which
+/// takes the whole device down decoding it. The host sends such a client one slice a picture,
+/// but an intra-refresh wave from NVENC has two or three, and so has a keyframe forced
+/// during one. No wave heals this decoder.
+pub(crate) fn one_slice_only(codec: u8, codec_name: &str) -> bool {
+    codec == punktfunk_core::quic::CODEC_HEVC && is_amlogic(codec_name)
 }
 
 /// Whether each fed AU goes through the concealer first. HEVC on a Realtek decoder, which keeps
 /// showing garbage past the host's anchor after a picture naming a lost reference. AV1 on a
-/// `strict` decoder (Tensor G5, Realtek), which refuses a stale wave start: the concealer makes
-/// an error-resilient one conformant, so the wave heals it. `forced` is the debug override.
+/// `strict` decoder (Google's Tensor, Realtek), which refuses a stale wave start: the concealer
+/// makes an error-resilient one conformant, so the wave heals it. `forced` is the debug override.
 pub(crate) fn conceals(codec: u8, codec_name: &str, strict: bool, forced: Option<bool>) -> bool {
     use punktfunk_core::quic::{CODEC_AV1, CODEC_HEVC};
-    let name = codec_name.to_ascii_lowercase();
     let pick = match codec {
-        CODEC_HEVC => name.starts_with("omx.realtek") || name.starts_with("c2.realtek"),
+        CODEC_HEVC => is_realtek(codec_name),
         CODEC_AV1 => strict,
         _ => return false,
     };
@@ -210,8 +286,8 @@ pub(crate) fn take_by_pts<V: Copy>(q: &mut VecDeque<(u64, V)>, pts_us: u64) -> O
 /// The AU `user_flags` for a decoded output, keyed by the echoed `presentationTimeUs`. Recovery
 /// signalling (the IDR marker, RECOVERY_ANCHOR, RECOVERY_POINT) rides the AU's flags, which are
 /// only in scope at feed time: the feed side parks `(pts_us, flags)` and the present side reads
-/// them back for core's freeze (`NativeClient::recovery_on_decoded`). A miss (probe filler, or an
-/// entry aged past the cap) reads `0`: no recovery flags, decoded normally.
+/// them back for core's freeze (`NativeClient::recovery_on_decoded`). A miss (an abandoned partial
+/// AU's empty close, or an entry aged past the cap) reads `0`: no recovery flags.
 pub(crate) fn take_flags(map: &mut VecDeque<(u64, u32)>, pts_us: u64) -> u32 {
     take_by_pts(map, pts_us).unwrap_or(0)
 }
@@ -243,6 +319,80 @@ pub(crate) fn p50_p95_max_ms(mut v: Vec<u64>) -> (f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_realtek_decoder_is_named_by_either_prefix() {
+        for name in [
+            "OMX.realtek.video.dec.hevc",
+            "c2.realtek.video.hevc.decoder",
+        ] {
+            assert!(super::is_realtek(name), "{name}");
+        }
+        assert!(!super::is_realtek("c2.qti.hevc.decoder"));
+        assert!(super::contains(
+            b"\0video-lowdelay-mode\0",
+            b"video-lowdelay-mode"
+        ));
+        assert!(!super::contains(b"video-lowdelay", b"video-lowdelay-mode"));
+        assert!(!super::contains(b"abc", b""));
+    }
+
+    /// A Realtek decoder that declares 4K at 60 has room for an ultrawide 1440p stream, none
+    /// for 4K at 60 itself. No other decoder is taken at its word, and no word is no room.
+    #[test]
+    fn spare_capacity_is_a_realtek_decoder_with_half_again_the_streams_pixels() {
+        const UHD_60: u64 = 3840 * 2160 * 60;
+        // (decoder, declared pixels a second, stream, spare)
+        for (name, declared, size, spare) in [
+            ("OMX.realtek.video.dec.hevc", UHD_60, (3440, 1440), true),
+            ("OMX.realtek.video.dec.hevc", UHD_60, (3840, 2160), false),
+            ("OMX.realtek.video.dec.hevc", 0, (3440, 1440), false),
+            ("c2.qti.hevc.decoder", UHD_60, (3440, 1440), false),
+            ("OMX.realtek.video.dec.hevc", UHD_60, (0, 0), false),
+        ] {
+            assert_eq!(
+                super::has_spare_capacity(name, declared, size, 60),
+                spare,
+                "{name} {declared} {size:?}"
+            );
+        }
+    }
+
+    /// A library's marked strings are whole printable runs, each once: not the unmarked, the
+    /// too short, or one past the cap.
+    #[test]
+    fn marked_strings_are_whole_runs_listed_once() {
+        let lib = b"\x7fELF\0video-lowdelay-mode\0low-latency\x01OMX.realtek.index.x\0rtk\0video-lowdelay-mode\0";
+        let marks = ["rtk", "ealtek", "owdelay"];
+        assert_eq!(
+            super::marked_strings(lib, &marks, 8),
+            ["video-lowdelay-mode", "OMX.realtek.index.x"]
+        );
+        assert_eq!(
+            super::marked_strings(lib, &marks, 1),
+            ["video-lowdelay-mode"]
+        );
+    }
+
+    #[test]
+    fn only_hevc_on_a_listed_box_goes_keyless() {
+        use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC};
+        // (name, codec, maker, device, model, keyless)
+        let rows = [
+            ("by device", CODEC_HEVC, "Xiaomi", "twilight", "", true),
+            ("by model", CODEC_HEVC, "Xiaomi", "", "MiTV-AFMU0", true),
+            ("maker case", CODEC_HEVC, "XIAOMI", "twilight", "", true),
+            ("H.264", CODEC_H264, "Xiaomi", "twilight", "", false),
+            ("AV1", CODEC_AV1, "Xiaomi", "twilight", "", false),
+            ("another Xiaomi", CODEC_HEVC, "Xiaomi", "jaws", "", false),
+            ("another maker", CODEC_HEVC, "Google", "twilight", "", false),
+            ("a Chromecast", CODEC_HEVC, "Google", "sabrina", "", false),
+            ("no identity", CODEC_HEVC, "", "", "", false),
+        ];
+        for (name, codec, maker, device, model, want) in rows {
+            assert_eq!(super::keyless(codec, maker, device, model), want, "{name}");
+        }
+    }
+
     #[test]
     fn only_amlogic_hevc_takes_the_wide_poc() {
         use punktfunk_core::quic::{CODEC_AV1, CODEC_HEVC};
@@ -278,6 +428,21 @@ mod tests {
             "c2.amlogic.av1.decoder",
             Some(true)
         ));
+    }
+
+    #[test]
+    fn only_amlogic_hevc_is_kept_to_one_slice() {
+        use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC};
+        for (codec, name, want) in [
+            (CODEC_HEVC, "c2.amlogic.hevc.decoder", true),
+            (CODEC_HEVC, "OMX.amlogic.hevc.decoder.awesome2", true),
+            (CODEC_HEVC, "c2.qti.hevc.decoder", false),
+            (CODEC_HEVC, "c2.mtk.hevc.decoder", false),
+            (CODEC_H264, "c2.amlogic.avc.decoder", false),
+            (CODEC_AV1, "c2.amlogic.av1.decoder", false),
+        ] {
+            assert_eq!(super::one_slice_only(codec, name), want, "{name}");
+        }
     }
 
     #[test]
@@ -652,6 +817,14 @@ mod tests {
                 false,
             ),
             (
+                "forced rtk-lowdelay",
+                Some("rtk-lowdelay"),
+                "OMX.realtek.video.dec.hevc",
+                false,
+                "rtk-lowdelay",
+                false,
+            ),
+            (
                 "an unknown name falls to detection",
                 Some("turbo"),
                 "c2.mtk.hevc.decoder",
@@ -721,7 +894,7 @@ mod tests {
     #[test]
     fn the_keys_follow_the_profile_and_the_decoders_vendor() {
         // (name, profile, decoder, aggressive, keys in set order)
-        let rows: [(&str, &str, &str, bool, Keys); 14] = [
+        let rows: [(&str, &str, &str, bool, Keys); 15] = [
             (
                 "Qualcomm gets its vendor pair and the max clock",
                 "standard",
@@ -840,6 +1013,13 @@ mod tests {
                 ],
             ),
             (
+                "rtk-lowdelay adds Realtek's key to the standard set",
+                "rtk-lowdelay",
+                "OMX.realtek.video.dec.hevc",
+                true,
+                &[STANDARD, MEDIATEK, REALTIME, ("video-lowdelay-mode", 1)],
+            ),
+            (
                 "qti-fence on Qualcomm on 13 sets the picture order key twice",
                 "qti-fence",
                 "c2.qti.avc.decoder",
@@ -890,7 +1070,7 @@ mod tests {
         };
         assert_eq!(rate(120), Some(("operating-rate", 120)));
         assert_eq!(rate(24), Some(("operating-rate", 24)));
-        // A mode without a rate writes 0, though `frame-rate` is left out for it.
+        // A mode without a rate sets no `operating-rate` at all.
         assert_eq!(
             rate(0),
             Some(("vendor.mtk-codec2.low-latency-mode", 1)),

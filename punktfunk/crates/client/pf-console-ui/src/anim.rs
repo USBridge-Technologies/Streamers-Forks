@@ -43,7 +43,8 @@ pub fn spring_advance(
 /// Refused-move recoil: the kick against the push, design units/s. A velocity, not a
 /// displacement, so the list eases out and springs back rather than jumping.
 pub const BUMP_V: f64 = 380.0;
-/// Mount entrance ([`Entrance`]): arrival scale, rise (design units), yaw. Shared with the home carousel.
+/// Mount entrance ([`Entrance`]): arrival scale, rise (design units), yaw. The home carousel
+/// takes scale and rise; the library coverflow adds the yaw.
 pub const ENTER_SCALE: f64 = 0.96;
 pub const ENTER_RISE: f64 = 12.0;
 pub const ENTER_TURN_DEG: f64 = 62.0;
@@ -77,8 +78,8 @@ impl SpringSpec {
 }
 
 /// Shell springs. Carousel pairs ([`SPRING_K`]/[`SPRING_C`], [`BUMP_K`]/[`BUMP_C`]) stay raw:
-/// they are shared with the GTK launcher, and wrapping them as specs invites a
-/// tidy-up that retunes coverflow on both surfaces.
+/// wrapping them as specs invites a tidy-up that retunes the home carousel and the library
+/// coverflow.
 pub mod springs {
     use super::SpringSpec;
 
@@ -94,12 +95,6 @@ pub mod springs {
     pub const FOCUS: SpringSpec = SpringSpec {
         response: 0.32,
         damping: 0.78,
-    };
-    /// Tab pill and keyboard tray: the [`TRAY_K`]/[`TRAY_C`] pair, pinned by
-    /// `spring_spec_matches_the_tray_constants`.
-    pub const INDICATOR: SpringSpec = SpringSpec {
-        response: 0.32,
-        damping: 0.86,
     };
     /// OK down: the pressed element dips to [`super::PRESS_SCALE`] and springs back. Damping
     /// 0.65 so a press reads as a press, not a fade.
@@ -130,7 +125,8 @@ pub mod springs {
 /// How far a press dips the pressed element.
 pub const PRESS_SCALE: f64 = 0.97;
 
-/// `k`/`c` live in [`crate::library`] and [`TRAY_K`]/[`TRAY_C`].
+/// `k`/`c` come from [`SPRING_K`]/[`SPRING_C`], [`BUMP_K`]/[`BUMP_C`], [`TRAY_K`]/[`TRAY_C`]
+/// or [`SpringSpec::kc`].
 #[derive(Clone, Copy)]
 pub struct Spring {
     pub pos: f64,
@@ -212,7 +208,7 @@ pub mod entrances {
         stagger: 0.04,
         cap: 0.6,
     };
-    /// Menu rows. Shorter than [`CARDS`], not zero: under about three frames
+    /// Menu rows. A shorter window than [`CARDS`], still staggered: under about three frames
     /// apart the rows read as one arrival rather than a ripple.
     pub const ROWS: EntranceSpec = EntranceSpec {
         window: 0.42,
@@ -328,11 +324,17 @@ mod tests {
         assert_eq!((s.pos, s.vel), (1.0, 0.0));
     }
 
+    /// The feel the raw [`TRAY_K`]/[`TRAY_C`] pair rounds.
+    const TRAY: SpringSpec = SpringSpec {
+        response: 0.32,
+        damping: 0.86,
+    };
+
     /// `kc` vs [`TRAY_K`]/[`TRAY_C`]. Those are rounded (385.0/33.7 vs 385.53/33.77),
     /// so the assert is 0.3 %, not exact.
     #[test]
     fn spring_spec_matches_the_tray_constants() {
-        let (k, c) = springs::INDICATOR.kc();
+        let (k, c) = TRAY.kc();
         assert!(
             (k - TRAY_K).abs() / TRAY_K < 0.003,
             "k: spec says {k}, TRAY_K is {TRAY_K}"
@@ -452,16 +454,16 @@ mod tests {
         (peak - 1.0).max(0.0)
     }
 
-    /// FOCUS must overshoot enough to read as a pop; INDICATOR and NAV must not
+    /// FOCUS must overshoot enough to read as a pop; the tray and NAV must not
     /// wobble. A re-tune that breaks either fails here.
     #[test]
     fn spec_damping_choices_show_up_as_overshoot() {
         let focus = peak_overshoot(springs::FOCUS);
         assert!(focus > 0.005, "FOCUS must visibly overshoot, got {focus}");
-        let indicator = peak_overshoot(springs::INDICATOR);
+        let tray = peak_overshoot(TRAY);
         assert!(
-            indicator < 0.01,
-            "INDICATOR must not visibly overshoot, got {indicator}"
+            tray < 0.01,
+            "the tray must not visibly overshoot, got {tray}"
         );
         let nav = peak_overshoot(springs::NAV);
         assert!(nav < 0.01, "NAV must not visibly overshoot, got {nav}");

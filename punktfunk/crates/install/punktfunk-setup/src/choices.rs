@@ -4,15 +4,14 @@
 //! table as a test. Flags and env twins pin a row before any UI shows it, so
 //! `--yes` and the TUI resolve identically.
 //!
-//! Two defaults changed from the sh installer on purpose. The punktfunk group is **yes
-//! everywhere**, not couch-boxes-only: it grants usbip attach, so the row label names the
-//! grant in plain mode too and `--no-punktfunk-group` stays the opt-out. The clipboard is
+//! The punktfunk group is **yes everywhere**: it grants usbip attach, so the row label names
+//! the grant in plain mode too and `--no-punktfunk-group` stays the opt-out. The clipboard is
 //! **yes** as well, since each client opts in per host anyway.
 //!
-//! The Omarchy rows live here rather than in `punktfunk-omarchy`, which used to ask for
-//! them itself. `omarchy_setup` stays the umbrella every row defaults to, so the frozen
-//! `--no-omarchy-setup` still clears all three. The console certificate is not one of them:
-//! every host install trusts it, Omarchy through the hand-off, everyone else in `exec`.
+//! The Omarchy rows live here, not in `punktfunk-omarchy`, whose `setup` prompts for nothing.
+//! `omarchy_setup` is the umbrella every row defaults to, so the frozen `--no-omarchy-setup`
+//! clears all three. The console certificate is not one of them: a host install on a box with
+//! a desktop trusts it, Omarchy through the hand-off, everyone else in `exec`.
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +71,7 @@ pub struct Pins {
     pub mgmt_port: Option<u16>,
     pub web_bind: Option<String>,
     pub no_start: bool,
+    pub delete_data: bool,
 }
 
 /// The couch-box image a default names. `Other` is any Game Mode / HTPC box without a name of its
@@ -139,8 +139,9 @@ pub struct Choices {
     pub omarchy_toasts: bool,
     pub omarchy_idle: bool,
     pub omarchy_theme: bool,
-    /// Trust the console's certificate in the user's browser store. On by default on every
-    /// host install and never a row on the screen: it is one certificate, this machine's own.
+    /// Trust the console's certificate in the user's browser store. On by default where the box
+    /// has a desktop session, and never a row on the screen: it is one certificate, this
+    /// machine's own.
     pub console_cert: bool,
     /// Where the web console listens (`PUNKTFUNK_UI_BIND`). The local network unless the user or
     /// `--web-bind` says otherwise; the plugin-UI origin on 47993 follows it.
@@ -150,6 +151,10 @@ pub struct Choices {
     /// echoed: `exec` writes the file, the plan step carries no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_password: Option<String>,
+    /// Uninstall only: also delete what a reinstall would pick up, and the accounts seats were
+    /// made on. `--delete-data` or the question after the settings screen; never a default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_data: bool,
     /// Why the box chose these — shown next to the row when it is on.
     pub group_why: Option<Why>,
     pub linger_why: Option<Why>,
@@ -227,6 +232,7 @@ impl Choices {
                 .unwrap_or_else(|| LAN_BIND.to_string()),
             // Asked after the settings screen, so nothing derives it here.
             web_password: None,
+            delete_data: pins.delete_data,
             group_why: punktfunk_group.then_some(group_why).flatten(),
             linger_why: linger.then_some(linger_why).flatten(),
         }
@@ -303,7 +309,7 @@ mod tests {
         assert_eq!(couch.group_why, Some(Why::CouchPad(Couch::Bazzite)));
         assert_eq!(
             couch.group_why.map(Why::text).as_deref(),
-            Some("Bazzite — virtual Steam Deck controller")
+            Some("for the virtual Steam Deck controller on Bazzite")
         );
 
         let mut seatless = fresh("debian", Family::Apt);
@@ -344,17 +350,17 @@ mod tests {
             ),
             (
                 Why::CouchHeadless(Couch::Other),
-                "Game Mode / HTPC box hosts are usually headless",
+                "Game Mode and HTPC hosts are usually headless",
             ),
             (
                 Why::CouchPad(Couch::Other),
-                "Game Mode / HTPC box — virtual Steam Deck controller",
+                "for the virtual Steam Deck controller in Game Mode",
             ),
             (
                 Why::SteamosLinger,
                 "the SteamOS installer always enables it",
             ),
-            (Why::SteamosGroup, "the SteamOS installer always joins it"),
+            (Why::SteamosGroup, "the SteamOS installer always enables it"),
         ] {
             assert_eq!(why.text(), text);
         }

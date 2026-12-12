@@ -8,7 +8,6 @@
 // Ports and pairing persistence stay in every build; `tls` is the crate's `https`.
 #[cfg(feature = "gamestream")]
 pub mod apps;
-// Non-Linux builds get a stub `start` inside this module.
 #[cfg(feature = "gamestream")]
 mod audio;
 #[cfg(feature = "gamestream")]
@@ -47,8 +46,6 @@ mod uso;
 // The GameStream modules name it by this path.
 #[cfg(feature = "gamestream")]
 pub(crate) use crate::https as tls;
-/// USBridge agent integration: raw HID devices and gamepads built by its USB broker.
-pub(crate) mod usbridge;
 #[cfg(feature = "gamestream")]
 mod video;
 
@@ -91,6 +88,16 @@ fn ping_matches(datagram: &[u8], expect: &[u8; AV_PING_LEN]) -> bool {
     ascii || raw
 }
 
+/// True when a failed UDP read lost one datagram and the socket still reads. Windows reports a
+/// datagram longer than the buffer (`WSAEMSGSIZE`) and an ICMP error for an earlier send
+/// (`WSAECONNRESET`, `WSAENETRESET`) this way. A reader skips the datagram and keeps reading.
+#[cfg(feature = "gamestream")]
+pub(crate) fn is_dropped_datagram(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
+    matches!(e.kind(), ConnectionReset | ConnectionRefused)
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(10040 | 10052)))
+}
+
 /// Learn a media stream's client UDP endpoint from the first datagram that belongs to this session.
 ///
 /// Source IP is a filter, not a proof: only the launch owner's packets are considered, but a
@@ -100,6 +107,9 @@ fn ping_matches(datagram: &[u8], expect: &[u8; AV_PING_LEN]) -> bool {
 /// The payload check prefers rather than requires. The wire reference does not pin the
 /// encoding, so a hard gate would black-screen a correct client. An unverified owner
 /// datagram is held and adopted only if the grace window expires with nothing better.
+///
+/// A read that lost one datagram ([`is_dropped_datagram`]) is skipped. Any other failed read
+/// ends the wait.
 #[cfg(feature = "gamestream")]
 pub fn learn_client_endpoint(
     sock: &UdpSocket,
@@ -120,8 +130,10 @@ pub fn learn_client_endpoint(
         }
         sock.set_read_timeout(Some(remaining))?;
         // Timeout here is the grace window, not a failure, once a fallback is in hand.
-        let Ok((n, src)) = sock.recv_from(&mut probe) else {
-            break;
+        let (n, src) = match sock.recv_from(&mut probe) {
+            Ok(got) => got,
+            Err(e) if is_dropped_datagram(&e) => continue,
+            Err(_) => break,
         };
         if owner_ip.is_some_and(|ip| ip != src.ip()) {
             continue;
@@ -174,8 +186,8 @@ pub const SCM_PYROWAVE_444: u32 = 0x0100_0000;
 pub const SCM_PYROWAVE_HDR10: u32 = 0x0200_0000;
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub const SCM_PYROWAVE_HDR10_444: u32 = 0x0400_0000;
-/// First 8 hex digits of the vendored pyrowave commit (`pyrowave-sys/vendor/pyrowave/
-/// PUNKTFUNK-VENDOR.txt`). The bitstream has no version field; clients compare this.
+/// Names the PyroWave v1 bitstream by a pyrowave commit that speaks it. Clients refuse an
+/// ID they don't know, and v1 is frozen, so a vendor bump keeps this value.
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub const PYROWAVE_BITSTREAM_ID: &str = "c0b997f8";
 /// SDR baseline: H.264 + HEVC Main + AV1 Main 8-bit. HEVC Main10 is layered at runtime by
@@ -215,7 +227,8 @@ const HDR_ADVERT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// virtual display. Linux: portal sessions claim yes (HDR is a live monitor fact, rechecked
 /// at RTSP via [`pf_capture::gnome_hdr_monitor_active`]); a virtual output asks
 /// [`crate::capture::capturer_supports_hdr_for`] about the compositor and gamescope route
-/// this launch opens. Both Linux arms also need `encoder` to encode 10-bit.
+/// this launch opens. Both Linux arms also need `encoder` to encode 10-bit, as macOS, whose
+/// launches all capture through one backend, does.
 pub fn launch_hdr_capable(
     pin: Option<crate::vdisplay::Compositor>,
     launches: bool,
@@ -251,7 +264,15 @@ pub fn launch_hdr_capable(
             && (encoder.can_encode_10bit(crate::encode::Codec::H265)
                 || encoder.can_encode_10bit(crate::encode::Codec::Av1))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (pin, launches);
+        let macos = Some(crate::vdisplay::Compositor::MacOs);
+        crate::capture::capturer_supports_hdr_for(macos, None, encoder)
+            && (encoder.can_encode_10bit(crate::encode::Codec::H265)
+                || encoder.can_encode_10bit(crate::encode::Codec::Av1))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (pin, launches, encoder);
         false
@@ -282,7 +303,12 @@ fn launch_compositor(
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub type VideoHdr = std::sync::Arc<std::sync::Mutex<Option<pf_frame::HdrMeta>>>;
 
-/// Cumulative client-loss telemetry from the control stream's periodic `0x0201` loss-stats.
+/// See [`GsState::video_poke`].
+#[cfg(feature = "gamestream")]
+pub type VideoPoke = std::sync::Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// Cumulative client-loss telemetry from the control stream's `0x0201` loss stats and
+/// `0x5502` FEC status.
 /// Control thread adds; video thread's 1 Hz step reads deltas — no lock, no reset.
 #[derive(Default)]
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
@@ -298,7 +324,7 @@ pub struct GsLossStats {
 pub struct LaunchSession {
     /// AES-128 key for RTSP/control/video/audio (`rikey`).
     pub gcm_key: [u8; 16],
-    /// Seeds the per-stream GCM IVs (`rikeyid`).
+    /// Seeds the audio AES-CBC IV (`rikeyid`).
     pub rikeyid: i32,
     pub width: u32,
     pub height: u32,
@@ -341,9 +367,11 @@ pub struct GsState {
     /// Mastering metadata of the frames the video thread encodes, `None` while they are SDR.
     /// [`control`] tells the client each change (`0x010e`).
     pub video_hdr: VideoHdr,
-    /// Persistent screen capturer, reused across streams. The slot's `bool` is whether it was
-    /// opened with the HDR offer; a stream whose negotiated `hdr` differs drops it and opens
-    /// a fresh session at the right depth.
+    /// The running video source's poke, which ends the stream loop's tick wait. [`control`]
+    /// fires it on a recovery ask, so the ask goes out at once. `None` without a stream.
+    pub video_poke: VideoPoke,
+    /// Persistent screen capturer, reused across streams. A stream whose reuse keys
+    /// ([`stream::PooledCapturer`], HDR among them) differ drops it and opens a fresh session.
     pub video_cap: stream::CapturerSlot,
     /// The native session this launch shares a screen with, set by every `/launch`.
     pub joined: std::sync::Mutex<Option<GsJoin>>,
@@ -365,6 +393,7 @@ impl GsState {
             audio_params: std::sync::Mutex::new(audio::AudioParams::default()),
             preempted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             video_hdr: VideoHdr::default(),
+            video_poke: VideoPoke::default(),
             video_cap: std::sync::Arc::new(std::sync::Mutex::new(None)),
             joined: std::sync::Mutex::new(None),
         }
@@ -623,8 +652,39 @@ mod av_ping_tests {
         let mut near = P;
         near[7] ^= 1;
         assert!(!ping_matches(&near, &P), "last raw byte wrong");
-        // Former fixed ping, now that every session mints its own.
+        // Another session's ping does not match.
         assert!(!ping_matches(b"0011223344556677", &[0xAB; AV_PING_LEN]));
+    }
+
+    #[test]
+    fn a_lost_datagram_is_not_a_dead_socket() {
+        use super::is_dropped_datagram;
+        use std::io::{Error, ErrorKind};
+        assert!(is_dropped_datagram(&ErrorKind::ConnectionReset.into()));
+        assert!(is_dropped_datagram(&ErrorKind::ConnectionRefused.into()));
+        assert!(!is_dropped_datagram(&ErrorKind::TimedOut.into()));
+        assert!(!is_dropped_datagram(&ErrorKind::WouldBlock.into()));
+        // WSAEMSGSIZE and WSAENETRESET.
+        for code in [10040, 10052] {
+            assert_eq!(
+                is_dropped_datagram(&Error::from_raw_os_error(code)),
+                cfg!(windows)
+            );
+        }
+    }
+
+    /// A datagram larger than the probe buffer, which Windows fails the read on, does not end
+    /// the wait: the ping behind it is learned.
+    #[test]
+    fn an_oversize_datagram_does_not_end_the_wait() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = sock.local_addr().unwrap();
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.send_to(&[0u8; 300], to).unwrap();
+        client.send_to(&P, to).unwrap();
+        let learned = super::learn_client_endpoint(&sock, "t", Some(to.ip()), &P).unwrap();
+        assert_eq!(learned, client.local_addr().unwrap());
     }
 }
 
@@ -683,7 +743,7 @@ mod tests {
         let fmode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
         assert_eq!(fmode, 0o600, "private key must be owner-only (0600)");
 
-        // Overwrite must keep 0600 (truncate + reopen, not create).
+        // Overwrite must keep 0600 (unlink, then create-new at 0600).
         pf_paths::write_secret_file(&key, b"new contents").expect("rewrite secret");
         let fmode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
         assert_eq!(fmode, 0o600);

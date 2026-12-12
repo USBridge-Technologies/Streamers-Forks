@@ -12,9 +12,10 @@ import { useHostEvents } from "@/api/events";
 import { endPersonSession, usePersonMe, usePersonPlugins } from "@/api/person";
 import { pluginIcon, uiPlugins, usePlugins } from "@/api/plugins";
 import { BrandMark } from "@/components/brand-mark";
+import { CommandPalette, PaletteButton } from "@/components/command-palette";
 import { ProfileAvatar } from "@/components/profile-avatar";
 import { QueryState } from "@/components/query-state";
-import { ROW, Stagger, staggerProps } from "@/components/stagger";
+import { capped, ROW, Stagger, staggerProps } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Wordmark } from "@/components/wordmark";
 import { apiErrorCode } from "@/lib/errors";
@@ -75,7 +76,7 @@ const SHEET: Variants = {
 			type: "spring",
 			bounce: 0,
 			duration: 0.35,
-			delayChildren: stagger(0.03, { startDelay: 0.05 }),
+			delayChildren: (i: number) => 0.05 + capped(0.03)(i),
 		},
 	},
 	exit: { opacity: 0, y: 16, transition: { duration: 0.15 } },
@@ -92,19 +93,19 @@ export function AppShell({ children }: { children: ReactNode }) {
 	// each event affects, so pages update on the transition instead of on their own timer. The
 	// polling intervals stay as a floor in case the stream is unavailable.
 	useHostEvents();
-	// Plugin UIs no longer inject themselves into the sidebar, so a fresh install has to say
-	// where it went (design §4.1).
+	// Plugin UIs do not add themselves to the sidebar, so a fresh install says where it went
+	// (design/web-console-overhaul.md §4.1).
 	useNewPluginToast();
+	const [palette, setPalette] = useState(false);
+	const openPalette = () => setPalette(true);
 	return (
 		<div className="flex min-h-screen">
 			{/* Desktop sidebar (≥ sm). Sticky at viewport height: the page (body) scrolls with
 			    long content, but the sidebar stays pinned — the explicit h-dvh stops the flex
-			    stretch that would otherwise grow it (and push the language switcher) below the
-			    fold. overflow-y-auto lets the nav itself scroll on very short viewports.
+			    stretch that would otherwise grow it below the fold. overflow-y-auto lets the nav
+			    itself scroll on very short viewports.
 
-			    Tablet widths (sm–lg) collapse it to icons: the console used to drop straight from
-			    a 240 px sidebar to the phone layout, so a tablet either lost a third of its width
-			    to labels or lost the sidebar entirely. Labels ride `title` there. */}
+			    Tablet widths (sm–lg) collapse it to icons; labels ride `title` there. */}
 			<aside className="sticky top-0 hidden h-dvh w-16 shrink-0 flex-col overflow-y-auto border-r bg-card/40 p-2 sm:flex lg:w-60 lg:p-4">
 				<Link
 					to="/"
@@ -114,14 +115,20 @@ export function AppShell({ children }: { children: ReactNode }) {
 					<BrandMark className="size-7 shrink-0 drop-shadow-[0_2px_12px_rgba(108,91,243,0.45)]" />
 					<Wordmark className="hidden h-4 lg:block" />
 				</Link>
+				<div className="mb-4">
+					<PaletteButton onOpen={openPalette} />
+				</div>
 				<Sidebar />
 			</aside>
 
 			<div className="flex flex-1 flex-col overflow-x-hidden">
-				{/* Mobile top bar (< sm): brand only. Language is set once, in Settings. */}
+				{/* Mobile top bar (< sm): brand and search. Language is set once, in Settings. */}
 				<header className="flex items-center gap-2 border-b bg-card/40 px-4 py-3 sm:hidden">
 					<BrandMark className="size-6" />
 					<Wordmark className="h-3.5" />
+					<div className="ml-auto -my-2">
+						<PaletteButton onOpen={openPalette} compact />
+					</div>
 				</header>
 
 				<main className="flex-1">
@@ -134,6 +141,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 			</div>
 
 			<MobileNav />
+			<CommandPalette open={palette} onOpenChange={setPalette} />
 		</div>
 	);
 }
@@ -158,11 +166,10 @@ function Sidebar() {
 			{MANAGE.map((n) => (
 				<SidebarLink key={n.to} entry={n} />
 			))}
-			{/* Its own group, driving itself: the pins come from the plugins query and land after
-			    the nav above them has finished arriving, so they get their own cadence on arrival
-			    rather than a slot in a cascade that is over. */}
+			{/* Its own group: pins that arrive with the nav follow it, and pins the plugins query
+			    brings later rise in their own cadence. */}
 			{pinned.length > 0 && (
-				<Stagger root className="flex flex-col gap-1">
+				<Stagger className="flex flex-col gap-1">
 					<GroupLabel>{m.nav_group_pinned()}</GroupLabel>
 					{pinned.map((p) => (
 						<PluginLink
@@ -256,9 +263,8 @@ function PluginLink({
 /**
  * Mobile bottom navigation (< sm): four primary pages, plus "More".
  *
- * "More" opens a LIST — icon, label, one line of what the page is for — grouped Manage /
- * Pinned / Plugins. It was a 4-column icon grid with 10 px labels, which is unreadable and
- * says nothing about what a page does.
+ * "More" opens a LIST — icon, label, one line of what the page is for — of the primary pages the
+ * bar has no room for, then Manage / Pinned / Plugins.
  *
  * The bar slides up on load with its tabs rising in turn. The sheet rises over it with its rows
  * following, and every tab and row answers a press. A pill behind the icon marks the page.
@@ -302,7 +308,7 @@ function MobileNav() {
 						onClick={close}
 						initial={{ opacity: 0 }}
 						animate={{ opacity: 1 }}
-						exit={{ opacity: 0 }}
+						exit={{ opacity: 0, transition: { duration: 0.15 } }}
 					/>
 				)}
 			</AnimatePresence>
@@ -406,7 +412,7 @@ function TabIcon({
 				<motion.span
 					layoutId="tab-pill"
 					className="absolute inset-0 rounded-full bg-primary/15"
-					transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
+					transition={{ type: "spring", bounce: 0, duration: 0.4 }}
 				/>
 			)}
 			<span className="relative">{children}</span>
@@ -424,9 +430,12 @@ function MoreGroup({
 	return (
 		<div className="border-b last:border-0">
 			{label && (
-				<p className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground/70">
+				<motion.p
+					variants={ROW}
+					className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground/70"
+				>
 					{label}
-				</p>
+				</motion.p>
 			)}
 			<ul className={label ? undefined : "pt-2"}>{children}</ul>
 		</div>
@@ -434,8 +443,8 @@ function MoreGroup({
 }
 
 /**
- * A 44 px-tall row: icon, label, and the one line that says what the page is for. The router's
- * `data-status` marks the page you are on; an appended active class lost to the muted colour.
+ * A row: icon, label, and the one line that says what the page is for. The router's
+ * `data-status` marks the page you are on; an appended active class loses to the muted colour.
  */
 const MORE_ROW =
 	"flex items-center gap-3 px-4 py-2.5 text-sm text-muted-foreground transition-colors data-[status=active]:bg-primary/15 data-[status=active]:text-foreground";
@@ -623,7 +632,12 @@ export function PersonFrame({
 				<header className="flex items-center gap-3 border-b bg-card/40 px-4 py-2.5 sm:hidden">
 					<BrandMark className="size-6 shrink-0" />
 					{me && (
-						<>
+						<motion.div
+							initial="from"
+							animate="enter"
+							variants={ROW}
+							className="flex min-w-0 flex-1 items-center gap-3"
+						>
 							<ProfileAvatar
 								profile={avatarOf(me)}
 								className="size-7 text-xs"
@@ -631,7 +645,7 @@ export function PersonFrame({
 							<span className="min-w-0 flex-1 truncate text-sm font-medium">
 								{me.name}
 							</span>
-						</>
+						</motion.div>
 					)}
 					<Button
 						variant="ghost"
@@ -699,10 +713,16 @@ const avatarOf = (me: PersonMe) => ({
 	avatar: me.avatar,
 });
 
-/** Whose console: their picture, their name, and the computer's. At icon width the picture alone. */
+/**
+ * Whose console: their picture, their name, and the computer's. At icon width the picture alone.
+ * It arrives with the person, after the frame, so it drives its own entrance.
+ */
 function Identity({ me }: { me: PersonMe }) {
 	return (
-		<div
+		<motion.div
+			initial="from"
+			animate="enter"
+			variants={ROW}
 			title={me.name}
 			className="flex items-center justify-center gap-3 rounded-lg lg:justify-start lg:bg-muted/60 lg:p-2.5"
 		>
@@ -713,6 +733,6 @@ function Identity({ me }: { me: PersonMe }) {
 					<p className="truncate text-xs text-muted-foreground">{me.host}</p>
 				)}
 			</div>
-		</div>
+		</motion.div>
 	);
 }

@@ -2,6 +2,7 @@
 //! against [`fake`], which records every program it asks for, so a test names exactly what a
 //! stop, a delete or a refused start did to the machine.
 
+use super::start::{login_dropin, login_with, unit_ended, LOGIN_FALLBACK, LOGIN_TRIPPED};
 use super::*;
 use crate::model::CreateSeat;
 use std::os::unix::fs::PermissionsExt as _;
@@ -101,12 +102,12 @@ fn rig() -> Rig {
     std::fs::write(home.join("notes.txt"), "mine").unwrap();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
     std::fs::create_dir_all(&state).unwrap();
-    shared::ensure_layout(&state).unwrap();
+    layout::ensure_layout(&state).unwrap();
     let seat = person();
     for dir in [
-        shared::person_config_dir(&state, &seat.id),
-        shared::trust_dir(&state, &seat.id),
-        shared::host_dir(&state, &seat.id),
+        layout::person_config_dir(&state, &seat.id),
+        layout::trust_dir(&state, &seat.id),
+        layout::host_dir(&state, &seat.id),
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -140,9 +141,9 @@ fn stopping_or_deleting_a_person_row_touches_only_its_own_unit_and_files() {
     backend.remove(seat).unwrap();
     assert_eq!(fake::calls()[3..], [SHOW, STOP, RESET]);
     for gone in [
-        shared::seat_dir(&rig.state, &seat.id),
-        shared::trust_dir(&rig.state, &seat.id),
-        shared::host_dir(&rig.state, &seat.id),
+        layout::seat_dir(&rig.state, &seat.id),
+        layout::trust_dir(&rig.state, &seat.id),
+        layout::host_dir(&rig.state, &seat.id),
     ] {
         assert!(!gone.exists(), "{}", gone.display());
     }
@@ -160,7 +161,7 @@ fn a_start_that_loses_the_unit_s_state_stops_the_unit() {
         ("systemctl", ["show", ..]) if shows.replace(shows.get() + 1) == 0 => (1, String::new()),
         _ => base(program, args),
     });
-    let asked = rig.backend.inner.stops.load(Ordering::SeqCst);
+    let asked = rig.backend.stops(&rig.seat.id);
     let failed = rig.backend.wait_ready(&rig.seat, asked, false).unwrap_err();
     assert_eq!(failed.code, "systemctl_failed");
     assert_eq!(fake::calls(), [SHOW, SHOW, STOP, RESET]);
@@ -173,8 +174,7 @@ fn only_a_made_seat_s_linger_and_manager_are_ours() {
     let rig = rig();
     let _machine = fake::install(machine(&rig.home, 1500, "active", false));
     let owner = Seat {
-        owner: true,
-        adopted_uid: None,
+        kind: RowKind::owner(),
         ..person()
     };
     rig.backend.stop(&owner).unwrap();
@@ -281,28 +281,166 @@ fn a_name_that_is_another_user_now_is_not_the_row() {
 #[test]
 fn only_a_made_seat_is_ours_to_end() {
     let made = Seat {
-        adopted_uid: None,
+        kind: RowKind::made(),
         ..person()
     };
     let owner = Seat {
-        owner: true,
-        adopted_uid: None,
+        kind: RowKind::owner(),
         ..person()
     };
-    assert_eq!(Own::of(&made), Own::Seat);
-    assert_eq!(Own::of(&owner), Own::Owner);
-    assert_eq!(Own::of(&person()), Own::Person);
+    assert_eq!(SeatAccount::of(&made.kind), SeatAccount::Made);
+    assert_eq!(SeatAccount::of(&owner.kind), SeatAccount::Owner);
+    assert_eq!(SeatAccount::of(&person().kind), SeatAccount::Person);
     for (seat, ours, yields) in [
         (made, true, false),
         (owner, false, true),
         (person(), false, true),
     ] {
-        let kind = Own::of(&seat);
+        let kind = SeatAccount::of(&seat.kind);
         assert_eq!(
-            (kind.ours(), kind.yields_to_the_desk()),
+            (kind.made(), seat.kind.yields_to_the_desk()),
             (ours, yields),
             "{kind:?}"
         );
+    }
+}
+
+/// What every rule about a row's kind answers, each in the words of the sites that decide it.
+#[derive(Debug, PartialEq)]
+struct Rules {
+    owner: bool,
+    /// On a person's own account: the console's release wording.
+    person: bool,
+    /// Starts only on its person's proof: no autostart, keep-warm, door or dial start.
+    proof: bool,
+    /// Keep-warm may start it and the idle stop end it.
+    upkeep: bool,
+    own: SeatAccount,
+    ours: bool,
+    yields: bool,
+    /// Windows: an account the supervisor made, marked by comment.
+    windows_ours: bool,
+    /// Windows: the host runs with `PUNKTFUNK_SEAT_OWN_ACCOUNT`.
+    own_marker: bool,
+    uid: Option<u32>,
+    sid: Option<String>,
+    /// Release takes the account out of Remote Desktop Users, and takes the console deny off.
+    release: (bool, bool),
+}
+
+fn rules(seat: &Seat) -> Rules {
+    let kind = &seat.kind;
+    let own = SeatAccount::of(kind);
+    Rules {
+        owner: kind.is_owner(),
+        person: kind.is_person(),
+        proof: kind.starts_on_proof(),
+        upkeep: kind.upkeep(),
+        own,
+        ours: own.made(),
+        yields: kind.yields_to_the_desk(),
+        windows_ours: kind.supervisor_owns_account(),
+        own_marker: kind.is_person(),
+        uid: kind.uid(),
+        sid: kind.sid().map(Into::into),
+        release: (
+            kind.adopted().rdp_granted,
+            !kind.adopted().console_deny_kept,
+        ),
+    }
+}
+
+/// One row per kind: a made seat, the owner's, a person's own Linux and Windows account.
+#[test]
+fn row_kind_policy_table() {
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+    let made = Seat {
+        kind: RowKind::made(),
+        ..person()
+    };
+    let owner = Seat {
+        kind: RowKind::owner().prepared(1000),
+        ..person()
+    };
+    let windows = Seat {
+        kind: RowKind::windows_person(SID.into()).with_adopted(Adopted {
+            rdp_granted: true,
+            console_deny_kept: true,
+        }),
+        ..person()
+    };
+    let table = [
+        (
+            made,
+            Rules {
+                owner: false,
+                person: false,
+                proof: false,
+                upkeep: true,
+                own: SeatAccount::Made,
+                ours: true,
+                yields: false,
+                windows_ours: true,
+                own_marker: false,
+                uid: None,
+                sid: None,
+                release: (false, true),
+            },
+        ),
+        (
+            owner,
+            Rules {
+                owner: true,
+                person: false,
+                proof: false,
+                upkeep: false,
+                own: SeatAccount::Owner,
+                ours: false,
+                yields: true,
+                windows_ours: false,
+                own_marker: false,
+                uid: Some(1000),
+                sid: None,
+                release: (false, true),
+            },
+        ),
+        (
+            person(),
+            Rules {
+                owner: false,
+                person: true,
+                proof: true,
+                upkeep: false,
+                own: SeatAccount::Person,
+                ours: false,
+                yields: true,
+                windows_ours: false,
+                own_marker: true,
+                uid: Some(1500),
+                sid: None,
+                release: (false, true),
+            },
+        ),
+        (
+            windows,
+            Rules {
+                owner: false,
+                person: true,
+                proof: false,
+                upkeep: true,
+                own: SeatAccount::Person,
+                ours: false,
+                yields: true,
+                windows_ours: false,
+                own_marker: true,
+                uid: None,
+                sid: Some(SID.into()),
+                release: (true, false),
+            },
+        ),
+    ];
+    for (seat, expected) in table {
+        assert_eq!(rules(&seat), expected, "{seat:?}");
     }
 }
 
@@ -325,7 +463,7 @@ fn the_login_shell_is_the_passwd_row_s_last_field() {
 /// start whose login socket doesn't carry PID 1's context.
 #[test]
 fn only_a_password_start_goes_through_the_login_helper() {
-    use handover::Label;
+    use login_password::Label;
     let password = Secret::new("hunter2 Bärbel".into());
     let init = "system_u:system_r:init_t:s0".to_owned();
     let labelled = Label::Init(init.clone());
@@ -344,9 +482,10 @@ fn only_a_password_start_goes_through_the_login_helper() {
     assert_eq!(login_with(Some(&password), &Label::Missing, false), None);
 }
 
-/// The helper's end decides what a failed start through it does: every end before a session
-/// falls back, PAM's refusal of what the gate admitted also trips the helper off, anything else
-/// is the seat's failure. A plain start never reads the helper's codes.
+/// How the login helper ended decides what a failed start through it does. Every end before a
+/// session falls back to the plain start. When PAM refuses a password that the gate let
+/// through, the helper is also switched off. Any other end is the seat's own failure. A plain
+/// start never reads the helper's codes.
 #[test]
 fn a_start_through_the_login_helper_reads_its_end() {
     let seat = person();
@@ -365,9 +504,10 @@ fn a_start_through_the_login_helper_reads_its_end() {
     }
 }
 
-/// The login drop-in runs the helper as root (`!`: the unit's `User=` stays, only the switch to
-/// it is skipped) with no restart, in the SELinux context it is given, and carries no secret; a
-/// path a unit file can't hold verbatim gets none.
+/// The login drop-in runs the helper as root, with no restart, in the SELinux context it is
+/// given, and it carries no secret. The `!` prefix does the root part: the unit's `User=` stays,
+/// and only the switch to that user is skipped. A path that a unit file can't hold verbatim
+/// gets no drop-in.
 #[test]
 fn the_login_drop_in_runs_the_helper_and_nothing_else() {
     let helper = Path::new("/usr/libexec/punktfunk/punktfunk-seats");
@@ -432,10 +572,10 @@ fn a_failed_start_leaves_no_login_drop_in() {
         "the start ran with the drop-in"
     );
     assert!(!left, "the drop-in went with the failed start");
-    assert!(!rig.backend.inner.handover.waits("jdoe"));
+    assert!(!rig.backend.inner.login_passwords.waits("jdoe"));
 }
 
-/// PAM refusing in the helper what the gate admitted falls back to today's start, and the
+/// PAM refusing in the helper what the gate admitted falls back to the plain start, and the
 /// supervisor runs no helper again until it restarts.
 #[test]
 #[ignore = "needs root: writes the row's drop-ins under /run/systemd/system and /run/punktfunk"]

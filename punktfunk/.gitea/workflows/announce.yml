@@ -4,7 +4,8 @@
 # docs/releases/<tag>.md and are seeded into the Gitea release body at creation by the build
 # workflows (scripts/ci/gitea-release.sh), so the release is never noteless. Once every
 # platform's CI is green for a tag, dispatch this workflow with that tag: it re-asserts the notes
-# file over the live release and posts a formatted embed to #releases.
+# file over the live release and posts a formatted embed to #releases. It then attaches the
+# record of every check on the release commit, the release's stored test report.
 #
 # Manual on purpose — pressing "go" is the quality gate that says "all platforms built, notes are
 # final, tell the community." It is NOT wired to the tag push, so a half-built or failed release
@@ -33,10 +34,9 @@ jobs:
   announce:
     runs-on: ubuntu-24.04
     steps:
-      # SHA-pinned, unlike the plain `@v4` the build workflows use: this job holds
-      # UPDATE_MANIFEST_KEY — the Ed25519 key every host pins to decide whether an update is real —
-      # and a tag is mutable, so whoever can move it runs code in front of that key. Same style as
-      # the appleboy pins in deploy-services.yml; the trailing comment is the release it resolves to.
+      # SHA-pinned, not by tag: this job holds UPDATE_MANIFEST_KEY — the Ed25519 key every host
+      # pins to decide whether an update is real — and a tag is mutable, so whoever can move it
+      # runs code in front of that key. The trailing comment is the release it resolves to.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Publish the SIGNED stable update manifest — the moment every host's update check learns
@@ -54,6 +54,9 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
           UPDATE_MANIFEST_KEY: ${{ secrets.UPDATE_MANIFEST_KEY }}
+          # Post-quantum signers. Unset signs Ed25519 alone; set needs OpenSSL 3.5+ on the runner.
+          UPDATE_MANIFEST_MLDSA65_KEY: ${{ secrets.UPDATE_MANIFEST_MLDSA65_KEY }}
+          UPDATE_MANIFEST_SLHDSA256S_KEY: ${{ secrets.UPDATE_MANIFEST_SLHDSA256S_KEY }}
           # The Azure Artifact Signing certificate's subject CN — the publisher identity every
           # stable manifest binds (security-review 2026-08-31 H-3). A repo VARIABLE, not a
           # secret: it is public knowledge (it is in every signed installer).
@@ -90,8 +93,8 @@ jobs:
             exit 1
           }
           # The operator copies this leaf hash from the Windows signing-job log, not from the
-          # replaceable release asset. Schema-1 clients already enforce this field, so the first
-          # secure rollout protects old clients that do not understand authenticode_subject.
+          # replaceable release asset. Schema-1 clients already enforce this field, so it also
+          # protects old clients that do not understand authenticode_subject.
           LEAF_SHA="$(printf '%s' "$INPUT_AUTHENTICODE_SHA256" | tr 'A-F' 'a-f')"
           if ! printf '%s' "$LEAF_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
             echo "ERROR: authenticode_sha256 must be the 64-hex signing-job value" >&2
@@ -101,9 +104,10 @@ jobs:
             echo "ERROR: set AUTHENTICODE_SUBJECT to the stable signing certificate CN" >&2
             exit 1
           fi
-          # Azure Trusted Signing chains to the Microsoft Identity Verification Root CA 2020, which
-          # the Mozilla bundle does not carry, so the root is vendored and pinned; the timestamp
-          # chain roots there too. The pin is what keeps a verified signature past the 3-day leaf.
+          # Azure Artifact Signing chains to the Microsoft Identity Verification Root CA 2020,
+          # which the Mozilla bundle does not carry, so the root is vendored and pinned; the
+          # timestamp chain roots there too. The pin keeps a verified signature past the 3-day
+          # leaf.
           ROOT=ci/certs/microsoft-identity-verification-root-2020.pem
           VERIFY="$(osslsigncode verify \
             -CAfile "$ROOT" -TSA-CAfile "$ROOT" \
@@ -142,9 +146,17 @@ jobs:
           else
             echo "no arm64 installer on ${TAG} - publishing the x64 leg only"; A64_URL=""; A64_SHA=""
           fi
+          # The macOS host image is optional on a release too. A Mac host only links to it.
+          MAC_URL="https://git.unom.io/unom/punktfunk/releases/download/${TAG}/Punktfunk-Host-${VER}.dmg"
+          if curl -fsSL "$MAC_URL" -o /tmp/host.dmg; then
+            MAC_SHA="$(sha256sum /tmp/host.dmg | awk '{print $1}')"
+          else
+            echo "no macOS host image on ${TAG} - leaving it out of the manifest"; MAC_URL=""; MAC_SHA=""
+          fi
           CHANNEL=stable VERSION="$VER" REQUIRE_KEY=1 \
             WINDOWS_URL="$URL" WINDOWS_SHA256="$SHA" \
             WINDOWS_ARM64_URL="$A64_URL" WINDOWS_ARM64_SHA256="$A64_SHA" \
+            MACOS_ARM64_URL="$MAC_URL" MACOS_ARM64_SHA256="$MAC_SHA" \
             AUTHENTICODE_SHA256="$LEAF_SHA" AUTHENTICODE_SUBJECT="$AUTHENTICODE_SUBJECT" \
             NOTES_URL="https://git.unom.io/unom/punktfunk/releases/tag/${TAG}" \
             bash scripts/ci/publish-update-manifest.sh
@@ -191,3 +203,24 @@ jobs:
           # text spliced into the command line.
           INPUT_TAG: ${{ inputs.tag }}
         run: bash scripts/ci/discord-announce.sh "$INPUT_TAG"
+
+      # Run logs expire, a release asset does not. Last, so a forge error here turns the run red
+      # after the announcement and never stands in its way.
+      - name: Attach the check record to the release
+        env:
+          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "refusing to record checks for a tag that is not vX.Y.Z: $TAG" >&2; exit 1 ;;
+          esac
+          SHA="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n1 | cut -f1)"
+          [ -n "$SHA" ] || { echo "origin has no tag $TAG" >&2; exit 1; }
+          FILE="punktfunk-${TAG#v}-checks.json"
+          python3 scripts/ci/release-checks.py "$TAG" "$SHA" > "$FILE"
+          . scripts/ci/gitea-release.sh
+          RID=$(ensure_release "$TAG" "$TAG" auto)
+          upsert_asset "$RID" "$FILE"

@@ -10,18 +10,17 @@ use super::hosts::{self, CardPreset, Draft, HostRef};
 use super::library::open_library;
 use super::speed::SpeedState;
 use super::style::*;
-use super::{lucide, saved, Screen, Svc, Target};
+use super::{lucide, saved, ConnectRequest, Screen, Svc};
 use crate::trust::{HostEdit, KnownHosts, Settings};
-use pf_client_core::discovery::DiscoveredHost;
+use pf_client_core::discovery::Adverts;
 use pf_client_core::display_targets::{self, ScreenRow};
 use pf_client_core::host_actions::ActionInfo;
 use pf_client_core::host_status::Status;
 use pf_client_core::orchestrate::{self, HostTarget};
-use pf_client_core::start::{self, StartIn};
-use pf_client_core::trust::KnownHost;
+use pf_client_core::start::StartIn;
+use pf_client_core::trust::{AddrRow, KnownHost};
 use pf_fluent::Palette;
 use pf_l10n::{client, common, desktop, host};
-use std::collections::HashMap;
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -33,9 +32,9 @@ const FIELD_WIDTH_NARROW: f64 = 180.0;
 pub(crate) struct HostPageProps {
     pub(crate) svc: Svc,
     pub(crate) who: HostRef,
-    pub(crate) hosts: Vec<DiscoveredHost>,
-    /// Saved hosts the probe sweep reached, keyed by `KnownHost::card_key`.
-    pub(crate) probed: HashMap<String, bool>,
+    pub(crate) hosts: Adverts,
+    /// Who answered the last probe sweep as themselves.
+    pub(crate) probed: crate::trust::Presence,
     /// Bumped when a store write changes what the page shows.
     pub(crate) hosts_rev: u64,
     /// The width the page has beside the pane.
@@ -72,20 +71,19 @@ pub(crate) enum PageMsg {
 #[derive(Clone, Copy)]
 pub(crate) enum Field {
     Name,
-    Addr,
-    Port,
+    /// The box under the address list: what is typed becomes one more address of the host.
+    Add,
     Mac,
 }
 
 impl Field {
-    const ALL: [Field; 4] = [Field::Name, Field::Addr, Field::Port, Field::Mac];
+    const ALL: [Field; 3] = [Field::Name, Field::Add, Field::Mac];
 
-    /// The record's text for this box.
+    /// The record's text for this box. The Add box holds none: it empties once saved.
     fn stored(self, k: &KnownHost) -> String {
         match self {
             Field::Name => k.name.clone(),
-            Field::Addr => k.addr.clone(),
-            Field::Port => k.port.to_string(),
+            Field::Add => String::new(),
             Field::Mac => k.mac.join(", "),
         }
     }
@@ -94,8 +92,7 @@ impl Field {
     fn label(self) -> &'static str {
         match self {
             Field::Name => client::hosts_field_name(),
-            Field::Addr => client::hosts_field_address(),
-            Field::Port => client::hosts_field_port(),
+            Field::Add => client::hosts_address_add(),
             Field::Mac => client::hosts_field_mac(),
         }
     }
@@ -104,8 +101,7 @@ impl Field {
 #[derive(Default)]
 struct Fields {
     name: Draft<String>,
-    addr: Draft<String>,
-    port: Draft<String>,
+    add: Draft<String>,
     mac: Draft<String>,
 }
 
@@ -136,8 +132,7 @@ impl HostPage {
         let f = &mut self.fields;
         match field {
             Field::Name => &mut f.name,
-            Field::Addr => &mut f.addr,
-            Field::Port => &mut f.port,
+            Field::Add => &mut f.add,
             Field::Mac => &mut f.mac,
         }
     }
@@ -167,12 +162,13 @@ impl Component for HostPage {
         }
     }
 
-    fn view(&self, props: &HostPageProps, cx: &mut ViewContext<'_, Self>) -> View {
+    fn view(&self, props: &HostPageProps, cx: &mut ViewContext<Self>) -> View {
         host_page(self, props, cx.callback(|m: PageMsg| m))
     }
 }
 
-/// Save one field as typed. Untouched, it writes nothing; a pasted `address:port` moves both.
+/// Save one field as typed. Untouched, it writes nothing. The Add box gives the host one
+/// more address (`KnownHost::give_addr`), with the port of a pasted `address:port`.
 fn commit(
     svc: &Svc,
     who: &HostRef,
@@ -192,13 +188,9 @@ fn commit(
             name: Some(typed.to_string()),
             ..blank()
         }),
-        Field::Addr => HostEdit::parse_address(typed).map(|(addr, port)| HostEdit {
+        Field::Add => HostEdit::parse_address(typed).map(|(addr, port)| HostEdit {
             addr: Some(addr),
             port,
-            ..blank()
-        }),
-        Field::Port => HostEdit::parse_port(typed).map(|port| HostEdit {
-            port: Some(port),
             ..blank()
         }),
         Field::Mac => HostEdit::parse_macs(typed).map(|macs| HostEdit {
@@ -209,11 +201,15 @@ fn commit(
     let saved = edit.and_then(|edit| {
         let r = KnownHosts::update(|known| {
             let h = who.index(known).and_then(|i| known.hosts.get_mut(i))?;
-            h.apply_edit(&edit);
+            if matches!(field, Field::Add) {
+                h.give_addr(edit.addr.as_deref().unwrap_or_default(), edit.port);
+            } else {
+                h.apply_edit(&edit);
+            }
             Some(HostRef::of(h))
         });
         svc.bump_hosts.call(());
-        r.map_err(|e| desktop::desktop_hostcard_save_failed(format!("{e:#}")))
+        r.map_err(|e| desktop::desktop_hosts_save_failed(format!("{e:#}")))
     });
     match saved {
         Err(sentence) => svc.set_status.call(sentence),
@@ -267,7 +263,9 @@ fn field_box(
 }
 
 /// A row that is a button: what it does on the left, its mark on the right. A `danger` row
-/// reads in the critical colour.
+/// reads in the critical colour. The button fills the row with square corners, so its fill
+/// under the pointer reaches the card's edge and the card rounds it; with the button's own
+/// border and padding (1 + 11, 5 and 6) the margin gives the insets and height of [`row`].
 fn action_row(
     pal: &Palette,
     title: &str,
@@ -307,15 +305,15 @@ fn action_row(
                 ))
                 .columns([GridLength::STAR, GridLength::Auto])
                 .column_spacing(16.0)
-                .margin(edges(1.0, 5.0, 1.0, 5.0))
-                .min_height(34.0),
+                .margin(edges(4.0, 6.0, 4.0, 5.0))
+                .min_height(32.0),
         )
         .style(ButtonStyle::Subtle)
+        .resource_overrides(corners(0.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .is_enabled(enabled)
         .on_click(click)
-        .margin(uniform(4.0))
         .into()
 }
 
@@ -358,20 +356,24 @@ fn host_page(page: &HostPage, props: &HostPageProps, msgs: Callback<PageMsg>) ->
         return notice_page(pal, None, client::lib_host_not_saved(), "", Vec::new());
     };
     let settings = Settings::load();
-    let online = props.probed.get(&k.card_key()).copied().unwrap_or(false);
-    hosts::keep_warm(k, &props.hosts, online);
+    let online = props.probed.online(&k.card_key());
     let status = hosts::status_of(k, online, settings.auto_wake);
-    let target = Target {
+    let target = ConnectRequest {
         host: HostTarget::from(k),
-        ..Target::default()
+        ..ConnectRequest::default()
     };
     let presets = CardPreset::catalog();
+    // This device's own host: no presets, no screen, nothing that streams it.
+    let streams = !hosts::is_here(&target.host);
 
     let mut body: Vec<View> = vec![header(svc, k, &status, &target, online)];
-    body.extend(presets_group(svc, k, &props.who, &presets));
-    body.extend(screen_groups(svc, k, &target, &presets, online));
+    if streams {
+        body.extend(presets_group(svc, k, &props.who, &presets));
+        body.extend(screen_groups(svc, k, &target, &presets, online));
+    }
+    body.extend(addresses_group(page, props, k, &msgs));
     body.extend(connection_group(page, props, k, &target, &msgs));
-    body.extend(pairing_group(svc, k, &known, &settings, &target, &msgs));
+    body.extend(pairing_group(svc, k, &settings, &target, &msgs));
     body.extend(power_group(svc, k, &target, online, &msgs));
     // The upload authenticates with the paired identity, to a host that answers.
     let logs = action_row(
@@ -415,8 +417,15 @@ fn host_page(page: &HostPage, props: &HostPageProps, msgs: Callback<PageMsg>) ->
         .content_dialog(confirm_dialog(svc, &props.who, k, &target, page, msgs))
 }
 
-/// The page's head: the host's tile, name and state, then what a card's click does.
-fn header(svc: &Svc, k: &KnownHost, status: &Status, target: &Target, online: bool) -> View {
+/// The page's head: the host's tile, lit as its card's is, its name and state, then what a
+/// card's click does. This device's own host has no Connect: its library is the way in.
+fn header(
+    svc: &Svc,
+    k: &KnownHost,
+    status: &Status,
+    target: &ConnectRequest,
+    online: bool,
+) -> View {
     let pal = &svc.pal;
     let connect = icon_button(
         "play",
@@ -430,7 +439,10 @@ fn header(svc: &Svc, k: &KnownHost, status: &Status, target: &Target, online: bo
         let (svc, target) = (svc.clone(), target.clone());
         move || hosts::connect_saved(&svc, target.clone(), online)
     });
-    let mut acts: Vec<View> = vec![connect.into()];
+    let mut acts: Vec<View> = Vec::new();
+    if !hosts::is_here(&target.host) {
+        acts.push(connect.into());
+    }
     // The library needs the paired identity.
     if k.paired {
         acts.push(
@@ -444,7 +456,7 @@ fn header(svc: &Svc, k: &KnownHost, status: &Status, target: &Target, online: bo
     }
     let words = vstack((
         page_title(&k.name),
-        hosts::status_line(pal, status),
+        hosts::status_line(pal, status, None),
         hstack(acts).spacing(8.0).margin(edges(0.0, 10.0, 0.0, 0.0)),
     ))
     .spacing(4.0)
@@ -452,8 +464,7 @@ fn header(svc: &Svc, k: &KnownHost, status: &Status, target: &Target, online: bo
     .vertical_alignment(VerticalAlignment::Center);
     Grid::new()
         .children((
-            host_tile(pal, &k.name, &k.os, !k.fp_hex.is_empty(), 64.0)
-                .opacity(if online { 1.0 } else { 0.55 })
+            host_tile(pal, &k.name, &k.os, status.tile(!k.fp_hex.is_empty()), 64.0)
                 .grid_column(0)
                 .vertical_alignment(VerticalAlignment::Top),
             words,
@@ -545,7 +556,7 @@ fn presets_group(svc: &Svc, k: &KnownHost, who: &HostRef, presets: &[CardPreset]
 fn screen_groups(
     svc: &Svc,
     k: &KnownHost,
-    target: &Target,
+    target: &ConnectRequest,
     presets: &[CardPreset],
     online: bool,
 ) -> Vec<View> {
@@ -598,12 +609,101 @@ fn screen_groups(
     out
 }
 
-/// How to reach the host, edited in place.
+/// The host's addresses: the one in use, the ones the player gave and the ones the host was
+/// found at, then the box that adds one and the Keep this address switch. A row not in use
+/// offers Use while that switch is on, since the app then never switches by itself, and one
+/// the player gave offers Remove.
+fn addresses_group(
+    page: &HostPage,
+    props: &HostPageProps,
+    k: &KnownHost,
+    msgs: &Callback<PageMsg>,
+) -> Vec<View> {
+    let (svc, pal) = (&props.svc, &props.svc.pal);
+    // A click's edit of this record. The page follows a record whose address moved.
+    let act = |r: &AddrRow, edit: fn(&mut KnownHost, &str, u16)| {
+        let (svc, who) = (svc.clone(), props.who.clone());
+        let (addr, port) = (r.addr.clone(), r.port);
+        move || {
+            let r = KnownHosts::update(|known| {
+                let h = who.index(known).and_then(|i| known.hosts.get_mut(i))?;
+                edit(h, &addr, port);
+                Some(HostRef::of(h))
+            });
+            svc.bump_hosts.call(());
+            if let Some(now) = saved(r, &svc.set_status, None).flatten() {
+                svc.set_host_page.call(Some(now));
+            }
+        }
+    };
+    let mut rows: Vec<View> = (k.addr_rows().iter())
+        .map(|r| {
+            let mut buttons: Vec<View> = Vec::new();
+            if k.keep_addr && !r.in_use {
+                let use_it = act(r, |h, addr, port| {
+                    h.move_to(addr, port);
+                });
+                buttons.push(button(client::hosts_address_use()).on_click(use_it).into());
+            }
+            if r.added && !r.in_use {
+                let remove = act(r, |h, addr, port| {
+                    h.remove_addr(addr, port);
+                });
+                buttons.push(
+                    mark_button("trash-2", client::hosts_address_remove())
+                        .style(ButtonStyle::Subtle)
+                        .on_click(remove)
+                        .tooltip(client::hosts_address_remove()),
+                );
+            }
+            row(
+                pal,
+                &r.text(),
+                Some(r.label()),
+                hstack(buttons).spacing(8.0),
+            )
+        })
+        .collect();
+    let keep = switch(pal, client::hosts_keep_address(), k.keep_addr, {
+        let (svc, who) = (svc.clone(), props.who.clone());
+        move |on: bool| {
+            let r = KnownHosts::update(|known| {
+                if let Some(h) = who.index(known).and_then(|i| known.hosts.get_mut(i)) {
+                    h.keep_addr = on;
+                }
+            });
+            saved(r, &svc.set_status, None);
+            svc.bump_hosts.call(());
+        }
+    });
+    rows.push(row(
+        pal,
+        Field::Add.label(),
+        None,
+        field_box(
+            props,
+            Field::Add,
+            &page.fields.add,
+            client::hosts_field_address_placeholder(),
+            msgs,
+        ),
+    ));
+    rows.push(row(
+        pal,
+        client::hosts_keep_address(),
+        Some(client::hosts_keep_address_hint()),
+        keep,
+    ));
+    group(pal, client::hosts_addresses_title(), rows, None)
+}
+
+/// The host's name, its Wake-on-LAN address and what the connection offers, edited in place.
+/// This device's own host shares no clipboard and has no speed test: nothing streams it.
 fn connection_group(
     page: &HostPage,
     props: &HostPageProps,
     k: &KnownHost,
-    target: &Target,
+    target: &ConnectRequest,
     msgs: &Callback<PageMsg>,
 ) -> Vec<View> {
     let (svc, pal) = (&props.svc, &props.svc.pal);
@@ -628,29 +728,14 @@ fn connection_group(
         }
     });
     let has_pin = !k.fp_hex.is_empty();
+    let streams = !hosts::is_here(&target.host);
     let link = pf_client_core::deeplink::DeepLink::for_host(k, None, None).to_url();
-    let rows = vec![
+    let mut rows = vec![
         row(
             pal,
             Field::Name.label(),
             None,
             field(Field::Name, &f.name, client::hosts_field_name_placeholder()),
-        ),
-        row(
-            pal,
-            Field::Addr.label(),
-            None,
-            field(
-                Field::Addr,
-                &f.addr,
-                client::hosts_field_address_placeholder(),
-            ),
-        ),
-        row(
-            pal,
-            Field::Port.label(),
-            None,
-            field(Field::Port, &f.port, ""),
         ),
         row(
             pal,
@@ -664,6 +749,8 @@ fn connection_group(
             None,
             muted(pal, mgmt),
         ),
+    ];
+    let streamed = [
         row(
             pal,
             client::hostcard_share_clipboard(),
@@ -693,6 +780,11 @@ fn connection_group(
                 }
             },
         ),
+    ];
+    if streams {
+        rows.extend(streamed);
+    }
+    rows.extend([
         action_row(
             pal,
             client::hostcard_copy_link(),
@@ -724,18 +816,17 @@ fn connection_group(
                 }
             },
         ),
-    ];
+    ]);
     group(pal, client::hostcard_section_connection(), rows, None)
 }
 
-/// Whether this device is paired with the host, and what follows from it: the default host,
-/// who plays, and unpairing.
+/// Whether this device is paired with the host, and what follows from it: the default host as
+/// the player chose it, who plays, and unpairing.
 fn pairing_group(
     svc: &Svc,
     k: &KnownHost,
-    known: &KnownHosts,
     settings: &Settings,
-    target: &Target,
+    target: &ConnectRequest,
     msgs: &Callback<PageMsg>,
 ) -> Vec<View> {
     let pal = &svc.pal;
@@ -766,18 +857,16 @@ fn pairing_group(
             (true, false),
             {
                 let (svc, target) = (svc.clone(), target.clone());
+                // Pair with PIN offers the PIN alone.
                 move || {
-                    *svc.ctx.shared.target.lock().unwrap() = target.clone();
                     svc.set_status.call(String::new());
-                    svc.set_screen.call(Screen::Pair);
+                    super::pair::open(&svc.ctx, target.clone(), None, false, &svc.set_screen);
                 }
             },
         ),
     ];
     if k.paired {
-        // The host Start in opens on: the explicit pointer, or the only paired host unasked.
-        let default = start::default_host(settings, known)
-            .is_some_and(|i| known.hosts[i].id == k.id && k.id.is_some());
+        let default = hosts::chose_default(settings, k);
         let record = k.id.clone();
         rows.push(row(
             pal,
@@ -844,17 +933,18 @@ fn pairing_group(
 }
 
 /// Waking the host, and the host's own actions: sleep, restart, shut down, from what it said
-/// it lets this device do. A device without the grant sees none.
+/// it lets this device do. A device without the grant sees none. This device's own host is
+/// never woken from here.
 fn power_group(
     svc: &Svc,
     k: &KnownHost,
-    target: &Target,
+    target: &ConnectRequest,
     online: bool,
     msgs: &Callback<PageMsg>,
 ) -> Vec<View> {
     let pal = &svc.pal;
     let can_wake = !online && !k.mac.is_empty();
-    let mut rows = vec![action_row(
+    let wake = action_row(
         pal,
         client::hostcard_wake(),
         Some(match (online, k.mac.is_empty()) {
@@ -868,7 +958,11 @@ fn power_group(
             let target = target.clone();
             move || crate::wol::wake(&target.host.mac, target.host.addr.parse().ok())
         },
-    )];
+    );
+    let mut rows: Vec<View> = Vec::new();
+    if !hosts::is_here(&target.host) {
+        rows.push(wake);
+    }
     for a in pf_client_core::host_actions::cached(&k.fp_hex) {
         let why = match online {
             false => Some(desktop::desktop_hostcard_offline_hint().to_string()),
@@ -897,7 +991,7 @@ fn confirm_dialog(
     svc: &Svc,
     who: &HostRef,
     k: &KnownHost,
-    target: &Target,
+    target: &ConnectRequest,
     page: &HostPage,
     msgs: Callback<PageMsg>,
 ) -> ContentDialog {
@@ -946,7 +1040,7 @@ fn confirm_dialog(
                 Some(Confirm::Unpair) => {
                     if let Err(e) = orchestrate::unpair_host(|known| who.index(known)) {
                         svc.set_status
-                            .call(desktop::desktop_hostcard_save_failed(format!("{e:#}")));
+                            .call(desktop::desktop_hosts_save_failed(format!("{e:#}")));
                     }
                     svc.bump_hosts.call(());
                 }
@@ -957,7 +1051,7 @@ fn confirm_dialog(
 }
 
 /// Runs one of the host's own actions on a worker thread, the outcome on the status line.
-fn run_host_action(svc: &Svc, target: &Target, a: &ActionInfo) {
+fn run_host_action(svc: &Svc, target: &ConnectRequest, a: &ActionInfo) {
     let (action_id, label) = (a.id.clone(), a.label().to_string());
     if !a.available {
         // The host already said it cannot do this right now.
@@ -983,16 +1077,16 @@ fn run_host_action(svc: &Svc, target: &Target, a: &ActionInfo) {
                     .unwrap_or(pf_client_core::library::DEFAULT_MGMT_PORT),
                 target.host.port,
                 &identity,
-                target.host.fp_hex.as_deref().unwrap_or_default(),
+                target.host.pin_or_empty(),
                 &action_id,
                 &label,
             ));
         });
 }
 
-/// Uploads this device's log ring to the host. Blocking network (the library agent's 5 s
-/// connect / 10 s global budgets), so on a worker thread, the outcome on the status line.
-fn send_logs(svc: &Svc, target: &Target) {
+/// Uploads this device's log ring to the host. Blocking network (bounded by the timeouts of
+/// `pf_client_core::library::agent`), so on a worker thread, the outcome on the status line.
+fn send_logs(svc: &Svc, target: &ConnectRequest) {
     let identity = svc.ctx.identity.clone();
     let (svc, target) = (svc.clone(), target.clone());
     svc.note(client::hostcard_sending_logs(&target.host.name));
@@ -1011,7 +1105,7 @@ fn send_logs(svc: &Svc, target: &Target) {
                     target.host.port,
                 ),
                 &identity,
-                target.host.fp_hex.as_deref().unwrap_or_default(),
+                target.host.pin_or_empty(),
             ));
         });
 }

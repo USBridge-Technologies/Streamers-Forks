@@ -9,7 +9,7 @@
 //! A hardware cursor moves without DWM composing, so while the pool blends, a publish that
 //! changes what the client would see is DAMAGE: the cell marks itself dirty and wakes the
 //! pool's encode thread, which re-encodes its stash with the pointer where it is now
-//! (`encode/drive.rs`). No DDI here.
+//! (`pf_encode_session::drive`). No DDI here.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -40,6 +40,9 @@ pub struct CursorCell {
     /// The pool whose encode thread a dirty pointer wakes; `Weak` so a pool's life stays the
     /// monitor's business.
     waker: Mutex<Option<Weak<Pool>>>,
+    /// The host closed its encode session and no new one or channel has come since: nobody
+    /// reads the worker's publish, so it waits for the OS's signal alone.
+    idle: AtomicBool,
 }
 
 impl CursorCell {
@@ -55,6 +58,15 @@ impl CursorCell {
 
     pub fn set_armed(&self, armed: bool) {
         self.armed.store(armed, Ordering::Relaxed);
+    }
+
+    /// No reader since the last session closed (see the field).
+    pub fn idle(&self) -> bool {
+        self.idle.load(Ordering::Relaxed)
+    }
+
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Relaxed);
     }
 
     /// Flip the render model. Either edge is damage: on, the stash was encoded without a

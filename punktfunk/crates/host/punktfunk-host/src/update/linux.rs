@@ -157,14 +157,14 @@ fn system_copy_behind() -> Option<u64> {
     copy_behind(&built, &tip)
 }
 
-/// Deck source rebuild via `systemd-run` so the script's host restart cannot
-/// kill a child in our cgroup. Fail: we survive, the unit fails. Success: we
-/// die mid-poll; the `source_build` intent at next boot is the signal.
+/// Deck source rebuild in a transient user unit, so the script's host restart cannot kill it.
+/// The wrapper writes the script's exit status beside the log. Status 0 means the script queued
+/// our restart: the intent stays and boot reconcile records the outcome. Anything else fails.
 pub(super) fn run_apply_steamos(
     target_version: &str,
     serial: u64,
     stage: &dyn Fn(&'static str),
-) -> Result<(), (&'static str, String)> {
+) -> Result<(), jobs::ApplyFailed> {
     let home = std::env::var("HOME").map_err(|_| ("applying", "no $HOME".to_string()))?;
     let script = std::path::Path::new(&home).join("punktfunk/scripts/steamdeck/update.sh");
     if !script.exists() {
@@ -174,7 +174,8 @@ pub(super) fn run_apply_steamos(
                 "{} not found — is this the Deck on-device install?",
                 script.display()
             ),
-        ));
+        )
+            .into());
     }
     let log = pf_paths::config_dir()
         .join("logs")
@@ -182,6 +183,8 @@ pub(super) fn run_apply_steamos(
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let status = log.with_extension("status");
+    let _ = std::fs::remove_file(&status);
 
     jobs::write_json_atomic(
         &jobs::intent_path(),
@@ -203,9 +206,10 @@ pub(super) fn run_apply_steamos(
         Command::new("systemd-run")
             .args(["--user", "--collect", "--unit", UNIT, "bash", "-c"])
             .arg(format!(
-                "exec >> '{}' 2>&1; exec bash '{}' --pull",
+                "exec >> '{}' 2>&1; bash '{}' --pull; s=$?; echo $s > '{}'; exit $s",
                 log.display(),
-                script.display()
+                script.display(),
+                status.display()
             )),
     )
     .status();
@@ -213,17 +217,17 @@ pub(super) fn run_apply_steamos(
         Ok(s) if s.success() => {}
         Ok(s) => {
             let _ = std::fs::remove_file(jobs::intent_path());
-            return Err(("applying", format!("systemd-run exited {s}")));
+            return Err(("applying", format!("systemd-run exited {s}")).into());
         }
         Err(e) => {
             let _ = std::fs::remove_file(jobs::intent_path());
-            return Err(("applying", format!("launch systemd-run: {e}")));
+            return Err(("applying", format!("launch systemd-run: {e}")).into());
         }
     }
     stage("applying");
 
-    // Success restarts us before the unit goes inactive. Surviving this loop is fail or still-building.
-    let deadline = Instant::now() + Duration::from_secs(90 * 60);
+    // The script's last step queues our restart, so the unit ends before this process does.
+    let deadline = Instant::now() + Duration::from_secs(jobs::REBUILD_SECS);
     loop {
         std::thread::sleep(Duration::from_secs(5));
         let state = capture(pf_host_config::session::export_to(
@@ -242,17 +246,26 @@ pub(super) fn run_apply_steamos(
                              ends here; see {}",
                             log.display()
                         ),
-                    ));
+                    )
+                        .into());
                 }
             }
-            // Unit ended and we are still alive: the script never restarted us. An
-            // up-to-date tree still rebuilds and restarts, so this is a failed build.
+            _ if std::fs::read_to_string(&status).is_ok_and(|s| s.trim() == "0") => {
+                stage("restarting");
+                return Ok(());
+            }
+            // Non-zero, unreadable or missing status: the build failed or the unit was killed.
             _ => {
                 let _ = std::fs::remove_file(jobs::intent_path());
-                return Err((
-                    "applying",
-                    format!("the source rebuild failed — see {}", log.display()),
-                ));
+                return Err(jobs::ApplyFailed {
+                    code: Some("rebuild_failed".into()),
+                    log_path: Some(log.display().to_string()),
+                    ..(
+                        "applying",
+                        format!("the source rebuild failed — see {}", log.display()),
+                    )
+                        .into()
+                });
             }
         }
     }
@@ -296,6 +309,13 @@ pub(super) fn run_apply(
         }
     };
 
+    // The helper writes its result, then exits non-zero on a failure. A leftover record from an
+    // older run does not count.
+    let fresh: Option<HelperResult> = std::fs::read(HELPER_RESULT)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|r: &HelperResult| r.finished_unix + 5 >= started_unix);
+
     if !status.success() {
         let mut err = String::new();
         if let Some(mut stderr) = child.stderr.take() {
@@ -319,35 +339,23 @@ pub(super) fn run_apply(
                 ))
             });
         }
-        return Err((
-            "applying",
-            format!(
-                "update helper failed ({status}) — see \
-                 `journalctl -u punktfunk-update.service`. {err}"
-            ),
-        )
-            .into());
+        if fresh.as_ref().is_none_or(|r| r.ok) {
+            return Err((
+                "applying",
+                format!(
+                    "update helper failed ({status}) — see \
+                     `journalctl -u punktfunk-update.service`. {err}"
+                ),
+            )
+                .into());
+        }
     }
 
-    // Unit exit 0 is not enough: a leftover record from an old run must not count.
-    let result: HelperResult = std::fs::read(HELPER_RESULT)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or((
-            "applying",
-            format!("the update helper wrote no readable result at {HELPER_RESULT}"),
-        ))?;
-    if result.finished_unix + 5 < started_unix {
-        return Err((
-            "applying",
-            format!(
-                "the update helper's result record predates this run \
-                 ({} < {started_unix}) — it never wrote one",
-                result.finished_unix
-            ),
-        )
-            .into());
-    }
+    // Unit exit 0 is not enough: the helper must have written a result for this run.
+    let result = fresh.ok_or((
+        "applying",
+        format!("the update helper wrote no result for this run at {HELPER_RESULT}"),
+    ))?;
     if !result.ok {
         return Err(jobs::ApplyFailed {
             stage: "applying",
@@ -356,10 +364,14 @@ pub(super) fn run_apply(
                 .unwrap_or_else(|| "the update helper reported failure without detail".into()),
             code: result.error_code,
             params: result.error_params,
+            log_path: None,
         });
     }
 
     let current = crate::version::get();
+    // The build on disk, which the helper proved runs. It can be newer than this process even
+    // when this run changed nothing, after an earlier restart that never came.
+    let on_disk = result.after_version.split_whitespace().last();
     if result.staged {
         // rpm-ostree: new deployment activates on reboot. Durable now; do not restart.
         let _ = jobs::write_json_atomic(
@@ -378,7 +390,7 @@ pub(super) fn run_apply(
         );
         return Ok(());
     }
-    if !result.changed {
+    if !result.changed && on_disk.is_none_or(|v| v == current) {
         // Nothing newer on the channel (announce leads the mirrors). Not an error.
         let _ = jobs::write_json_atomic(
             &jobs::result_path(),
@@ -397,13 +409,8 @@ pub(super) fn run_apply(
         return Ok(());
     }
 
-    // On-disk binary changed and the helper already proved it runs. Intent crosses the restart.
-    let to = result
-        .after_version
-        .split_whitespace()
-        .last()
-        .unwrap_or(target_version)
-        .to_string();
+    // The intent crosses the restart.
+    let to = on_disk.unwrap_or(target_version).to_string();
     jobs::write_json_atomic(
         &jobs::intent_path(),
         &IntentRecord {
@@ -420,9 +427,9 @@ pub(super) fn run_apply(
 
     stage("restarting");
     // Web console and plugin runner first (own units), then us. `--no-block`: this process is
-    // the one restarting. `try-restart` leaves an opted-out runner off.
+    // the one restarting. `try-restart` leaves a console or runner the operator turned off off.
     for args in [
-        ["restart", "punktfunk-web.service"],
+        ["try-restart", "punktfunk-web.service"],
         ["try-restart", "punktfunk-scripting.service"],
         ["restart", "punktfunk-host.service"],
     ] {

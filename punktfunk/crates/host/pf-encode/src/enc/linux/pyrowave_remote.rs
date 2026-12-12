@@ -23,7 +23,6 @@ use crate::{AuChunk, ChromaFormat, EncodedFrame, Encoder, EncoderCaps};
 use anyhow::{bail, Context, Result};
 use pf_frame::{CapturedFrame, FramePayload};
 use pf_zerocopy::ipc::{self, resolve_worker_path, WorkerPath, ENCODE_WORKER_BIN as WORKER_BIN};
-use rustix::buffer::spare_capacity;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io;
@@ -62,8 +61,8 @@ enum Fail {
     /// Transport broke. Surfaces as `submit` `Err` so the host rebuild path runs;
     /// [`RemotePyroWave::reset`] is the one respawn.
     Dead(anyhow::Error),
-    /// Worker alive, this frame refused. Pin in-process: the raw-dmabuf degrade latch is a host
-    /// process-wide static, and an import failure noted inside the worker dies with it.
+    /// Worker alive, this frame refused: pin in-process. A refusal marked `capture_rebuild` has
+    /// already fed the capture's raw-dmabuf latch here in the host.
     Encode(String),
 }
 
@@ -249,31 +248,33 @@ impl Link {
     }
 }
 
-/// Dmabuf identity across frames: its inode, the key the zerocopy importer uses too.
 /// Whether an AU length the worker reports can be read out of its return buffer. An honest
 /// worker never returns an empty AU.
 fn au_len_in_buffer(len: usize, buffer: u64) -> bool {
     len != 0 && len as u64 <= buffer
 }
 
+/// Dmabuf identity across frames: its inode, the key the zerocopy importer uses too.
 fn dmabuf_key(fd: BorrowedFd) -> io::Result<u64> {
     Ok(pf_zerocopy::fd_identity(fd)?.1)
 }
 
-/// The first `len` bytes of `file`, with no zero pass over the `Vec`. The read is positioned:
-/// the worker holds the same open file, so a cursor read would move its offset too. A file
-/// shorter than `len` is an `UnexpectedEof`.
+/// The first `len` bytes of `file`, in a buffer from [`crate::au_pool`]: a reused buffer is
+/// zero-filled only where it grows. The read is positioned: the worker holds the same open
+/// file, so a cursor read would move its offset too. A file shorter than `len` is an
+/// `UnexpectedEof`.
 fn read_au(file: &File, len: usize) -> io::Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(len);
-    while data.len() < len {
-        let at = data.len() as u64;
-        match rustix::io::pread(file, spare_capacity(&mut data), at) {
+    let mut data = crate::au_pool::take();
+    data.resize(len, 0);
+    let mut filled = 0;
+    while filled < len {
+        match rustix::io::pread(file, &mut data[filled..], filled as u64) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Ok(n) => filled += n,
+            Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
-    data.truncate(len);
     Ok(data)
 }
 
@@ -444,9 +445,15 @@ pub(crate) fn open_preferring_worker(
     let hs = match spawn_link(&path, &params, bitrate_bps) {
         Ok(hs) => hs,
         Err(e) => {
+            // A group the account joined while logged in counts only from its next login.
+            let denied = e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            });
             tracing::warn!(
                 worker = %path.display(),
                 error = %format!("{e:#}"),
+                next_login_may_fix = denied,
                 "pyrowave: the encode worker did not come up — encoding in-process at default \
                  GPU priority"
             );
@@ -465,10 +472,8 @@ pub(crate) fn open_preferring_worker(
             device = %hs.device,
             worker = %path.display(),
             "pyrowave: every global queue priority class was refused — encoding at default \
-             priority. The GPU-preemption lever is INERT without CAP_SYS_NICE on the encode \
-             WORKER binary (never on punktfunk-host — a capability there makes the host \
-             unidentifiable to KWin and kills desktop streaming); PYROWAVE_QUEUE_PRIORITY=off \
-             silences this"
+             priority; the encode worker needs CAP_SYS_NICE, and punktfunk-host must not carry \
+             it (KWin stops identifying the host); PYROWAVE_QUEUE_PRIORITY=off silences this"
         ),
         PriorityOutcome::NotRequested => tracing::info!(
             device = %hs.device,
@@ -510,7 +515,7 @@ pub(crate) struct RemotePyroWave {
     /// leftovers from the fallback, which [`Self::poll_whole`] drains first.
     pending: VecDeque<EncodedFrame>,
     /// One respawn per session. After that, in-process: a worker that dies twice will keep dying,
-    /// and burning the host's five-reset budget on it costs the session.
+    /// and burning the host's reset budget (`MAX_ENCODER_RESETS`) on it costs the session.
     respawn_used: bool,
 }
 
@@ -609,8 +614,8 @@ impl Encoder for RemotePyroWave {
                     return Err(e.context("pyrowave encode worker"));
                 }
                 Err(Fail::Encode(message)) => {
-                    // Worker alive but refused this frame. Re-run in-process: the recovery
-                    // machinery (raw-dmabuf degrade latch is a host-process static) lives here.
+                    // Worker alive but refused this frame. Re-run it in-process; an import
+                    // refusal already fed the capture's latch through `capture_rebuild`.
                     self.pin_inline(&format!("the worker failed a frame: {message}"));
                 }
             }
@@ -659,6 +664,10 @@ impl Encoder for RemotePyroWave {
 
     fn note_confirmed(&mut self, _acked: Option<crate::Acked>) {
         // Intra-only: no reference to keep.
+    }
+
+    fn set_wave_heals(&mut self, _heals: bool) {
+        // Intra-only: every frame is a whole picture, so no wave ever starts.
     }
 
     fn set_pipelined(&mut self, _on: bool) -> bool {
@@ -1075,7 +1084,7 @@ mod tests {
 
     /// Ladder rung: a dead worker gets one respawn from `reset`, then the session is in-process.
     /// Driven with a dead socket and `/bin/false` so the respawn attempt is real and fails. A
-    /// proxy that retried every `reset` would burn the host's five-reset recovery budget.
+    /// proxy that retried every `reset` would burn the host's reset budget (`MAX_ENCODER_RESETS`).
     #[test]
     fn reset_respawns_the_worker_at_most_once() {
         let (host, peer) = ipc::socketpair_seqpacket().unwrap();

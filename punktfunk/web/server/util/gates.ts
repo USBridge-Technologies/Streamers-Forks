@@ -13,6 +13,8 @@ import removePost, {
 import exportPost from "../routes/api/v1/emulators/[id]/saves/export.post";
 import importPost from "../routes/api/v1/emulators/[id]/saves/import.post";
 import relayPost from "../routes/api/v1/events/relay.post";
+import handoffReportPost from "../routes/api/v1/game/handoff/[token].post";
+import handoffPost from "../routes/api/v1/game/handoff.post";
 import holdReleasePost from "../routes/api/v1/game/holds/[token]/release.post";
 import hooksPut from "../routes/api/v1/hooks.put";
 import settingsPatch, {
@@ -27,6 +29,7 @@ import decidePost, {
 } from "../routes/api/v1/plugin-access/[plugin]/decide.post";
 import pluginPut from "../routes/api/v1/plugins/[id].put";
 import { when as setsPin } from "../routes/api/v1/profiles/[id]/lock.post";
+import steamEntriesPut from "../routes/api/v1/steam/entries.put";
 import installPost from "../routes/api/v1/store/install.post";
 import sourcesPut from "../routes/api/v1/store/sources/[name].put";
 import type { When } from "./confirm";
@@ -92,6 +95,8 @@ const REFETCH = "stops or removes a download: saves stay";
 const REFRESH = "re-reads a source the host already trusts";
 const PUBLIC = "open on the host too: a device proving its pairing";
 const SIGNS_OUT = "signs a device out of a profile: only takes access away";
+const HANDS_PAD =
+	"moves a game controller between this PC and a seat: the host gives away nothing else";
 const DEVICE_ONLY =
 	"the host answers a paired device for its own unlock, never the console";
 const VERIFIED = "fetched from its own release channel and verified";
@@ -100,15 +105,19 @@ const LAUNCHES = "what every launch of that emulator already does";
 const DOWNLOADS = "an installed plugin downloads its own title";
 const INSTALLED =
 	"starts only installed plugins: each install was the decision";
+const LISTED =
+	"starts only a title the library lists: adding the entry was the decision";
 const ADMITS_NONE =
 	"makes a seat but admits no device; removing one is gated. A Windows password it carries is one the caller already holds";
 const PERSON_TICKET =
-	"open on a seat host too: a ticket only the person's own account signs";
+	"redeems a ticket only the person's own account signs; a seat host takes it with the box's admin token alone";
 const ASKS = "asks a seat host whose a session is: grants nothing";
 const OWN_LANE =
 	"the person's own seat host takes it on their session, and runs it as their account";
 const RESEALS =
 	"a setting, a label, or a Windows password the caller already holds: no command, device or identity in it";
+const PLUGIN_ONLY =
+	"acts for a plugin's own token alone: the host answers the console's bearer 403";
 
 export const GATES: readonly Route[] = [
 	gated("POST", "actions/{id}"),
@@ -139,6 +148,9 @@ export const GATES: readonly Route[] = [
 	gated("POST", "emulators/{id}/saves/export", exportPost),
 	gated("POST", "emulators/{id}/saves/import", importPost),
 	open("POST", "game/end", STEERS),
+	open("POST", "game/launch", LISTED),
+	refused("POST", "game/handoff", handoffPost),
+	refused("POST", "game/handoff/{token}", handoffReportPost),
 	refused("POST", "game/holds/{token}/release", holdReleasePost),
 	refused("POST", "events/relay", relayPost),
 	open("PUT", "gpus/preference", SETTING),
@@ -176,6 +188,8 @@ export const GATES: readonly Route[] = [
 	open("POST", "native/pending/{id}/deny", NARROWS),
 	gated("POST", "pair/pin"),
 	open("POST", "plugin-access/requests", REPORT),
+	open("POST", "plugin-access/net/change", PLUGIN_ONLY),
+	open("PUT", "plugin-access/net/file", PLUGIN_ONLY),
 	ownLane(
 		onlyWhen(
 			allows,
@@ -189,6 +203,8 @@ export const GATES: readonly Route[] = [
 	open("POST", "profiles", ADMITS_NONE),
 	open("PUT", "profiles/default", SETTING),
 	gated("PUT", "profiles/door"),
+	open("PUT", "profiles/pads/{key}", HANDS_PAD),
+	open("PUT", "profiles/pads/{key}/label", SETTING),
 	gated("PUT", "profiles/seating"),
 	open("PUT", "profiles/{id}", RESEALS),
 	gated("DELETE", "profiles/{id}"),
@@ -218,6 +234,7 @@ export const GATES: readonly Route[] = [
 	open("POST", "stats/capture/start", RECORD),
 	open("POST", "stats/capture/stop", RECORD),
 	open("DELETE", "stats/recordings/{id}", RECORD),
+	refused("PUT", "steam/entries", steamEntriesPut),
 	ownLane(gated("POST", "store/install", installPost)),
 	open("POST", "store/refresh", REFRESH),
 	open("POST", "store/runtime", INSTALLED),

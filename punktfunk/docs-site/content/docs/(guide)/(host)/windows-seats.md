@@ -3,8 +3,9 @@ title: Seats on Windows
 description: Let several people play on one Windows Server PC at the same time, each on a desktop of their own — what it needs, how to set it up from a fresh install, and what to do when a seat won't start.
 ---
 
-A seat gives a [profile](/docs/profiles) a Windows desktop of its own, so two to four people can
-play on one PC **at the same time**, each with their own games, Steam and saves. Playing at the
+A seat gives a [profile](/docs/profiles) a Windows desktop of its own, so several people can
+play on one PC **at the same time**, each with their own games, Steam and saves.
+[How many](/docs/profiles#how-many-seats) is the host's **Seat limit**. Playing at the
 same time needs **Windows Server** ([Windows 11](#windows-11)). If the people sharing the PC take
 turns, you want [take-turns profiles](/docs/profiles#on-windows) instead, on any edition of Windows.
 
@@ -18,7 +19,7 @@ turns, you want [take-turns profiles](/docs/profiles#on-windows) instead, on any
 | Licences | A Remote Desktop Services CAL for every player: [Microsoft's rules](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/rds-client-access-license). Windows runs 120 days without a licence server. After that, seats sign in only with CALs from [one](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/rds-activate-license-server). **Doctor** counts the days down. |
 | Steam | Installed in its usual folder, `C:\Program Files (x86)\Steam`, and opened once. Seats get their sound from it, and their Steam games. |
 
-Each seat is a Windows account of its own, `pf_seat1` to `pf_seat4`, made and managed by Punktfunk.
+Each seat is a Windows account of its own, `pf_seat1` to `pf_seat8`, made and managed by Punktfunk.
 Nobody signs in to those accounts by hand.
 
 A seat can sign in to an account this PC already has instead: one of its standard accounts, with
@@ -72,7 +73,7 @@ Windows signs the seat in. [Moonlight](/docs/moonlight) and other apps that can'
 play on the owner's desktop. A seat carries the game's sound; a player's microphone doesn't reach
 a seat.
 
-On **Profiles**, a seat's card has **Start**, **Stop** and **End session**. A seat nobody plays on
+On **Profiles**, a seat's card has **Start**, **Stop** and **End stream**. A seat nobody plays on
 stops after **Stop an idle seat after** under **Host** → **Seats**. The rest a seat shares with
 Linux seats is under [What a seat can do](/docs/profiles#what-a-seat-can-do).
 
@@ -100,6 +101,10 @@ seat.
 Sign in to Steam once on each seat. One Steam account can play on one seat at a time, so each player
 needs an account of their own; [Steam Families](https://store.steampowered.com/families) shares the
 games. Seats install nothing twice: their Steam lists the PC's game folders first.
+
+A seat Punktfunk made also finds the non-Steam games added to the PC's Steam in its own Steam, with
+their art and launch options. It gets the ones its account can open; a game kept in someone's user
+folder stays theirs. A seat picks up a change the next time it starts.
 
 Don't pin `steam.exe` from `C:\Program Files (x86)\Steam` on a seat, or start it from File Explorer:
 that starts the PC's Steam and closes the other one.
@@ -150,11 +155,11 @@ Licensing** alone isn't enough: Session Host is its own part of the Remote Deskt
 A seat starting puts it back. If the line stays, turn seats off and on under **Profiles** →
 **Seats**.
 
-### Remote Desktop's certificate has changed
+### Remote Desktop answered with a certificate that isn't this host's
 
-Windows renews the certificate Remote Desktop presents when it expires or the PC is renamed.
-Seats only sign in to the one they recorded. Turn seats off and on under **Profiles** →
-**Seats** to record the new one.
+Seats sign in only to a certificate this PC holds for Remote Desktop, and take up a renewed one
+by themselves. Another program is answering on Remote Desktop's port: close it, then start the
+seat again.
 
 ### The seat didn't start in time
 
@@ -191,6 +196,25 @@ Two cases Windows leaves open: a seat's Windows.Gaming.Input games still list an
 plugged into the PC, without its input; and an Xbox controller plugged into the PC while a seat
 already has its controller makes that seat's controller player 2 in XInput games until the seat's
 next connection.
+
+### A controller given to a profile
+
+[Give a controller plugged into the PC to a profile](/docs/profiles#give-a-controller-plugged-into-the-pc-to-a-profile)
+works on Windows too. Windows hides a given controller from the PC's desktop and from the other
+seats; it doesn't close it to them. So these differ from Linux:
+
+- **Raw Input at the PC.** A game or a browser tab on the PC's desktop that reads controllers
+  through Raw Input still gets the controller's input. Steam and games that use XInput,
+  DirectInput or GameInput there don't list it.
+- **Xbox controllers.** Windows.Gaming.Input games on the PC's desktop still list a given Xbox
+  controller.
+- **Sound.** The controller's own sound card stays with the PC. A DualSense's speaker and audio
+  haptics don't follow it to the seat.
+- **Right after plugging in.** The PC's desktop can list the controller for a moment before it
+  is hidden. An app there that opens it in that moment keeps it until the controller is
+  unplugged or changes hands.
+- **Ports.** A controller without a serial number is recognised by its USB port. A second
+  controller that reports another one's serial number counts as a controller of its own.
 
 ### A seat has no sound
 

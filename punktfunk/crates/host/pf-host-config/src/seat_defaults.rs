@@ -3,8 +3,9 @@
 //! The box resolves them from its own settings and writes [`FILE`] into its config dir, at start
 //! and after every settings write. A seat that follows the contract reads it from its trust dir,
 //! re-reading when the file changes, so a default reaches a running seat's next session. The
-//! Linux supervisor reads `library_writable` from the box's copy at each seat start. The box's
-//! upkeep reads the other two (kept warm, idle stop) from its own config. `dualsense_usbip` is
+//! Linux supervisor reads `library_writable` from the box's copy at each seat start, and
+//! `seat_limit` before it adds a seat. The box's upkeep reads the other two (kept warm, idle
+//! stop) from its own config. `dualsense_usbip` is
 //! the box's own switch handed on, not a Seats row. A seat's profile may hold session settings of
 //! its own in the box's library, which come before `end_on_game_exit`.
 
@@ -31,6 +32,13 @@ pub struct SeatDefaults {
     pub browser_origins: Vec<String>,
     /// Every app a Windows seat starts reads GameInput in the background.
     pub background_input: bool,
+    /// The box listens on IPv6, so each seat does: the door redirects a client to the address
+    /// it dialed.
+    pub ipv6: bool,
+    /// The box answers public IPv6 addresses (`PUNKTFUNK_IPV6_PUBLIC`), so each seat does.
+    pub ipv6_public: bool,
+    /// The most seats the box holds. No seat applies it: the Linux supervisor reads it.
+    pub seat_limit: usize,
 }
 
 /// The rows [`SeatDefaults::of`] reads. On a door they are the door's own: its file is the one
@@ -43,6 +51,8 @@ pub const ROWS: &[&str] = &[
     "webtransport",
     "webtransport_origins",
     "seat_background_input",
+    "ipv6",
+    "seat_limit",
 ];
 
 impl SeatDefaults {
@@ -55,6 +65,9 @@ impl SeatDefaults {
             browser: config.webtransport,
             browser_origins: config.webtransport_origins.clone(),
             background_input: config.seat_background_input,
+            ipv6: config.ipv6,
+            ipv6_public: config.ipv6_public,
+            seat_limit: config.seat_limit,
         }
     }
 
@@ -67,6 +80,9 @@ impl SeatDefaults {
             "browser": self.browser,
             "browser_origins": self.browser_origins,
             "background_input": self.background_input,
+            "ipv6": self.ipv6,
+            "ipv6_public": self.ipv6_public,
+            "seat_limit": self.seat_limit,
         })
     }
 
@@ -89,6 +105,11 @@ impl SeatDefaults {
                 .filter_map(|o| o.as_str().map(str::to_string))
                 .collect(),
             background_input: v["background_input"].as_bool().unwrap_or(true),
+            ipv6: v["ipv6"].as_bool().unwrap_or(false),
+            ipv6_public: v["ipv6_public"].as_bool().unwrap_or(false),
+            seat_limit: v["seat_limit"]
+                .as_u64()
+                .map_or(pf_paths::seat::DEFAULT_SEAT_LIMIT, |n| n as usize),
         }
     }
 }
@@ -154,6 +175,9 @@ mod tests {
             browser: true,
             browser_origins: vec!["https://box:47992".into()],
             background_input: false,
+            ipv6: true,
+            ipv6_public: true,
+            seat_limit: 8,
         };
         assert_eq!(SeatDefaults::from_json(&d.to_json()), d);
         assert_eq!(
@@ -166,6 +190,9 @@ mod tests {
                 browser: false,
                 browser_origins: Vec::new(),
                 background_input: true,
+                ipv6: false,
+                ipv6_public: false,
+                seat_limit: 6,
             }
         );
     }

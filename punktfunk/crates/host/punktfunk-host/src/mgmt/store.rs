@@ -1,10 +1,10 @@
 //! HTTP surface for the plugin **store**: catalogs, install/uninstall, sources, runner
 //! (design `plugin-store.md`). Domain logic is [`crate::store`].
 //!
-//! Auth is admin bearer + loopback, same as other mutations, and **denied to the plugin
-//! token** ([`super::auth::plugin_may_access`]). The deny is an exclusion-list carve-out;
-//! a test there pins it. A plugin that can install plugins can persist a helper outside
-//! its own constraints.
+//! Auth is a loopback bearer, the admin's or a person's on their own seat host, and **denied to
+//! the plugin token**: no store route is on [`super::auth::plugin_may_access`]'s allowlist,
+//! which `mgmt::tests::routes` pins. A plugin that can install plugins can persist a helper
+//! outside its own constraints.
 //!
 //! Handlers hop to `spawn_blocking`: catalog scans, fetches, and package-manager spawns
 //! would stall the runtime.
@@ -119,6 +119,11 @@ pub(crate) struct InstalledView {
     /// Revocation of the installed version. Reported, never auto-removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// The plugin uses the network on a host that can forward it a port of this computer
+    /// (Linux, macOS): the console offers to allow one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(required = false)]
+    pub takes_ports: bool,
 }
 
 /// Catalog `{source, id}` or a raw `spec` the operator owns.
@@ -288,7 +293,11 @@ fn build_installed(live: &[String]) -> Vec<InstalledView> {
                 .as_ref()
                 .map(|(e, _)| e.id.clone())
                 .or_else(|| store::plugin_id_for_pkg(&p.pkg));
+            let networked = (plugin_id.as_deref())
+                .and_then(crate::plugins::manifest::for_provider)
+                .is_some_and(|manifest| manifest.network);
             InstalledView {
+                takes_ports: crate::plugins::access::FORWARDS_PORTS && networked,
                 // No manifest record means the CLI put it there (`cli` tier).
                 tier: rec
                     .map(|r| r.tier)
@@ -350,18 +359,11 @@ fn an_update_is_only_ever_newer() {
 // ---------------------------------------------------------------- handlers
 
 /// What a seat host on a person's own account answers a plugin from outside the built-in source,
-/// and a catalog source: the code of its host message `apierr_<code>`, and its English.
-pub(super) const REVIEWED_ONLY: (&str, &str) = (
-    "plugin_own_account_unreviewed",
-    "Only plugins reviewed for the Punktfunk store install on a profile that uses an existing \
-     account, because they run as that person.",
-);
+/// and a catalog source.
+pub(super) const REVIEWED_ONLY: Code = Code("plugin_own_account_unreviewed");
 
 /// What a Windows seat host answers its person for a plugin from outside the built-in source.
-const SEAT_REVIEWED_ONLY: (&str, &str) = (
-    "plugin_seat_unreviewed",
-    "Only plugins reviewed for the Punktfunk store install from your own Punktfunk.",
-);
+const SEAT_REVIEWED_ONLY: Code = Code("plugin_seat_unreviewed");
 
 /// Why a plan of `tier` doesn't install, if it doesn't: a person's own account takes reviewed
 /// plugins alone on any lane, and so does a Windows seat's `person` lane. That store runs as
@@ -371,7 +373,7 @@ fn unreviewed(
     own_account: bool,
     windows_seat: bool,
     person: bool,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<Code> {
     match (tier, own_account, windows_seat && person) {
         (manifest::Tier::Verified, ..) => None,
         (_, true, _) => Some(REVIEWED_ONLY),
@@ -522,21 +524,13 @@ pub(crate) async fn install_plugin(
                 };
                 if let Some(why) = entry.incompatibility() {
                     let refusal = match why {
-                        index::Incompatible::Platforms(list) => ApiError::coded(
-                            "plugin_needs_platform",
-                            format!(
-                                "This plugin can't run on this host — requires {}",
-                                list.join(", ")
-                            ),
-                        )
-                        .param("platforms", list.join(", ")),
-                        index::Incompatible::Host(min) => ApiError::coded(
-                            "plugin_needs_newer_host",
-                            format!(
-                            "This plugin can't run on this host — needs Punktfunk {min} or newer"
-                        ),
-                        )
-                        .param("version", min),
+                        index::Incompatible::Platforms(list) => {
+                            let platforms = list.join(", ");
+                            ApiError::coded("plugin_needs_platform").param("platforms", platforms)
+                        }
+                        index::Incompatible::Host(version) => {
+                            ApiError::coded("plugin_needs_newer_host").param("version", version)
+                        }
                     };
                     return refusal.respond(StatusCode::BAD_REQUEST);
                 }
@@ -566,8 +560,8 @@ pub(crate) async fn install_plugin(
 
     let windows_seat = cfg!(windows) && pf_paths::seat::role().is_seat_host();
     let own = pf_paths::seat::own_account();
-    if let Some((code, why)) = unreviewed(plan.tier, own, windows_seat, lane == AuthLane::Person) {
-        return api_error_coded(StatusCode::FORBIDDEN, code, why);
+    if let Some(said) = unreviewed(plan.tier, own, windows_seat, lane == AuthLane::Person) {
+        return api_error_coded(StatusCode::FORBIDDEN, said.0);
     }
     match jobs::spawn_install(plan, st.plugin_tokens.clone()) {
         Ok(job) => (StatusCode::ACCEPTED, Json(JobRef { job })).into_response(),
@@ -635,7 +629,6 @@ fn job_running(e: &anyhow::Error) -> Response {
     api_error_logged(
         StatusCode::CONFLICT,
         "plugin_job_running",
-        "Another plugin operation is already running",
         &format!("{e:#}"),
     )
 }
@@ -848,12 +841,7 @@ pub(crate) async fn set_runtime(
     .await;
     match switched {
         Err(e) => e,
-        Ok(Err(e)) => api_error_logged(
-            StatusCode::BAD_REQUEST,
-            "host_error",
-            "The host hit an error",
-            &format!("{e:#}"),
-        ),
+        Ok(Err(e)) => api_error_logged(StatusCode::BAD_REQUEST, "host_error", &format!("{e:#}")),
         Ok(Ok(v)) => {
             crate::events::emit(crate::events::EventKind::StoreChanged);
             Json(v).into_response()

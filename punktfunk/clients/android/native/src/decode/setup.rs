@@ -139,14 +139,16 @@ pub(super) fn hdr_static(client: &NativeClient) -> Option<punktfunk_core::quic::
 /// returns each output when the input is consumed, with a fence that signals when the pixels are
 /// written. Opt-in until the glass gain is measured; the `pf.present` line's `fenceTailMs` is
 /// the codec time the HUD `decode` then no longer sees.
+/// `rtk-lowdelay` (standard plus `video-lowdelay-mode` whatever [`super::realtek`] read): the
+/// key a Realtek decoder gets on its own once the framework is found to read it.
 /// `adb shell setprop debug.punktfunk.low_latency_key mtk-boost`.
 pub(super) const LOW_LATENCY_KEY_PROP: &std::ffi::CStr = c"debug.punktfunk.low_latency_key";
 
-/// TV platforms that show half the stream rate, as (`ro.product.manufacturer`, `ro.product.device`):
-/// Philips' Pentonic 1000 sets (OLED809/810/888, PUS8508) and TCL's Pentonic 700 `G08` (C6K, C755,
-/// C805). Under the standard `low-latency` key their display stack registers the stream at the
-/// 120 Hz panel maximum, runs VRR only for HDMI inputs, and drops every other frame to fit the
-/// 60 Hz app output (HWC log `PqLink … => 1/2`). They get the `mtk-tv` profile.
+/// TV platforms players report showing half the stream rate, as (`ro.product.manufacturer`,
+/// `ro.product.device`): Philips' Pentonic 1000 sets (OLED809/810/888, PUS8508) and TCL's
+/// Pentonic 700 `G08` (C6K, C755, C805). On a MediaTek Sony, the standard `low-latency` key
+/// registers the stream at the 120 Hz panel maximum, VRR runs only for HDMI inputs, and every
+/// other frame of the 60 Hz app output drops (`PqLink … => 1/2`). These get the `mtk-tv` profile.
 const HALF_RATE_TVS: &[(&str, &str)] = &[("TPV", "PH1M_WW_9972"), ("TCL", "G08")];
 
 fn half_rate_tv() -> bool {
@@ -161,12 +163,26 @@ fn half_rate_tv() -> bool {
         .any(|(m, d)| maker.eq_ignore_ascii_case(m) && device == *d)
 }
 
+/// Whether this box decodes `codec` with no low-latency key ([`crate::codec_format::keyless`]).
+/// A profile named in [`LOW_LATENCY_KEY_PROP`] puts the keys back.
+pub(super) fn keyless_box(codec: u8) -> bool {
+    let prop = |name| sysprop(name).unwrap_or_default();
+    sysprop(LOW_LATENCY_KEY_PROP).is_none()
+        && crate::codec_format::keyless(
+            codec,
+            &prop(c"ro.product.manufacturer"),
+            &prop(c"ro.product.device"),
+            &prop(c"ro.product.model"),
+        )
+}
+
 /// The decoder's configure format: the mode, the stream rate (`frame-rate`, the standard key a
 /// decoder's clock table may read), an input buffer generous enough that a large keyframe AU is
 /// never truncated, the HDR static info, and the low-latency keys for `codec_name`.
 /// `keys` is `Some(aggressive)` for [`low_latency_keys`]' profile, `None` for no low-latency key
 /// at all. A `c2.mtk` decoder on a [`HALF_RATE_TVS`] platform swaps the `Some` profile for
-/// `mtk-tv`; [`LOW_LATENCY_KEY_PROP`] overrides either way.
+/// `mtk-tv`; [`LOW_LATENCY_KEY_PROP`] overrides either way. `low_delay` adds Realtek's key
+/// ([`super::realtek::low_delay`]) to the standard profile.
 /// ACodec ignores a refused `max-input-size`, so that key stays.
 pub(super) fn low_latency_format(
     mime: &str,
@@ -174,6 +190,7 @@ pub(super) fn low_latency_format(
     codec_name: &str,
     keys: Option<bool>,
     hdr_static: Option<&punktfunk_core::quic::HdrMeta>,
+    low_delay: bool,
 ) -> MediaFormat {
     let mut format = MediaFormat::new();
     format.set_str("mime", mime);
@@ -199,6 +216,9 @@ pub(super) fn low_latency_format(
         }
         if profile == "qti-fence" && !qti_fence_eligible(codec_name, sdk) {
             log::warn!("decode: qti-fence needs a c2.qti decoder on Android 13+");
+        }
+        if low_delay && profile == "standard" {
+            format.set_i32(super::realtek::KEY, 1);
         }
     }
     if let Some(meta) = hdr_static {

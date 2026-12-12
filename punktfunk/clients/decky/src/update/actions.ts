@@ -19,11 +19,12 @@ declare global {
   }
 }
 
-// PluginInstallType.UPDATE in decky-loader's browser.py (INSTALL=0/REINSTALL=1/UPDATE=2/…).
+// PluginInstallType.UPDATE in decky-loader 3.3.1's browser.py (INSTALL=0/REINSTALL=1/UPDATE=2/…).
 const INSTALL_TYPE_UPDATE = 2;
 
-/** The update state, checked on mount. The backend caches the check for 30 min and survives
- *  being offline; `check(true)` bypasses the cache for the explicit "Check for updates" button. */
+/** The update state, checked on mount. The backend caches the check (`_UPDATE_TTL_S`) and
+ *  survives being offline; `check(true)` bypasses the cache for the explicit "Check for
+ *  updates" button. */
 export function useUpdate() {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
@@ -88,11 +89,19 @@ export async function checkForUpdatesNow(
   toast(manual ? `${body} ${t("decky_update_client_manual_note")}` : body);
 }
 
-/** One line of user-facing copy for whatever `updateClient()` came back with. */
-function clientUpdateResultBody(r: Awaited<ReturnType<typeof updateClient>>): string {
+/** A failed client update, with the command that updates it by hand when there is one. */
+const clientUpdateFailed = (command: string): string =>
+  command ? t("decky_client_update_failed_run", { command }) : t("decky_client_update_failed");
+
+/** One line of user-facing copy for whatever `updateClient()` came back with. Nothing changed
+ *  while the check saw a newer version means the package source doesn't have it yet. */
+function clientUpdateResultBody(
+  r: Awaited<ReturnType<typeof updateClient>>,
+  command: string,
+): string {
   if (r.ok) {
     if (r.staged) return t("decky_client_updated_reboot");
-    return r.updated ? t("decky_client_updated") : t("decky_client_current");
+    return r.updated ? t("decky_client_updated") : t("decky_client_update_noop");
   }
   // "manual" is not a failure: the box simply can't install it, and `command` says how.
   if (r.error === "manual") {
@@ -104,16 +113,16 @@ function clientUpdateResultBody(r: Awaited<ReturnType<typeof updateClient>>): st
   if (r.error === "client-unavailable") return t("decky_client_update_unreachable");
   // The client's own line is English; it goes to the diagnostics, not to the toast.
   diag(`client update failed: ${r.detail || r.error}`);
-  return t("decky_client_update_failed");
+  return clientUpdateFailed(command);
 }
 
 /**
  * Apply whichever updates are pending.
  *
- * The CLIENT goes first and is awaited, by whichever route its install supports — a user-scope
- * `flatpak update`, or the packaged root helper via `punktfunk-client --apply-update`. An
- * install neither can serve is not attempted at all: the user gets the command in a toast,
- * because a button that can only fail teaches nothing.
+ * The CLIENT goes first and is awaited, by whichever route its install supports — a `flatpak
+ * update` in the scope it is installed in, or the packaged root helper via `punktfunk-client
+ * --apply-update`. An install neither can serve is not attempted at all: the user gets the
+ * command in a toast, because a button that can only fail teaches nothing.
  *
  * The PLUGIN goes last and is fire-and-forget: Decky's install RPC reinstalls and reloads the
  * plugin, tearing this panel down before any result could arrive. `check` (when passed)
@@ -132,15 +141,14 @@ export async function applyUpdate(
     );
     try {
       const r = await updateClient();
-      toast(clientUpdateResultBody(r));
+      toast(clientUpdateResultBody(r, info.client_command));
     } catch {
-      toast(t("decky_client_update_failed"));
+      toast(clientUpdateFailed(info.client_command));
     }
   } else if (info.client_update_available) {
     // Nothing here can install it — hand over the one line that does, rather than a button
-    // that would fail. `client_opt_in` wins when joining the group is what's missing, since
-    // that is the step that turns this into a one-tap update from then on.
-    const line = info.client_opt_in || info.client_command;
+    // that would fail. The panel row shows the one-time opt-in beside it.
+    const line = info.client_command;
     toast(
       line
         ? t("decky_client_update_run", { version: info.client_latest, command: line })
@@ -151,7 +159,7 @@ export async function applyUpdate(
 
   if (info.update_available) {
     // The manifest names the channel's alias zip, which every publish replaces. Read it again
-    // now, past the backend's 30 min cache, so the hash is the one beside the zip Decky fetches.
+    // now, past the backend's cache, so the hash is the one beside the zip Decky fetches.
     const fresh = await checkUpdate(true).catch(() => null);
     const plugin = fresh?.update_available ? fresh : info;
     try {

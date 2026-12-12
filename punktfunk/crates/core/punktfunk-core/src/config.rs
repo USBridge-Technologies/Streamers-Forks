@@ -37,95 +37,195 @@ impl FecScheme {
     }
 }
 
-/// Size the host should produce on the virtual output.
+/// Size and rate the host should produce on the virtual output.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
     pub height: u32,
+    /// The rate in whole hertz, rounded: 60 for a 59.94 Hz panel.
     pub refresh_hz: u32,
+    /// The exact rate in millihertz when it is not a whole number of hertz, else `0`. Read it
+    /// through [`Mode::millihz`]: code that only knows whole hertz changes `refresh_hz` alone.
+    pub refresh_mhz: u32,
 }
 
-/// Client compositor preference on [`Hello`](crate::quic::Hello); [`Welcome`](crate::quic::Welcome)
-/// echoes the backend actually chosen. A concrete value is used only if that backend is
-/// available now; otherwise the host auto-detects. Older peers omit the byte.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum CompositorPref {
+impl Mode {
+    /// A mode at an exact rate in millihertz: 59 940 for a 59.94 Hz panel.
+    pub const fn exact(width: u32, height: u32, mhz: u32) -> Mode {
+        Mode {
+            width,
+            height,
+            refresh_hz: mhz.saturating_add(500) / 1000,
+            refresh_mhz: if mhz % 1000 == 0 { 0 } else { mhz },
+        }
+    }
+
+    /// The rate in millihertz. A `refresh_mhz` that does not round to `refresh_hz` is left
+    /// over from before the whole rate changed, and reads as the whole rate.
+    pub const fn millihz(&self) -> u32 {
+        if self.refresh_mhz != 0 && self.refresh_mhz.saturating_add(500) / 1000 == self.refresh_hz {
+            self.refresh_mhz
+        } else {
+            self.refresh_hz.saturating_mul(1000)
+        }
+    }
+
+    /// This size at `mhz`.
+    pub const fn at_millihz(self, mhz: u32) -> Mode {
+        Mode::exact(self.width, self.height, mhz)
+    }
+
+    /// This mode with the exact rate a peer or caller states beside the whole one. A rate
+    /// that does not round to `refresh_hz`, or a whole one, states nothing.
+    pub const fn stating(self, mhz: u32) -> Mode {
+        let stated = Mode {
+            refresh_mhz: mhz,
+            ..self
+        };
+        Mode {
+            refresh_mhz: if stated.millihz() % 1000 == 0 { 0 } else { mhz },
+            ..self
+        }
+    }
+
+    /// One frame at this rate. A rate of zero reads as one hertz.
+    pub fn frame_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(millihz_period_ns(self.millihz()))
+    }
+
+    /// Whether a client takes this mode from a host: each axis at most [`AXIS_MAX`], the rate
+    /// at most [`HZ_MAX`]. Zero stays legal.
+    pub(crate) fn in_reach(&self) -> bool {
+        self.width <= AXIS_MAX && self.height <= AXIS_MAX && self.refresh_hz <= HZ_MAX
+    }
+}
+
+/// The longest axis a client takes from a host. A host delivers at most its captured size, and
+/// clients size buffers from it. Twice the codecs' 8192.
+pub(crate) const AXIS_MAX: u32 = 16_384;
+
+/// The fastest whole rate a client takes from a host. Its millihertz fits a `u32` with room.
+pub(crate) const HZ_MAX: u32 = 1_000_000;
+
+/// Whether a client takes this picture size from a host. `None` encodes the mode.
+pub(crate) fn picture_in_reach(picture: Option<(u32, u32)>) -> bool {
+    picture.is_none_or(|(w, h)| w <= AXIS_MAX && h <= AXIS_MAX)
+}
+
+/// One period of `mhz` in nanoseconds, rounded. Zero reads as one hertz.
+pub const fn millihz_period_ns(mhz: u32) -> u64 {
+    let mhz = if mhz == 0 { 1000 } else { mhz as u64 };
+    (1_000_000_000_000 + mhz / 2) / mhz
+}
+
+/// A rate in hertz to the millihertz, for a compositor that parses a decimal: `60`, `59.940`.
+pub fn hz_decimal(mhz: u32) -> String {
+    if mhz % 1000 == 0 {
+        (mhz / 1000).to_string()
+    } else {
+        format!("{}.{:03}", mhz / 1000, mhz % 1000)
+    }
+}
+
+/// A rate for a player: `60` for a whole number of hertz, else two decimals, `59.94`.
+pub fn hz_label(mhz: u32) -> String {
+    if mhz % 1000 == 0 {
+        (mhz / 1000).to_string()
+    } else {
+        let c = (mhz + 5) / 10;
+        format!("{}.{:02}", c / 100, c % 100)
+    }
+}
+
+/// One row per [`CompositorPref`]: variant, wire byte, name, aliases, and whether a player may
+/// pick it. Every table below comes from these rows, so a new compositor cannot miss one.
+/// A byte never changes: it is on the wire.
+macro_rules! compositor_names {
+    ($(
+        $(#[$meta:meta])*
+        $variant:ident = $byte:literal, $name:literal, [$($alias:literal),*], $pickable:literal;
+    )*) => {
+        /// Client compositor preference on [`Hello`](crate::quic::Hello);
+        /// [`Welcome`](crate::quic::Welcome) echoes the backend actually chosen. A concrete value
+        /// is used only if that backend is available now; otherwise the host auto-detects. Older
+        /// peers omit the byte.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+        pub enum CompositorPref {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl CompositorPref {
+            /// Every row, in table order.
+            pub const ALL: &[CompositorPref] = &[$(Self::$variant),*];
+
+            pub fn to_u8(self) -> u8 {
+                match self {
+                    $(Self::$variant => $byte,)*
+                }
+            }
+
+            /// Unknown bytes decode to `Auto`, so a future concrete value still lets the host
+            /// decide.
+            pub fn from_u8(v: u8) -> Self {
+                match v {
+                    $($byte => Self::$variant,)*
+                    _ => Self::Auto,
+                }
+            }
+
+            /// The name a row goes by: the CLI and config value, and what the host echoes.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            /// A compositor's name or an alias of it, trimmed and in any case. `None` on an
+            /// unknown name, so a caller can refuse it instead of silently taking `Auto`.
+            pub fn from_name(s: &str) -> Option<Self> {
+                Some(match s.trim().to_ascii_lowercase().as_str() {
+                    $($name $(| $alias)* => Self::$variant,)*
+                    _ => return None,
+                })
+            }
+
+            /// Whether a player may ask for this compositor. `Windows` is a Welcome echo, never a
+            /// choice.
+            pub fn pickable(self) -> bool {
+                match self {
+                    $(Self::$variant => $pickable,)*
+                }
+            }
+
+            /// The spellings that name this row besides its name.
+            #[cfg(test)]
+            fn aliases(self) -> &'static [&'static str] {
+                match self {
+                    $(Self::$variant => &[$($alias),*],)*
+                }
+            }
+        }
+    };
+}
+
+compositor_names! {
     #[default]
-    Auto,
-    Kwin,
-    Wlroots,
-    Mutter,
+    Auto = 0, "auto", ["detect", "default"], true;
+    Kwin = 1, "kwin", ["kde", "plasma"], true;
     /// Nested process; available wherever the binary is installed.
-    Gamescope,
-    Hyprland,
-    /// The Windows virtual display, that host's only backend. A Welcome echo, never a choice.
-    Windows,
+    Gamescope = 4, "gamescope", [], true;
+    Mutter = 3, "mutter", ["gnome"], true;
+    Wlroots = 2, "wlroots", ["sway", "river", "wlr"], true;
+    Hyprland = 5, "hyprland", ["hypr"], true;
     /// niri with virtual outputs (the biri fork today).
-    Niri,
+    Niri = 7, "niri", ["biri"], true;
     /// Umbriel, Noctalia's wlroots compositor: native virtual outputs.
-    Umbriel,
-}
-
-impl CompositorPref {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            CompositorPref::Auto => 0,
-            CompositorPref::Kwin => 1,
-            CompositorPref::Wlroots => 2,
-            CompositorPref::Mutter => 3,
-            CompositorPref::Gamescope => 4,
-            CompositorPref::Hyprland => 5,
-            CompositorPref::Windows => 6,
-            CompositorPref::Niri => 7,
-            CompositorPref::Umbriel => 8,
-        }
-    }
-
-    /// Unknown bytes decode to `Auto` so a future concrete value still lets the host decide.
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => CompositorPref::Kwin,
-            2 => CompositorPref::Wlroots,
-            3 => CompositorPref::Mutter,
-            4 => CompositorPref::Gamescope,
-            5 => CompositorPref::Hyprland,
-            6 => CompositorPref::Windows,
-            7 => CompositorPref::Niri,
-            8 => CompositorPref::Umbriel,
-            _ => CompositorPref::Auto,
-        }
-    }
-
-    /// CLI/config name. `None` on unknown so callers can error instead of silently becoming `Auto`.
-    pub fn from_name(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "auto" | "detect" | "default" => CompositorPref::Auto,
-            "kwin" | "kde" | "plasma" => CompositorPref::Kwin,
-            "wlroots" | "sway" | "river" | "wlr" => CompositorPref::Wlroots,
-            "mutter" | "gnome" => CompositorPref::Mutter,
-            "gamescope" => CompositorPref::Gamescope,
-            "hyprland" => CompositorPref::Hyprland,
-            "windows" => CompositorPref::Windows,
-            "niri" | "biri" => CompositorPref::Niri,
-            "umbriel" => CompositorPref::Umbriel,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CompositorPref::Auto => "auto",
-            CompositorPref::Kwin => "kwin",
-            CompositorPref::Wlroots => "wlroots",
-            CompositorPref::Mutter => "mutter",
-            CompositorPref::Gamescope => "gamescope",
-            CompositorPref::Hyprland => "hyprland",
-            CompositorPref::Windows => "windows",
-            CompositorPref::Niri => "niri",
-            CompositorPref::Umbriel => "umbriel",
-        }
-    }
+    Umbriel = 8, "umbriel", [], true;
+    /// mango, a dwl-based wlroots compositor: named headless outputs over its IPC.
+    Mango = 9, "mango", ["mangowm", "mangowc"], true;
+    /// The Windows virtual display, that host's only backend. A Welcome echo, never a choice.
+    Windows = 6, "windows", [], false;
 }
 
 /// Client gamepad preference on [`Hello`](crate::quic::Hello); [`Welcome`](crate::quic::Welcome)
@@ -161,8 +261,8 @@ pub enum GamepadPref {
     /// mirrors client [`RichInput::HidReport`](crate::quic::RichInput); Steam on
     /// the host consumes hidraw (`hid-steam` stops at the Deck). Linux UHID.
     SteamController2,
-    /// Puck dongle (`28DE:1304`) carrying a captured SC2. Host presents the
-    /// native seven-interface Puck topology, not a relabelled wired `1302`.
+    /// Puck dongle (`28DE:1304`) carrying a captured SC2. A Linux host presents the
+    /// native seven-interface Puck topology; a Windows host folds it onto the wired `1302`.
     SteamController2Puck,
     /// Xbox Elite Series 2. Linux: uinput `045E:0B00`, paddles on
     /// `BTN_TRIGGER_HAPPY5-8`. Windows: HID `045E:0B22` (Bluetooth, UMDF), whose
@@ -303,7 +403,8 @@ impl GamepadPref {
         }
     }
 
-    /// CLI/config name. `None` on unknown so callers can error instead of silently becoming `Auto`.
+    /// A compositor's name or alias, trimmed and in any case. `None` on an unknown name, so a
+    /// caller can refuse it instead of silently taking `Auto`.
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "auto" | "default" => GamepadPref::Auto,
@@ -375,10 +476,10 @@ impl GamepadPref {
 ///
 /// The host builds each virtual device from that pad's arrival and uses the
 /// session default only when the pad never declared. It also folds backends it
-/// cannot build (Switch Pro on Windows, any UHID host without `/dev/uhid`) to
-/// Xbox 360, dropping the motion plane — nothing local can predict that. The
-/// echo is one sample of that fold for the Hello kind, so it is authoritative
-/// when `declared == asked`.
+/// cannot build (a Windows host whose driver package predates the pad, any UHID host
+/// without `/dev/uhid`) to Xbox 360, dropping the motion plane — nothing local can
+/// predict that. The echo is one sample of that fold for the Hello kind, so it is
+/// authoritative when `declared == asked`.
 ///
 /// Otherwise trust the declaration. Wrong the other way would silently kill a
 /// working gyro; wasted datagrams are the cheaper miss.
@@ -478,6 +579,18 @@ pub fn mtu1500_shard_payload_for(peer: core::net::IpAddr) -> usize {
         core::net::IpAddr::V6(_) => mtu1500_shard_payload_v6(),
     }
 }
+
+/// Bytes of outgoing QUIC datagrams a connection queues before it evicts the oldest.
+/// 4 KiB ≈ 200 ms of stereo Opus, ~14 ms of 48 kHz/24-bit PCM. Latest-wins under
+/// congestion: the transport is built before the audio plane is known, so a PCM-sized
+/// buffer would give Opus ~800 ms of lag.
+/// cbindgen:ignore
+pub const DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
+
+/// What a queued datagram costs [`DATAGRAM_SEND_BUFFER`] beyond its bytes: quinn's own record
+/// of it, on a 64-bit target. An empty buffer reports this much less than its size.
+/// cbindgen:ignore
+pub const DATAGRAM_QUEUE_OVERHEAD: usize = 32;
 
 /// Floor for a negotiated `shard_payload`. Below this the path cannot carry QUIC
 /// either (QUIC's minimum UDP payload is 1200), so shrinking further buys nothing.
@@ -647,6 +760,64 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exact rate keeps its fraction and rounds its whole hertz; a whole one stores none.
+    #[test]
+    fn a_mode_carries_its_exact_rate() {
+        let m = Mode::exact(1920, 1080, 59_940);
+        assert_eq!(
+            (m.refresh_hz, m.refresh_mhz, m.millihz()),
+            (60, 59_940, 59_940)
+        );
+        assert_eq!(Mode::exact(1920, 1080, 59_800).refresh_hz, 60);
+        assert_eq!(Mode::exact(1920, 1080, 23_976).refresh_hz, 24);
+        let whole = Mode::exact(1920, 1080, 120_000);
+        assert_eq!((whole.refresh_hz, whole.refresh_mhz), (120, 0));
+        assert_eq!(whole.millihz(), 120_000);
+        assert_eq!(m.at_millihz(119_880).millihz(), 119_880);
+    }
+
+    /// Code that sets `refresh_hz` alone leaves a fraction behind: it must not survive.
+    #[test]
+    fn a_fraction_of_another_rate_reads_as_whole() {
+        let mut m = Mode::exact(1920, 1080, 119_880);
+        m.refresh_hz = 60;
+        assert_eq!(m.millihz(), 60_000);
+        m.refresh_hz = 120;
+        assert_eq!(m.millihz(), 119_880);
+    }
+
+    /// What a peer states beside the whole rate counts only when it is that rate's fraction.
+    #[test]
+    fn a_stated_rate_must_round_to_the_whole_one() {
+        let whole = Mode::exact(1920, 1080, 60_000);
+        assert_eq!(whole.stating(59_940), Mode::exact(1920, 1080, 59_940));
+        assert_eq!(whole.stating(60_000), whole);
+        assert_eq!(whole.stating(0), whole);
+        assert_eq!(whole.stating(119_880), whole);
+        assert_eq!(whole.stating(u32::MAX), whole);
+    }
+
+    #[test]
+    fn a_frame_lasts_one_period_of_the_exact_rate() {
+        assert_eq!(millihz_period_ns(60_000), 16_666_667);
+        assert_eq!(millihz_period_ns(59_940), 16_683_350);
+        assert_eq!(millihz_period_ns(0), 1_000_000_000);
+        let m = Mode::exact(1280, 720, 59_940);
+        assert_eq!(m.frame_interval().as_nanos(), 16_683_350);
+    }
+
+    #[test]
+    fn a_rate_label_shows_a_fraction_only_when_there_is_one() {
+        assert_eq!(hz_label(60_000), "60");
+        assert_eq!(hz_label(59_940), "59.94");
+        assert_eq!(hz_label(59_800), "59.80");
+        assert_eq!(hz_label(119_880), "119.88");
+        assert_eq!(hz_label(23_976), "23.98");
+        assert_eq!(hz_decimal(60_000), "60");
+        assert_eq!(hz_decimal(59_940), "59.940");
+        assert_eq!(hz_decimal(23_976), "23.976");
+    }
 
     /// A pin beats the switch, the switch beats the adapter, and only an adapter above 1500
     /// opts in by itself.
@@ -843,17 +1014,7 @@ mod tests {
 
     #[test]
     fn compositor_pref_wire_and_names() {
-        for p in [
-            CompositorPref::Auto,
-            CompositorPref::Kwin,
-            CompositorPref::Wlroots,
-            CompositorPref::Mutter,
-            CompositorPref::Gamescope,
-            CompositorPref::Hyprland,
-            CompositorPref::Windows,
-            CompositorPref::Niri,
-            CompositorPref::Umbriel,
-        ] {
+        for &p in CompositorPref::ALL {
             assert_eq!(CompositorPref::from_u8(p.to_u8()), p);
             assert_eq!(CompositorPref::from_name(p.as_str()), Some(p));
         }
@@ -868,9 +1029,111 @@ mod tests {
         );
         assert_eq!(CompositorPref::from_u8(7), CompositorPref::Niri);
         assert_eq!(CompositorPref::from_u8(8), CompositorPref::Umbriel);
+        assert_eq!(CompositorPref::from_u8(9), CompositorPref::Mango);
         assert_eq!(CompositorPref::from_name("nope"), None);
         // Unknown wire byte degrades to Auto.
         assert_eq!(CompositorPref::from_u8(200), CompositorPref::Auto);
+    }
+
+    /// Each compositor's wire byte and name. Both are on the wire and in files, and never move.
+    #[test]
+    fn each_compositor_keeps_its_wire_byte_and_name() {
+        use CompositorPref::*;
+        let wire = [
+            (Auto, 0, "auto"),
+            (Kwin, 1, "kwin"),
+            (Wlroots, 2, "wlroots"),
+            (Mutter, 3, "mutter"),
+            (Gamescope, 4, "gamescope"),
+            (Hyprland, 5, "hyprland"),
+            (Windows, 6, "windows"),
+            (Niri, 7, "niri"),
+            (Umbriel, 8, "umbriel"),
+            (Mango, 9, "mango"),
+        ];
+        assert_eq!(wire.len(), CompositorPref::ALL.len());
+        for (p, byte, name) in wire {
+            assert_eq!(p.to_u8(), byte, "{name}");
+            assert_eq!(CompositorPref::from_u8(byte), p, "{name}");
+            assert_eq!(p.as_str(), name);
+        }
+    }
+
+    /// Every row answers to its name and each alias, carries one byte, and shares none of them
+    /// with another row. A player may pick every row but the Welcome's echo of a Windows host.
+    #[test]
+    fn every_row_is_named_and_numbered_once() {
+        let mut spellings = std::collections::HashSet::new();
+        let mut bytes = std::collections::HashSet::new();
+        for &p in CompositorPref::ALL {
+            assert!(bytes.insert(p.to_u8()), "{p:?} shares its byte");
+            assert_eq!(CompositorPref::from_u8(p.to_u8()), p);
+            let own = std::iter::once(p.as_str()).chain(p.aliases().iter().copied());
+            for spelling in own {
+                assert_eq!(CompositorPref::from_name(spelling), Some(p), "{spelling}");
+                assert!(spellings.insert(spelling), "{spelling} names two rows");
+            }
+            assert_eq!(p.pickable(), p != CompositorPref::Windows, "{p:?}");
+        }
+    }
+
+    /// The clients' compositor picker offers every row a player may ask for, and no other.
+    #[test]
+    fn catalog_lists_every_pref() {
+        use std::collections::BTreeSet;
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../clients/shared/settings-catalog.json"
+        ));
+        let file: serde_json::Value = serde_json::from_str(raw).expect("catalog parses");
+        let setting = (file["settings"].as_array().expect("settings").iter())
+            .find(|s| s["key"] == "compositor")
+            .expect("compositor setting");
+        let offered: BTreeSet<&str> = (setting["options"].as_array().expect("options").iter())
+            .map(|o| o.as_str().expect("option is a string"))
+            .collect();
+        let pickable: BTreeSet<&str> = (CompositorPref::ALL.iter())
+            .filter(|p| p.pickable())
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(offered, pickable);
+    }
+
+    /// Every spelling a compositor is named by. Every reader of a pin takes every one of them.
+    #[test]
+    fn from_name_answers_every_spelling_as_it_does_today() {
+        use CompositorPref::*;
+        let rows: &[(&str, Option<CompositorPref>)] = &[
+            ("kwin", Some(Kwin)),
+            ("kde", Some(Kwin)),
+            ("plasma", Some(Kwin)),
+            ("mutter", Some(Mutter)),
+            ("gnome", Some(Mutter)),
+            ("wlroots", Some(Wlroots)),
+            ("sway", Some(Wlroots)),
+            ("river", Some(Wlroots)),
+            ("wlr", Some(Wlroots)),
+            ("hyprland", Some(Hyprland)),
+            ("hypr", Some(Hyprland)),
+            ("niri", Some(Niri)),
+            ("biri", Some(Niri)),
+            ("umbriel", Some(Umbriel)),
+            ("mango", Some(Mango)),
+            ("mangowm", Some(Mango)),
+            ("mangowc", Some(Mango)),
+            ("gamescope", Some(Gamescope)),
+            // wanted: the wire carries these four; a pin and an `apps.json` entry refuse them
+            ("auto", Some(Auto)),
+            ("detect", Some(Auto)),
+            ("default", Some(Auto)),
+            ("windows", Some(Windows)),
+            ("KWin", Some(Kwin)),
+            (" kwin ", Some(Kwin)),
+            ("nope", None),
+        ];
+        for (spelling, want) in rows {
+            assert_eq!(CompositorPref::from_name(spelling), *want, "{spelling:?}");
+        }
     }
 
     /// False negative kills working gyro; false positive streams ~250 Hz into a void.
@@ -923,7 +1186,8 @@ mod tests {
         // Generic pad under Auto: detection lands on Xbox 360, no motion plane.
         assert!(!pad_motion_reaches(Xbox360, Xbox360, Xbox360));
 
-        // Switch Pro on Windows folds to Xbox 360. declared == asked, so the echo catches it.
+        // Switch Pro on a Windows host whose driver predates it folds to Xbox 360. declared ==
+        // asked, so the echo catches it.
         assert!(!pad_motion_reaches(SwitchPro, SwitchPro, Xbox360));
         assert!(pad_motion_reaches(SwitchPro, SwitchPro, SwitchPro));
 

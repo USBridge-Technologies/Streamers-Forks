@@ -1,4 +1,5 @@
-//! Per-pad Windows RAII and the sealed gamepad channel (DualSense / DualShock 4 / XUSB).
+//! Per-pad Windows RAII and the sealed channel every pad driver shares (gamepads, XUSB, the
+//! virtual mouse and touchpad).
 //!
 //! Each pad owns three OS objects: an unnamed DATA section (`XusbShm`/`PadShm`), a named
 //! [`PadBootstrap`] mailbox, and a `SwDeviceCreate` devnode. [`Shm`] and [`SwDevice`] own the
@@ -177,8 +178,9 @@ impl PadChannel {
 
     /// One tick of the delivery (pad service pump, ≤4 ms): tell [`Delivery::step`] what the
     /// mailbox and the delivered process say, and carry out its answer. Idle cost is an atomic
-    /// load and a clock read; once delivered, a 0 ms wait.
-    pub(super) fn pump(&mut self) {
+    /// load and a clock read; once delivered, a 0 ms wait. Returns whether this tick delivered the
+    /// section, to the first driver process or to a restarted one.
+    pub(super) fn pump(&mut self) -> bool {
         let proto = self.boot_load(core::mem::offset_of!(PadBootstrap, driver_proto));
         if let Action::WarnProtoMismatch(driver_proto) =
             self.delivery.step(Observation::DriverProto(proto))
@@ -199,11 +201,14 @@ impl PadChannel {
         let exited = self.target.as_ref().is_some_and(Delivered::exited);
         let now = self.born.elapsed();
         match self.delivery.step(Observation::Tick { now, exited }) {
-            Action::WarnCapped => tracing::warn!(
-                mailbox = %self.boot_name,
-                attempts = MAX_DELIVERY_ATTEMPTS,
-                "gamepad channel delivery cap reached — no further handles will be duplicated"
-            ),
+            Action::WarnCapped => {
+                tracing::warn!(
+                    mailbox = %self.boot_name,
+                    attempts = MAX_DELIVERY_ATTEMPTS,
+                    "gamepad channel delivery cap reached — no further handles will be duplicated"
+                );
+                false
+            }
             Action::Resolve { reattach } => {
                 if let Some(exited_pid) = reattach {
                     tracing::info!(
@@ -214,17 +219,23 @@ impl PadChannel {
                     );
                     self.target = None;
                 }
-                self.resolve();
+                self.resolve()
             }
-            _ => {}
+            _ => false,
         }
+    }
+
+    /// A handle on the WUDFHost the section is delivered to, for a wait on its exit.
+    pub(super) fn delivered_process(&self) -> Option<OwnedHandle> {
+        self.target.as_ref()?.process.try_clone().ok()
     }
 
     /// Ask who the driver is and act on the answer. The pid comes from the DEVNODE
     /// ([`channel_proof`]), never from the mailbox: only the driver PnP-bound to the
     /// `SwDeviceCreate`'d device can answer that I/O. The mailbox's `driver_pid` stands in only
     /// on the `devgen` path, and only with [`TRUST_MAILBOX_ENV`] set: LocalService can write it.
-    fn resolve(&mut self) {
+    /// Returns whether the section was delivered.
+    fn resolve(&mut self) -> bool {
         const NO_DEVNODE: &str = "this pad has no SwDeviceCreate devnode to ask";
         let devnode = self.devnode.clone();
         let mut proof_error = None;
@@ -249,13 +260,12 @@ impl PadChannel {
                     tracing::warn!(
                         mailbox = %self.boot_name,
                         reason = NO_DEVNODE,
-                        "delivering this pad channel on the UNVERIFIED mailbox pid — a local \
+                        "delivering this pad channel on the unverified mailbox pid — a local \
                          service that wins the startup race can redirect this pad's input section \
-                         (forged gamepad input + a read of pad state). Documented residual; the \
-                         virtual MOUSE and the XUSB pad are both proved."
+                         (forged gamepad input, a read of pad state)"
                     );
                 }
-                self.deliver(pid);
+                return self.deliver(pid);
             }
             Action::NoProof { failures, warn } => {
                 let devnode = devnode.map(|(id, _)| id).unwrap_or_default();
@@ -266,7 +276,7 @@ impl PadChannel {
                         mailbox = %self.boot_name,
                         devnode = %devnode,
                         error = %error,
-                        "the pad's devnode has not answered a channel proof — the host will NOT \
+                        "the pad's devnode has not answered a channel proof — the host won't \
                          hand the DATA section to a pid it cannot verify, so this pad stays \
                          unattached (an old driver? reinstall: run the Punktfunk \
                          installer again)"
@@ -289,10 +299,11 @@ impl PadChannel {
             ),
             _ => {}
         }
+        false
     }
 
-    /// Hand the DATA section to `pid` and tell the delivery how it went.
-    fn deliver(&mut self, pid: u32) {
+    /// Hand the DATA section to `pid`, tell the delivery how it went and return whether it did.
+    fn deliver(&mut self, pid: u32) -> bool {
         match self.deliver_to(pid) {
             Ok((seq, process)) => {
                 self.target = Some(Delivered { process });
@@ -304,6 +315,7 @@ impl PadChannel {
                     "sealed gamepad channel delivered (DATA handle duplicated into the driver's \
                      WUDFHost)"
                 );
+                true
             }
             Err(e) => {
                 tracing::warn!(
@@ -313,6 +325,7 @@ impl PadChannel {
                     "sealed gamepad channel delivery failed"
                 );
                 self.delivery.step(Observation::DeliveryFailed);
+                false
             }
         }
     }
@@ -367,8 +380,8 @@ impl PadChannel {
         Ok((seq, process))
     }
 
-    /// Pump until the section is delivered or `timeout` passes. Closes the DualShock 4 identity
-    /// race: the driver reads `device_type` from DATA when hidclass asks for descriptors.
+    /// Pump until the section is delivered or `timeout` passes. A miss is not final: the service
+    /// pump keeps polling.
     pub(super) fn deliver_eager(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {

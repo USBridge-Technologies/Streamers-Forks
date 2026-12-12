@@ -17,15 +17,17 @@ use std::sync::{Arc, Mutex};
 
 /// Bytes pyrowave's copying push lands in. Unused here, but its upload must fit.
 pub(super) const HEAD: usize = 64 * 1024;
-/// Past the last slot: the dequant reads up to 16 bytes beyond a packet.
+/// Past the last slot: the dequant reads up to 4 KiB past a packet's start, and an in-place
+/// push refuses packets closer than that to the end (vendor patch 0015).
 const TAIL: usize = 64 * 1024;
 /// AUs in flight at once: a few reassembling, one queued, the decoder's unfinished ones.
 const SLOTS: usize = 8;
 /// Linear image row: 4096 R8, 2048 R16 or 1024 R32 texels.
 const ROW: usize = 4096;
 
-/// Room for one AU at `width`×`height`: 6 bits a pixel at 4:2:0, 9 at 4:4:4. The bpp ceiling
-/// is 4.0 (×1.625 at 4:4:4) plus window padding.
+/// Room for one AU at `width`×`height`: 6 bits a pixel at 4:2:0, 9 at 4:4:4. That is the
+/// host's `pyrowave_bpp` maximum (×1.625 at 4:4:4, `kbps_for`) plus window padding. Vendor
+/// patch 0019 caps the decoder's copied payload at twice this plus 1 MiB: change both together.
 pub(super) fn au_capacity(width: u32, height: u32, chroma444: bool) -> usize {
     let px = width as usize * height as usize;
     let bytes = if chroma444 { px * 9 / 8 } else { px * 3 / 4 };
@@ -190,11 +192,11 @@ impl PayloadRing {
     /// What pyrowave wraps for its payload.
     pub(super) fn as_pw(&self) -> pw::pyrowave_payload_memory {
         pw::pyrowave_payload_memory {
-            buffer: self.buffer.as_raw() as usize as pw::VkBuffer,
+            buffer: pw_handle(self.buffer.as_raw()),
             size: self.size as u64,
             copy_reserve: HEAD as u64,
             host: self.host.as_ptr().cast(),
-            linear: self.linear.map(|i| i.as_raw() as usize as pw::VkImage),
+            linear: self.linear.map(|i| pw_handle(i.as_raw())),
             rows: self.rows,
         }
     }
@@ -288,4 +290,15 @@ impl Drop for RingSlot {
             .unwrap_or_else(|e| e.into_inner())
             .push(self.index);
     }
+}
+
+/// A non-dispatchable handle as the bindings spell it: a pointer on 64-bit targets, `u64`
+/// on 32-bit ones, where a detour through `usize` drops the upper half.
+#[cfg(target_pointer_width = "64")]
+pub(super) fn pw_handle<T>(raw: u64) -> *mut T {
+    raw as usize as *mut T
+}
+#[cfg(not(target_pointer_width = "64"))]
+pub(super) fn pw_handle(raw: u64) -> u64 {
+    raw
 }

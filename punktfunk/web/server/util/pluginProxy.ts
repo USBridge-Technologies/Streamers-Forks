@@ -10,7 +10,8 @@ import { isError } from "h3";
 import { mgmtFetch } from "./forward";
 import { consoleOriginPort, pluginOriginPort } from "./pluginOrigin";
 
-/** A plugin id — its `definePlugin` name; the same shape the host validates. */
+/** A plugin id — its `definePlugin` name. The host's `valid_id` (plugin_host/plugins/manifest.rs)
+ * also takes a leading digit, and caps the length at 64. */
 export const PLUGIN_ID_RE = /^[a-z][a-z0-9-]*$/;
 
 /**
@@ -144,12 +145,13 @@ export interface PersonReach {
  * A 401 means the secret rotated inside the cache window, so it retries once with a fresh
  * credential, and keeps the first answer when the retry finds no plugin. A throw (the port died)
  * busts the credential. `null` means unreachable. Callers read `body` before calling: a retry must
- * not resend an emptied stream.
+ * not resend an emptied stream. A redirect comes back as the answer, never followed: through the
+ * host's relay it would replay the request to the management API with the admin token.
  */
 export async function callPlugin(
 	id: string,
 	pathAndQuery: string,
-	{ headers = {}, body, ...init }: PluginRequest,
+	{ headers = {}, body, redirect = "manual", ...init }: PluginRequest,
 	person?: PersonReach,
 ): Promise<Response | null> {
 	const attempt = async (bustCache: boolean): Promise<Response | null> => {
@@ -158,7 +160,7 @@ export async function callPlugin(
 			? await person.credential({ bustCache })
 			: await fetchUiCredential(id, { bustCache });
 		if (!cred) return null;
-		const sent = { ...init, body: body as BodyInit | undefined };
+		const sent = { ...init, redirect, body: body as BodyInit | undefined };
 		try {
 			if (viaHost(cred)) {
 				const path = hostRelayPath(id, pathAndQuery);
@@ -171,7 +173,8 @@ export async function callPlugin(
 				headers: { ...headers, authorization: `Bearer ${cred.secret}` },
 			});
 		} catch {
-			// ponytail: a person's dead port stays cached for its 15 s; the operator's is dropped.
+			// A person's dead port stays cached until the TTL in personPlugins.ts ends; the
+			// operator's credential is dropped.
 			if (!person) bustCredential(id);
 			return null;
 		}

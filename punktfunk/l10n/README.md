@@ -36,7 +36,8 @@ compare, parse or key a map on a message.
 | `console` | The controller interface, and the own text of the TV and console clients |
 | `desktop` | The GTK and WinUI shells |
 | `apple`, `android` | Text only that platform has |
-| `browser`, `decky` | The browser client's shell and the Decky plugin (TypeScript-only) |
+| `browser` | The browser client's shell, and the sentences its page server answers with |
+| `decky` | The Decky plugin (TypeScript-only) |
 | `host` | What the host sends as an id: reject reasons, API errors, diagnostics |
 | `tools` | Setup, the Windows wizard, the tray, the updater |
 | `web` | The web console (TypeScript-only) |
@@ -61,7 +62,7 @@ same list, the source first; `check` fails when the two differ.
 ```sh
 cargo run -p pf-l10n -- check              # one line per problem, exit 1 on any
 cargo run -p pf-l10n -- check --missing    # also untranslated keys, which never fail
-cargo run -p pf-l10n -- check --unused     # also keys no tracked source names, never failing
+cargo run -p pf-l10n -- check --also ../client-web --also ../client-webos  # read_elsewhere keys
 cargo run -p pf-l10n -- android --out <res dir> --parts common,client,android
 cargo run -p pf-l10n -- apple --out <dir> --parts common,client,apple
 cargo test -p pf-l10n --all-features

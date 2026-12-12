@@ -9,9 +9,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// `-Pquest` builds the Meta Quest APK: Meta's minSdk and ABI, plus src/quest/AndroidManifest.xml.
+// Its own build dir keeps the Play outputs of the same CI job intact.
+val quest = project.hasProperty("quest")
+if (quest) layout.buildDirectory.set(layout.projectDirectory.dir("build/quest"))
+
 android {
     namespace = "io.unom.punktfunk"
-    compileSdk = 37 // Android 17 — required by androidx.core 1.19.0.
+    // Android 17 QPR (37.1): the floor Compose 1.13 declares.
+    compileSdk = 37
+    compileSdkMinor = 1
     // The NDK whose llvm-strip strips the packaged .so. Unset, AGP looks for its own default
     // NDK and packages the library unstripped when that one is not installed.
     ndkVersion = providers.gradleProperty("punktfunk.ndkVersion").get()
@@ -32,8 +39,8 @@ android {
         minSdk = 28
         // Android 17: targeting 37 makes Local Network Protection MANDATORY — all LAN traffic (the
         // QUIC dial, mDNS, WoL, the library fetch) is blocked until the user grants the
-        // ACCESS_LOCAL_NETWORK runtime permission. ConnectScreen owns that request/rationale flow;
-        // don't bump past 37 without re-checking the next release's behavior changes.
+        // ACCESS_LOCAL_NETWORK runtime permission, which App asks for on entry. Don't bump past 37
+        // without re-checking the next release's behavior changes.
         targetSdk = 37
         val vCode = (props.getProperty("VERSION_CODE") ?: System.getenv("VERSION_CODE"))
         versionCode = vCode?.toInt() ?: 1
@@ -58,6 +65,11 @@ android {
         // 2025 "64-bit app compatibility for Google TV and Android TV" post) — the 64-bit lib is the
         // required half; the 32-bit lib is what actually reaches the boxes people report failing.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+    // Meta accepts minSdk 29–34 and checks for 64-bit; every Quest runs Android 14.
+    if (quest) defaultConfig {
+        minSdk = 32
+        ndk { abiFilters.clear(); abiFilters += "arm64-v8a" }
     }
 
     signingConfigs {
@@ -113,12 +125,13 @@ kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_21) } }
 // Debug APKs keep the .so symbol table, so a dev build's tombstone names its frames.
 androidComponents {
     onVariants(selector().withBuildType("debug")) { it.packaging.jniLibs.keepDebugSymbols.add("**/*.so") }
+    if (quest) onVariants { it.sources.manifests.addStaticManifestFile("src/quest/AndroidManifest.xml") }
 }
 
 dependencies {
     implementation(project(":kit"))
 
-    val composeBom = platform("androidx.compose:compose-bom:2026.09.00")
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.19.1")
@@ -128,6 +141,8 @@ dependencies {
     // Fold posture for the tabletop split (FoldSplit.kt) — there is no framework API for a hinge,
     // WindowInfoTracker is the platform's only source for one.
     implementation("androidx.window:window:1.5.1")
+    // The platform's width breakpoints (TouchLibrary.kt); already in the APK through window.
+    implementation("androidx.window:window-core:1.5.1")
 
     // A profile's unlock key signs only behind BiometricPrompt (ProfileUnlock.kt). The prompt
     // needs a FragmentActivity; Fragment 1.3+ is what delivers Activity Result callbacks there.
@@ -147,13 +162,8 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-compose:3.6.3")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
 
-    // Real backdrop blur for the floating console legends (RenderEffect on API 31+, a translucent
-    // scrim below). The gamepad UI's frosted pills sample + blur whatever scrolls behind them.
-    implementation("dev.chrisbanes.haze:haze:2.0.1")
-
-    // Android TV components (we target phone + TV) land in the TV-UI milestone:
-    //   implementation("androidx.tv:tv-material:1.1.0")
-    // The manifest already declares leanback so the scaffold installs on TV.
+    // The TV UI is the gamepad console (console/); nothing uses androidx.tv:tv-material.
+    // The manifest declares leanback so the app installs on TV.
 
     // --- CI screenshot harness (Roborazzi on the JVM via Robolectric — no emulator/GPU). The
     // screenshot tests render the real Compose UI with mock state; never load the JNI core, so the
@@ -200,11 +210,7 @@ tasks.withType<Test>().configureEach {
     jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED")
     // -PexcludeScreenshots drops the Roborazzi scenes so the PR gate can run the whole suite.
     // They share this source set but are a release-artifact job (android-screenshots.yml, v* tags):
-    // 24 @Test that write PNGs and assert nothing, and a minute nobody owes on every push.
-    // Without this the gate had to be an allowlist, which silently rotted in both directions —
-    // five patterns naming classes deleted with the Compose console, and six live classes that
-    // gated nothing. Gradle only fails when the WHOLE filter set matches nothing, so neither
-    // half was ever reported.
+    // their @Test methods write PNGs and assert nothing.
     if (project.hasProperty("excludeScreenshots")) {
         filter { excludeTestsMatching("io.unom.punktfunk.screenshots.*") }
     }

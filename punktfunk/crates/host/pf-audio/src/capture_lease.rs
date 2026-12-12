@@ -187,6 +187,14 @@ impl CaptureLease {
         }
     }
 
+    /// Hands a chunk from [`Self::next_chunk`] back to the live capturer once its samples are
+    /// copied out ([`AudioCapturer::recycle`]).
+    pub fn recycle(&mut self, chunk: Vec<f32>) {
+        if let Some(cap) = &mut self.cap {
+            cap.recycle(chunk);
+        }
+    }
+
     /// The capture thread died: reopen after the backoff.
     fn lost(&mut self) {
         self.cap = None;
@@ -233,8 +241,11 @@ mod tests {
             "an isolated capturer was parked"
         );
         lease(None).park(&slot);
-        // Windows drops every capturer at park (`park_audio_capture`).
-        assert_eq!(slot.lock().unwrap().is_some(), !cfg!(windows));
+        // Windows and macOS drop every capturer at park (`park_audio_capture`).
+        assert_eq!(
+            slot.lock().unwrap().is_some(),
+            !cfg!(any(windows, target_os = "macos"))
+        );
     }
 
     struct Dead;

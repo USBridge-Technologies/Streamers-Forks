@@ -100,41 +100,41 @@ pub fn native_evidence(rung: NativeRung, wire: u8) -> RungEvidence {
     let (verified, note) = match (rung, wire) {
         (NativeRung::Vulkan, CODEC_H264) => (
             true,
-            "bit-exact vs libavcodec, 250/250 AUs on three drivers + 92-min soak (M2 WP-D)",
+            "bit-exact vs libavcodec, 250/250 AUs on three drivers + 92-min soak",
         ),
         (NativeRung::Vulkan, CODEC_HEVC) => (
             true,
-            "bit-exact vs libavcodec incl. Main10/4:4:4, three drivers + HDR and Deck legs (M3)",
+            "bit-exact vs libavcodec incl. Main10/4:4:4, three drivers + HDR and Deck legs",
         ),
         (NativeRung::Vulkan, CODEC_AV1) => (
             true,
-            "250/250 bit-identical to libavcodec on an RTX 5070 Ti (M7) - one vendor, no soak",
+            "250/250 bit-identical to libavcodec on an RTX 5070 Ti - one vendor, no soak",
         ),
         (NativeRung::D3d11va, CODEC_H264 | CODEC_HEVC) => (
             true,
-            "frame-hash parity on an RTX 4090 and an AMD iGPU + 30-min soak (M5)",
+            "frame-hash parity on an RTX 4090 and an AMD iGPU + 30-min soak",
         ),
         // Decode-target must not alias a referenced surface (pf-dxvadec regression test).
         (NativeRung::D3d11va, CODEC_AV1) => (
             true,
-            "250/250 delivered frames bit-identical to libavcodec on an RTX 3500 Ada AND an \
-             Intel Arc (2026-08-07), after fixing a decode target that aliased a reference \
-             surface on 268 of 274 frames - two vendors, no soak (M7)",
+            "250/250 delivered frames bit-identical to libavcodec on an RTX 3500 Ada and an \
+             Intel Arc, after fixing a decode target that aliased a reference surface on \
+             268 of 274 frames - two vendors, no soak",
         ),
-        // Keep `verified` false: flipping it would move `auto` off Vulkan Video on every Linux AMD/Intel client.
+        // Keep `verified` false: flipping it would put VAAPI ahead of Vulkan Video on every GPU
+        // that is not NVIDIA or AMD (`prefer_vulkan_first`).
         (NativeRung::Vaapi, _) => (
             false,
-            "7 legs bit-identical to libavcodec on RDNA3 (Mesa 26.0.3, 2026-08-08) and Intel \
-             Xe-LP (iHD 26.1.2, 2026-09-24) - H.264, H.265, HEVC Main 10 and AV1, on both the \
-             conformance vectors and our own host's low-delay streams - but never soaked, and \
-             `verified` here would move `auto` off Vulkan Video on every Linux AMD/Intel \
-             client (M6/M7)",
+            "7 legs bit-identical to libavcodec on RDNA3 (Mesa 26.0.3) and Intel Xe-LP (iHD \
+             26.1.2) - H.264, H.265, HEVC Main 10 and AV1, on both the conformance vectors \
+             and our own host's low-delay streams - but never soaked, and `verified` here \
+             would move `auto` off Vulkan Video on every Linux AMD/Intel client",
         ),
         // rav1d uses two frame contexts so a damaged reference returns an error instead of aborting.
         (NativeRung::Software, CODEC_H264 | CODEC_AV1) => (
             false,
             "openh264 has never run on glass; rav1d decodes 1080p and 4K60 AV1 there and \
-             survives a mid-stream reference loss, but has no parity check or soak (M8)",
+             survives a mid-stream reference loss, but has no parity check or soak",
         ),
         _ => (false, "no hardware run recorded for this rung and codec"),
     };
@@ -270,10 +270,10 @@ pub(crate) fn resolve_decoder_pref(env: Option<&str>, pref: &str) -> String {
 /// one we cannot. Constants, not probes: asked before a device exists.
 /// Device facts are [`decodable_codecs_for`].
 ///
-/// AV1 here is a decoder existing, not one that can keep up — gated in
-/// [`decodable_codecs_for`]. HEVC is hardware-only and still advertised:
-/// refusing it up front would cost every working box to protect the few
-/// that later fail. Exhaustion is [`last_rung_verdict`].
+/// Both AV1 and HEVC are listed here with no device in view: AV1 is a decoder
+/// existing, not one that can keep up, and HEVC has no CPU rung.
+/// [`decodable_codecs_for`] drops each where no hardware decodes it. Exhaustion
+/// is [`last_rung_verdict`].
 pub fn decodable_codecs() -> u8 {
     // Native Vulkan's three codecs union the CPU rung's. Written as a union so
     // removing a rung's codec leg drops the advertisement rather than keeping it.
@@ -348,7 +348,7 @@ pub fn av1_advertised(vk: Option<&VulkanDecodeDevice>) -> bool {
 /// Vulkan only: VAAPI/DXVA/CPU are 4:2:0. Advertising 4:4:4 without a Vulkan
 /// 4:4:4 profile costs the whole codec (host grants 4:4:4 only on HEVC; no CPU HEVC).
 /// Both 8- and 10-bit profiles are required: HDR may resolve 4:4:4 10-bit.
-/// Not used for `VIDEO_CAP_10BIT`: all three hardware rungs decode 10-bit 4:2:0.
+/// Not used for `VIDEO_CAP_10BIT`: that is [`ten_bit_decodable`]'s question.
 pub fn hevc_444_hardware_decodable(vk: Option<&VulkanDecodeDevice>) -> bool {
     #[cfg(any(target_os = "linux", windows))]
     {
@@ -369,7 +369,7 @@ pub fn hevc_444_hardware_decodable(vk: Option<&VulkanDecodeDevice>) -> bool {
 const CHROMA_444: u8 = 3;
 
 /// Can this client present a PQ stream — the promise `VIDEO_CAP_HDR` makes.
-/// Decode is not the question (every hardware rung does 10-bit 4:2:0).
+/// Decode depth is [`ten_bit_decodable`]'s question, not this one's.
 ///
 /// On the Vulkan backend D3D11VA is in every ladder and shows PQ as HDR10 pass-through
 /// or the video processor's PQ→sRGB tonemap. That tonemap is unvalidated: the
@@ -393,8 +393,9 @@ pub fn hdr_presentable(vk: Option<&VulkanDecodeDevice>) -> bool {
 }
 
 /// First AMD Windows driver seen rendering a PQ stream from the Vulkan rung correctly
-/// (Adrenalin 25.9.1, driver store 32.0.21025). An older driver can paint it green;
-/// D3D11VA on the same driver is unaffected. Fields as
+/// (Adrenalin 25.9.1, driver store 32.0.21025.10016). The floor admits every 32.0.21025
+/// build, 25.8.1's .1024 included. An older driver can paint it green; D3D11VA on the
+/// same driver is unaffected. Fields as
 /// [`umd_version_parts`](crate::video_types::umd_version_parts) splits them.
 pub const AMD_VULKAN_HDR_DRIVER_FLOOR: [u16; 4] = [32, 0, 21025, 0];
 
@@ -852,6 +853,7 @@ pub(crate) mod tests {
             f_synchronization2: true,
             f_shader_int16: false,
             f_storage_buffer8: false,
+            f_storage_buffer16: false,
             f_subgroup_size_control: false,
             f_compute_full_subgroups: false,
             f_shader_float16: false,

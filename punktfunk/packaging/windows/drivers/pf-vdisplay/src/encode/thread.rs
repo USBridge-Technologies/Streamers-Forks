@@ -4,8 +4,7 @@
 //! joined without a bound.
 //!
 //! PyroWave's private Vulkan instance goes through the box's implicit layers unless
-//! [`disable_implicit_vulkan_layers`] ran first: overlays hang in session 0, where there is no
-//! desktop to hook.
+//! [`disable_implicit_vulkan_layers`] ran first, in `driver_entry`.
 
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +47,7 @@ pub struct EncodeThread {
 
 impl EncodeThread {
     /// How long a stop waits before the thread is detached. A healthy thread is between two
-    /// backend calls within one frame; ~250 ms is ten of them at 60 Hz.
+    /// backend calls within one frame; ~250 ms is fifteen of them at 60 Hz.
     pub const STOP_BOUND: Duration = Duration::from_millis(250);
 
     /// Start the thread. `None` when the OS refused a thread or event; the caller replies
@@ -98,11 +97,11 @@ fn block_after() -> Option<u64> {
 
 /// The thread body: open, build or reuse the monitor's pool, report, then drive until stopped.
 /// The backend opens at the request's encode size; the pool takes the monitor's surfaces and is
-/// reused — retained slot included — when it already fits this session's device, framing and
-/// input kind; anything else is a fresh pool installed on the monitor. The session opens on the
-/// pool's newest frame or the monitor's seed, and its sequence and `frames_input` are in the
-/// header before the reply. The open line names the frame path (`pool` or `bypass`), the
-/// framing when it scales, and that frame.
+/// reused — retained slot included — when it already fits this session ([`Pool::matches`]:
+/// device epoch, input kind, framing, range, frame path); anything else is a fresh pool
+/// installed on the monitor. The session opens on the pool's newest frame or the monitor's
+/// seed, and its sequence and `frames_input` are in the header before the reply. The open line
+/// names the frame path (`pool` or `bypass`), the framing when it scales, and that frame.
 fn run(stop: HANDLE, ctx: ThreadCtx, live: Arc<AtomicBool>) {
     let _mmcss = Mmcss::distribution("encode");
     let section = &ctx.session.section;
@@ -119,14 +118,14 @@ fn run(stop: HANDLE, ctx: ThreadCtx, live: Arc<AtomicBool>) {
         Ok(d) => d,
         Err(f) => return fail(wire::SET_ENCODE_NO_DEVICE, f),
     };
-    // `set_encode` refused a request without one; a reset reopens the same request.
+    // `set_encode` refused a request without one; a reset reopens it at the rate last applied.
     let Some(framing) = ctx.session.request.framing() else {
         return fail(wire::SET_ENCODE_POOL, (-2, "framing"));
     };
     let request = SetEncodeRequest {
         width: framing.encode.0,
         height: framing.encode.1,
-        ..ctx.session.request
+        ..ctx.session.open_request()
     };
     let opened = open_listed(&request, &adapter, &device, &crate::log::knob);
     let (mut enc, spec, reply) = match opened {
@@ -178,6 +177,7 @@ fn run(stop: HANDLE, ctx: ThreadCtx, live: Arc<AtomicBool>) {
         .first()
         .and_then(|m| m.refresh_rates.first().copied())
         .unwrap_or(spec.fps);
+    let panel_mhz = pf_driver_proto::vdisplay::rate_mhz(monitor.exact_mhz(), panel_hz);
     drop(monitor);
     let scaled = framing.scales().then(|| {
         let (w, h) = framing.source;
@@ -217,10 +217,7 @@ fn run(stop: HANDLE, ctx: ThreadCtx, live: Arc<AtomicBool>) {
         // The caller gave up waiting: nothing will install this session.
         return;
     }
-    let rates = Rates {
-        fps: spec.fps,
-        panel_hz,
-    };
+    let rates = Rates::off_panel(spec.fps, panel_mhz);
     Drive::new(
         enc,
         &*pool,
@@ -241,9 +238,8 @@ fn run(stop: HANDLE, ctx: ThreadCtx, live: Arc<AtomicBool>) {
     }
 }
 
-/// Implicit Vulkan layers (overlays, our pf-vkhdr-layer) hang in session 0, and the encoder's
-/// private instance wants none of them. The loader-wide knob needs a 1.3.234+ loader; each
-/// manifest's own `disable_environment` works on any.
+/// Puts [`wire::VULKAN_LAYER_SWITCHES`] in this process's environment, keeping implicit Vulkan
+/// layers out of PyroWave's private instance.
 ///
 /// Call from `driver_entry`, before the first encoder opens: the loader reads these when it
 /// creates an instance. WUDFHost is our own process (`ProcessSharingDisabled`), so the variables
@@ -255,15 +251,7 @@ pub fn disable_implicit_vulkan_layers() {
         // sits behind the OS's own lock, so the framework threads WUDFHost already runs cannot
         // race the write.
         unsafe {
-            for (k, v) in [
-                ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
-                ("DISABLE_RTSS_LAYER", "1"),
-                ("DISABLE_PF_VKHDR", "1"),
-                ("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1"),
-                ("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1"),
-                ("EOS_OVERLAY_DISABLE_VULKAN_WIN64", "1"),
-                ("DISABLE_GALAXY_OVERLAY", "1"),
-            ] {
+            for (k, v) in wire::VULKAN_LAYER_SWITCHES {
                 std::env::set_var(k, v);
             }
         }

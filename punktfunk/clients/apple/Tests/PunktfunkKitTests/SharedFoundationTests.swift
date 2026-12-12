@@ -27,19 +27,24 @@ final class SharedFoundationTests: XCTestCase {
             presetID: "a1b2c3d4e5f6", pinnedPresetIDs: ["0f0f0f0f0f0f"],
             addedAt: Date(timeIntervalSince1970: 1_600_000_000),
             osChain: "linux/fedora/bazzite", previousAddresses: ["100.64.0.7"],
-            gamePresets: ["steam:374320": "0f0f0f0f0f0f"])
+            gamePresets: ["steam:374320": "0f0f0f0f0f0f"], keepAddress: true,
+            pqPin: PQPin(sha256: Data(repeating: 0xB1, count: 32), confirmed: true),
+            addedAddresses: [HostEndpoint(address: "203.0.113.5", port: 19777)])
 
         let data = try JSONEncoder().encode(host)
         let decoded = try JSONDecoder().decode(StoredHost.self, from: data)
         XCTAssertEqual(decoded, host)
+        XCTAssertEqual(decoded.addedAddresses?.first?.port, 19777)
+        XCTAssertEqual(decoded.keepAddress, true)
         XCTAssertEqual(decoded.gamePresets, ["steam:374320": "0f0f0f0f0f0f"])
         XCTAssertEqual(decoded.osChain, "linux/fedora/bazzite")
+        XCTAssertEqual(decoded.pqPin?.confirmed, true)
     }
 
-    /// Older saved hosts predate `mgmtPort`/`macAddresses` — and now `presetID`/
-    /// `pinnedPresetIDs` too. A missing key must decode to nil, not throw (`init(from:)` reads
-    /// every Optional with `decodeIfPresent`). This is the forward-compat guarantee the widget depends
-    /// on when reading a store written by any prior build.
+    /// Older saved hosts lack `mgmtPort`/`macAddresses` and `presetID`/`pinnedPresetIDs`. A
+    /// missing key must decode to nil, not throw (`init(from:)` reads every Optional with
+    /// `decodeIfPresent`). The widget depends on this when reading a store written by any
+    /// prior build.
     func testStoredHostDecodesLegacyJSONWithoutOptionalKeys() throws {
         let json = """
         {"id":"11111111-2222-3333-4444-555555555555","name":"Old","address":"10.0.0.5","port":9777}
@@ -58,10 +63,35 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertNil(decoded.osChain)
         XCTAssertNil(decoded.previousAddresses)
         XCTAssertNil(decoded.gamePresets)
+        XCTAssertNil(decoded.keepAddress)
+        XCTAssertNil(decoded.pqPin)
         // Resolvers fall back cleanly.
         XCTAssertEqual(decoded.effectiveMgmtPort, punktfunkDefaultMgmtPort)
         XCTAssertEqual(decoded.wakeMacs, [])
         XCTAssertEqual(decoded.displayName, "Old")
+    }
+
+    /// Off is nil, and nil leaves the key out of the JSON, so a host that never turned it on
+    /// writes the bytes an older build wrote.
+    func testKeepAddressIsAbsentFromTheJSONWhenOff() throws {
+        let off = StoredHost(name: "Tower", address: "10.0.0.5")
+        XCTAssertNil(off.keepAddress)
+        let bare = try XCTUnwrap(String(data: JSONEncoder().encode(off), encoding: .utf8))
+        XCTAssertFalse(bare.contains("keepAddress"))
+
+        var on = off
+        on.keepAddress = true
+        let kept = try XCTUnwrap(String(data: JSONEncoder().encode(on), encoding: .utf8))
+        XCTAssertTrue(kept.contains(#""keepAddress":true"#))
+    }
+
+    /// A host with no ML-DSA-87 pin writes the bytes an older build wrote, so the widget and an
+    /// older build read the store unchanged.
+    func testPQPinIsAbsentFromTheJSONUntilLearned() throws {
+        let bare = try XCTUnwrap(
+            String(data: JSONEncoder().encode(StoredHost(name: "Tower", address: "10.0.0.5")),
+                   encoding: .utf8))
+        XCTAssertFalse(bare.contains("pqPin"))
     }
 
     /// The addresses a host left are kept, newest first, without repeats, three at most.
@@ -135,6 +165,7 @@ final class SharedFoundationTests: XCTestCase {
             // swiftlint:disable:next identifier_name
             let host_ref: String
             let fp: String?
+            let pq: String?
             let launch: String?
             let preset: String?
             let `as`: String?
@@ -144,6 +175,26 @@ final class SharedFoundationTests: XCTestCase {
         }
 
         let cases: [Case]
+        /// Cases for `pq`, the host's ML-DSA-87 certificate fingerprint beside `fp`.
+        let rollover: [Case]
+        // swiftlint:disable:next identifier_name
+        let for_host: [ForHost]
+
+        /// The link an emitter writes for a saved host and a library id.
+        struct ForHost: Decodable {
+            struct Host: Decodable {
+                let id: UUID
+                let addr: String
+                let port: UInt16
+                let fp: String?
+            }
+
+            let name: String
+            let host: Host
+            let launch: String?
+            let preset: String?
+            let emit: String
+        }
     }
 
     /// `clients/shared/deeplink-vectors.json`, read from the source tree rather than copied into
@@ -158,9 +209,9 @@ final class SharedFoundationTests: XCTestCase {
             .appendingPathComponent("shared/deeplink-vectors.json")
     }
 
-    /// Every case in the shared vector file — the same 44 the Rust suite's `shared_vectors` test
-    /// consumes. Refusal CODES are part of the contract, not just the happy path: a parser that
-    /// rejects the right inputs for the wrong reason has already drifted from the other one.
+    /// Every case in the shared vector file — the same ones the Rust suite's `shared_vectors`
+    /// test consumes. Refusal CODES are part of the contract, not just the happy path: a parser
+    /// that rejects the right inputs for the wrong reason has already drifted from the other one.
     func testDeepLinkSharedVectors() throws {
         let url = Self.vectorFileURL
         XCTAssertTrue(
@@ -168,32 +219,53 @@ final class SharedFoundationTests: XCTestCase {
             "the cross-language vector file must be readable at \(url.path)")
         let file = try JSONDecoder().decode(VectorFile.self, from: Data(contentsOf: url))
         XCTAssertGreaterThan(file.cases.count, 20, "the vector file is the contract; keep it rich")
+        XCTAssertGreaterThanOrEqual(file.rollover.count, 7, "the rollover cases are the contract")
 
-        for testCase in file.cases {
-            if let code = testCase.error {
-                do {
-                    let link = try DeepLink.parse(testCase.url)
-                    XCTFail("\(testCase.name): expected \(code), parsed \(link)")
-                } catch let error as DeepLinkError {
-                    XCTAssertEqual(error.code, code, testCase.name)
-                }
-                continue
+        for testCase in file.cases + file.rollover { try assertVector(testCase) }
+    }
+
+    func testDeepLinkForHostVectors() throws {
+        let file = try JSONDecoder().decode(VectorFile.self, from: Data(contentsOf: Self.vectorFileURL))
+        XCTAssertFalse(file.for_host.isEmpty)
+        for row in file.for_host {
+            var host = StoredHost(
+                id: row.host.id, name: "", address: row.host.addr, port: row.host.port)
+            host.pinnedSHA256 = row.host.fp.map { hex in
+                Data(stride(from: 0, to: hex.count, by: 2).map { i in
+                    let at = hex.index(hex.startIndex, offsetBy: i)
+                    return UInt8(hex[at..<hex.index(at, offsetBy: 2)], radix: 16)!
+                })
             }
-            let want = try XCTUnwrap(testCase.expect, testCase.name)
-            let link = try DeepLink.parse(testCase.url)
-            XCTAssertEqual(link.route.rawValue, want.route, testCase.name)
-            XCTAssertEqual(link.hostRef, want.host_ref, testCase.name)
-            XCTAssertEqual(link.fp, want.fp, "\(testCase.name) fp")
-            XCTAssertEqual(link.launch, want.launch, "\(testCase.name) launch")
-            XCTAssertEqual(link.preset, want.preset, "\(testCase.name) preset")
-            XCTAssertEqual(link.asProfile, want.as, "\(testCase.name) as")
-            XCTAssertEqual(link.name, want.name, "\(testCase.name) name")
-            XCTAssertEqual(link.host?.address, want.host_addr, "\(testCase.name) host_addr")
-            XCTAssertEqual(
-                link.host.map { Int($0.port) }, want.host_port, "\(testCase.name) host_port")
-            if let emit = testCase.emit {
-                XCTAssertEqual(link.urlString, emit, "\(testCase.name) emit")
+            let link = DeepLink.forHost(host, launch: row.launch, preset: row.preset)
+            XCTAssertEqual(link.urlString, row.emit, row.name)
+        }
+    }
+
+    private func assertVector(_ testCase: VectorFile.Case) throws {
+        if let code = testCase.error {
+            do {
+                let link = try DeepLink.parse(testCase.url)
+                XCTFail("\(testCase.name): expected \(code), parsed \(link)")
+            } catch let error as DeepLinkError {
+                XCTAssertEqual(error.code, code, testCase.name)
             }
+            return
+        }
+        let want = try XCTUnwrap(testCase.expect, testCase.name)
+        let link = try DeepLink.parse(testCase.url)
+        XCTAssertEqual(link.route.rawValue, want.route, testCase.name)
+        XCTAssertEqual(link.hostRef, want.host_ref, testCase.name)
+        XCTAssertEqual(link.fp, want.fp, "\(testCase.name) fp")
+        XCTAssertEqual(link.pq, want.pq, "\(testCase.name) pq")
+        XCTAssertEqual(link.launch, want.launch, "\(testCase.name) launch")
+        XCTAssertEqual(link.preset, want.preset, "\(testCase.name) preset")
+        XCTAssertEqual(link.asProfile, want.as, "\(testCase.name) as")
+        XCTAssertEqual(link.name, want.name, "\(testCase.name) name")
+        XCTAssertEqual(link.host?.address, want.host_addr, "\(testCase.name) host_addr")
+        XCTAssertEqual(
+            link.host.map { Int($0.port) }, want.host_port, "\(testCase.name) host_port")
+        if let emit = testCase.emit {
+            XCTAssertEqual(link.urlString, emit, "\(testCase.name) emit")
         }
     }
 
@@ -243,6 +315,24 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual(try DeepLink.parse(link.urlString), link)
     }
 
+    /// Once the host's pin moved to ML-DSA-87 the link carries it after the name, and parses back
+    /// to the same link.
+    func testDeepLinkForHostCarriesTheMLDSA87Pin() throws {
+        var host = StoredHost(
+            id: UUID(uuidString: "11111111-2222-4333-8444-555555555555")!,
+            name: "Desk", address: "192.168.1.50")
+        host.pinnedSHA256 = Data(repeating: 0xCC, count: 32)
+        host.pqPin = PQPin(sha256: Data(repeating: 0xB1, count: 32), confirmed: true)
+        let link = DeepLink.forHost(host)
+        XCTAssertEqual(
+            link.urlString,
+            "punktfunk://connect/11111111-2222-4333-8444-555555555555"
+                + "?fp=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                + "&pq=b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+                + "&host=192.168.1.50")
+        XCTAssertEqual(try DeepLink.parse(link.urlString), link)
+    }
+
     /// Resolution order — id beats a unique name beats an address — plus the two refusals a
     /// front-end must surface rather than guess through, and the rule that keeps a guessable
     /// reference from dialing: only the record id resolves to `.known`.
@@ -270,7 +360,7 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual(
             try resolve("punktfunk://connect/desk?launch=steam:570"), .confirm(desk))
         // A stale id with the recovery parameter: the address finds the record anyway — and, being
-        // an address, behind the confirmation exactly as its own doc always said.
+        // an address, behind the confirmation.
         XCTAssertEqual(
             try resolve(
                 "punktfunk://connect/00000000-0000-4000-8000-000000000000?host=192.168.1.50"),
@@ -292,6 +382,18 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertFalse(honest.pinConflict(with: desk))
         // No pin stored → nothing to contradict; the trust flow runs as usual.
         XCTAssertFalse(lying.pinConflict(with: couchA))
+
+        // The ML-DSA-87 pin is held to the same rule: a `pq` that contradicts the saved one is
+        // the link lying, whatever its `fp` says.
+        var rolled = desk
+        rolled.pqPin = PQPin(sha256: Data(repeating: 0xB1, count: 32), confirmed: false)
+        let pqBase = "punktfunk://connect/desk?fp=\(String(repeating: "a", count: 64))"
+        let wrongPQ = try DeepLink.parse(pqBase + "&pq=\(String(repeating: "c", count: 64))")
+        XCTAssertTrue(wrongPQ.pinConflict(with: rolled))
+        let rightPQ = try DeepLink.parse(pqBase + "&pq=\(String(repeating: "B1", count: 32))")
+        XCTAssertFalse(rightPQ.pinConflict(with: rolled))
+        // A record that holds no ML-DSA-87 pin has none to contradict.
+        XCTAssertFalse(wrongPQ.pinConflict(with: desk))
     }
 
     /// Both OS installs of a dual-boot box at one address: the link's `fp` picks its own record,
@@ -321,9 +423,9 @@ final class SharedFoundationTests: XCTestCase {
             StreamPreset(name: "Game", id: "111111111111", accent: "#ff8800"),
             StreamPreset(name: "Work", id: "222222222222"),
         ])
-        // Stored order is the order they were added. Basement has no `addedAt` at all — it was
-        // saved before the field existed, which is why it sits at the FRONT of the store: undated
-        // hosts are always the oldest ones, never scattered through the middle.
+        // Stored order is the order they were added. Basement has no `addedAt` at all: undated
+        // hosts are always the oldest ones, so it sits at the FRONT of the store, never
+        // scattered through the middle.
         let basement = StoredHost(name: "Basement", address: "10.0.0.3")
         var desk = StoredHost(name: "Desk", address: "10.0.0.1",
                               addedAt: Date(timeIntervalSince1970: 100))
@@ -355,11 +457,11 @@ final class SharedFoundationTests: XCTestCase {
         }
     }
 
-    /// The default is the order the grid had before it could sort at all — an update must not
-    /// rearrange anyone's hosts. Each host is followed by its own pinned cards.
+    /// The default keeps the stored order, so an update does not rearrange anyone's hosts.
+    /// Each host is followed by its own pinned cards.
     ///
     /// Undated hosts sort FIRST, because having no date means predating the field means being
-    /// older. In a real store they are a prefix (everything saved before the upgrade), so the
+    /// older. In a real store they are a prefix (everything saved before the field), so the
     /// result is the stored order exactly — which is the point.
     func testHostSortByDateAddedKeepsTheStoredOrder() {
         let group = arranged(.added)[0]
@@ -381,14 +483,14 @@ final class SharedFoundationTests: XCTestCase {
     func testHostSortByLastConnectedPutsNeverConnectedLast() {
         let names = arranged(.lastConnected)[0].cards.map(\.host.name)
         XCTAssertEqual(names.prefix(4).map { $0 }, ["Couch", "Couch", "Couch", "Desk"])
-        // The two never-connected ones tie, so they keep their stored order — `sorted` is not
-        // stable in Swift, and equal rows swapping between redraws is a visible bug.
+        // The two never-connected ones tie, so they keep their stored order: equal rows swapping
+        // between redraws would be a visible bug.
         XCTAssertEqual(names.suffix(2).map { $0 }, ["Basement", "attic"])
     }
 
-    /// ⭐ The regression this was written for: a PINNED card belongs to the preset it connects
-    /// with, not to whatever its host is bound to. Grouping on the binding alone filed every
-    /// pinned card under "No Preset" — including the ones visibly wearing a preset chip.
+    /// A PINNED card belongs to the preset it connects with, not to whatever its host is bound
+    /// to. Grouping on the binding alone would file every pinned card under "No Preset" —
+    /// including the ones visibly wearing a preset chip.
     func testHostGroupingFilesPinnedCardsUnderTheirOwnPreset() {
         let groups = arranged(.name, .preset)
         XCTAssertEqual(
@@ -412,8 +514,8 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual(labels(groups[0]), ["attic", "Basement", "Couch", "Desk"])
     }
 
-    /// A dangling binding resolves as no preset (§4.4), so it lands in the unbound band rather
-    /// than in one named after a preset that no longer exists.
+    /// A dangling binding resolves as no preset (design/client-settings-profiles.md §4.4), so it
+    /// lands in the unbound band rather than in one named after a preset that no longer exists.
     func testHostGroupingDropsDanglingBindings() {
         var host = StoredHost(name: "Desk", address: "10.0.0.1")
         host.presetID = "deadbeefdead"
@@ -796,6 +898,39 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual([set.width, set.height, set.hz], [1_920, 1_080, 120])
     }
 
+    /// A session on its old screen's Native takes the new screen's; a picked size, a ring pick
+    /// and a mode the new screen already gives stay. A native rate follows on its own.
+    func testANativeSessionFollowsItsScreen() {
+        let glasses = (width: 1_920, height: 1_080, hz: 120)
+        let sideBySide = (width: 3_840, height: 1_080, hz: 60)
+        var s = EffectiveSettings()
+        (s.width, s.height, s.refreshHz) = (0, 0, 0)
+        let followed = s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120))
+        XCTAssertEqual(followed.map { [$0.width, $0.height, $0.hz] }, [3_840, 1_080, 60])
+        XCTAssertNil(s.followedMode(from: glasses, to: sideBySide, live: (1_280, 720, 120)))
+        XCTAssertNil(s.followedMode(from: glasses, to: glasses, live: (1_920, 1_080, 120)))
+        (s.width, s.height, s.refreshHz) = (1_920, 1_080, 120)
+        XCTAssertNil(s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120)))
+        s.refreshHz = 0
+        let rate = s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120))
+        XCTAssertEqual(rate.map { [$0.width, $0.height, $0.hz] }, [1_920, 1_080, 60])
+    }
+
+    /// Native asks for the display's exact rate; a picked rate is whole hertz as picked.
+    func testNativeRefreshIsTheDisplaysExactRate() {
+        var s = EffectiveSettings()
+        s.refreshHz = 0
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 59_940), 59_940)
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 23_976), 30_000)
+        s.refreshHz = 60
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 59_940), 60_000)
+        XCTAssertEqual(RefreshRate.whole(milliHz: 59_940), 60)
+        XCTAssertEqual(RefreshRate.whole(milliHz: 119_880), 120)
+        XCTAssertEqual(RefreshRate.label(milliHz: 144_000), "144")
+        let fraction = RefreshRate.label(milliHz: 59_940)
+        XCTAssertTrue(fraction == "59.94" || fraction == "59,94", fraction)
+    }
+
     /// Above 1x the connect names the chosen size as its view beside the scaled mode; 1x and
     /// below name none. An override that brings the mode down to the view drops it. The desktop
     /// twin is `the_connect_names_the_view_above_1x`.
@@ -852,9 +987,7 @@ final class SharedFoundationTests: XCTestCase {
     /// stay exactly `48 000`/`16`, which is byte-for-byte a pre-lossless request and is what keeps
     /// the default session on the legacy connect path.
     ///
-    /// The five rates are `punktfunk_core::audio::pcm::rate_is_supported`. 44.1/88.2/176.4 were
-    /// absent until the jitter policy stopped dividing by 1 000 before it multiplied
-    /// (design/hi-res-audio.md §4.1); nothing else ever blocked them.
+    /// The five rates are `punktfunk_core::audio::pcm::rate_is_supported`.
     func testAudioFormatWireMappingCoversBothRateFamilies() {
         XCTAssertEqual(AudioFormatChoice.opus.wire.rateHz, 48_000)
         XCTAssertEqual(AudioFormatChoice.opus.wire.bits, 16)

@@ -44,6 +44,8 @@ pub(crate) fn serve_startup_recover() {
     // Re-light Exclusive CCD-isolate panels. After the devnode leg so re-enabled
     // monitors exist for the EXTEND preset (the snapshot was process memory).
     isolate_journal::startup_recover();
+    // A prior host died in a stream it woke the console display for: asleep again.
+    pf_win_display::console_display::startup_recover();
     // Turn NVIDIA Instant Replay back on if a prior host paused it and died.
     super::instant_replay::startup_recover();
     // The display actor (cached CCD snapshot) — up before the first session or management
@@ -73,13 +75,27 @@ pub(crate) fn subcommand(cmd: &str, args: &[String]) -> Option<Result<()>> {
     })
 }
 
-/// `seats off`: what the uninstaller runs once the service is gone, and an operator can too.
+/// What the uninstaller runs once the service is gone, and an operator can too. `seats off`
+/// turns seats off. `seats delete-accounts` deletes the Windows accounts seats were made on,
+/// each with its profile, and prints each name that went: an uninstall that deletes all data
+/// runs it. Two verbs, so a host that only knows the first still turns seats off.
 fn seats_cli(args: &[String]) -> Result<()> {
-    if args.first().map(String::as_str) != Some("off") {
-        anyhow::bail!("usage: punktfunk-host seats off");
+    match args.first().map(String::as_str) {
+        Some("off") => {
+            pf_seats::windows::turn_off()
+                .map_err(|e| anyhow::anyhow!("turn seats off: {}", e.message))?;
+            println!("Seats are off.");
+        }
+        Some("delete-accounts") => {
+            let names = (1..=pf_seats::model::MAX_SEATS).map(crate::mgmt::seat_account);
+            let gone = pf_seats::windows::delete_made_accounts(names)
+                .map_err(|e| anyhow::anyhow!("delete seat accounts: {}", e.message))?;
+            for account in gone {
+                println!("{account}");
+            }
+        }
+        _ => anyhow::bail!("usage: punktfunk-host seats off|delete-accounts"),
     }
-    pf_seats::windows::turn_off().map_err(|e| anyhow::anyhow!("turn seats off: {}", e.message))?;
-    println!("Seats are off.");
     Ok(())
 }
 
@@ -138,7 +154,7 @@ pub(crate) fn print_usage() {
         \x20   punktfunk-host hooks elevated on|off  let hooks and prep steps marked elevated run as\n\
         \x20                                     administrator (run it from an administrator prompt)\n\
         \nWINDOWS DIAGNOSTICS:\n\
-        \x20   punktfunk-host hdr-p010-selftest  GPU colour check for the PUNKTFUNK_HDR_SHADER_P010 path\n\
+        \x20   punktfunk-host hdr-p010-selftest  GPU colour check for the HDR conversion to P010\n\
         \x20                                     (scRGB FP16 -> P010 BT.2020 PQ shader vs an f64 reference)"
     );
 }

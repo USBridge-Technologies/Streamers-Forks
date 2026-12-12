@@ -18,8 +18,9 @@ import Foundation
 import PunktfunkShared
 
 /// How titles are ordered within a group. The raw value is the persisted `punktfunk.librarySort`
-/// string — a FILE FORMAT shared with the desktop's `library_sort` (`host|title|platform|store`);
-/// renaming one silently resets every user's chosen sort on their next launch.
+/// string — a FILE FORMAT shared with the desktop's `library_sort`
+/// (`host|title|platform|store|recent|playtime`); renaming one silently resets every user's
+/// chosen sort on their next launch.
 public enum LibrarySortKey: String, CaseIterable, Hashable, Sendable {
     /// The host's own order, untouched. The default, and byte-identical to the shelf as it has
     /// always been — a user who never opens the sort pills must see no change at all.
@@ -129,13 +130,12 @@ public struct LibraryGroup: Hashable, Sendable {
 }
 
 public enum LibraryCollation {
-    /// The desktop tile's id. No shelf in the app carries the tile: the Library tab lists desktops
-    /// in their own section, and only the shot gallery builds a `desktopEntry`. The `\0` prefix
-    /// is the desktop console's (`pf-client-core`'s `DESKTOP_ID`): a host title id is a store
-    /// reference, and none of them can start with a NUL.
+    /// The desktop tile's id (`DeepLink.desktopID`). No shelf in the app carries the tile: the
+    /// Library tab lists desktops in their own section, and only the shot gallery builds a
+    /// `desktopEntry`.
     ///
     /// Presentation only. It is never persisted, never fetched, and never grouped.
-    public static let desktopID = "\u{0}desktop"
+    public static let desktopID = DeepLink.desktopID
 
     /// The mark that tile draws (`pf-client-core`'s `DESKTOP_ICON`). A Lucide name on the shells
     /// that carry that set; `launcherIconImage` maps it to this platform's own symbol.
@@ -175,12 +175,14 @@ public enum LibraryCollation {
         return trimmed
     }
 
-    /// `sortTitle`, remembered: a shelf collates on every redraw, and its titles don't change.
-    /// 4096 titles is past any library; a full table starts over.
-    private static func sortKey(_ title: String) -> String {
+    /// `sortTitle`, remembered across collates: a catalog's titles don't change. A full table
+    /// starts over. Its room only grows, to twice the largest `shelf` sorted, at least 4096
+    /// titles: a small sort never empties what a large shelf filled.
+    private static func sortKey(_ title: String, shelf: Int) -> String {
         sortKeyLock.withLock {
             if let known = sortKeys[title] { return known }
-            if sortKeys.count >= 4096 { sortKeys.removeAll(keepingCapacity: true) }
+            sortKeyRoom = max(sortKeyRoom, 2 * shelf)
+            if sortKeys.count >= sortKeyRoom { sortKeys.removeAll(keepingCapacity: true) }
             let key = sortTitle(title)
             sortKeys[title] = key
             return key
@@ -189,6 +191,7 @@ public enum LibraryCollation {
 
     private static let sortKeyLock = NSLock()
     nonisolated(unsafe) private static var sortKeys: [String: String] = [:]
+    nonisolated(unsafe) private static var sortKeyRoom = 4096
 
     /// The desktop's fold table, scalar for scalar.
     private static func fold(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
@@ -340,7 +343,7 @@ public enum LibraryCollation {
         // Fold every title once; the comparator below runs O(n log n) times per group. Only
         // these three sorts read a title.
         let readsTitles = sort == .title || sort == .platform || sort == .store
-        let titleKeys = readsTitles ? games.map { sortKey($0.title) } : []
+        let titleKeys = readsTitles ? games.map { sortKey($0.title, shelf: games.count) } : []
         // Every comparator falls back to the index, so equal keys keep the host's order rather
         // than an arbitrary one — and the result is the same whether or not `sorted` is stable.
         func precedes(_ a: Int, _ b: Int) -> Bool {

@@ -2,6 +2,8 @@
 //! its list. Seeding a row and resetting one read the same [`index`] functions.
 
 use crate::trust::Settings;
+use pf_client_core::audio_format::surround_over_limit;
+pub use pf_client_core::audio_format::AUDIO_CHANNELS;
 pub use pf_client_core::session::AUDIO_FORMATS;
 use pf_client_core::settings::{MouseMode, TouchMode};
 use pf_client_core::trust::{HudCorner, StatsVerbosity};
@@ -16,13 +18,12 @@ pub fn texts(table: &[Text]) -> Vec<&'static str> {
     table.iter().map(|t| t()).collect()
 }
 
+pub use pf_client_core::settings::{CODECS, REFRESH};
+/// Render-scale multipliers. `1.0` = Native; applied at connect and each match-window resize.
+pub use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
 /// Sizes by family; the Resolution row lists one family at a time behind the Aspect row.
 /// `(0, 0)` = the native size of the monitor the window is on, resolved at connect.
 pub use punktfunk_core::resolutions::{aspect_of, nearest, ASPECTS};
-/// `0` = the monitor's native refresh, resolved at connect.
-pub const REFRESH: &[u32] = &[0, 30, 60, 90, 120, 144, 165, 240];
-/// Render-scale multipliers. `1.0` = Native; applied at connect and each match-window resize.
-pub use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
 
 /// Where each picker sits for a given settings snapshot. Factored out because two places need
 /// exactly this: seeding the dialog, and putting ONE row back to the inherited value when its
@@ -72,7 +73,7 @@ pub mod index {
     }
 
     pub fn codec(s: &Settings) -> u32 {
-        CODECS.iter().position(|&c| c == s.codec).unwrap_or(0) as u32
+        CODECS.iter().position(|&(c, _)| c == s.codec).unwrap_or(0) as u32
     }
 
     pub fn compositor(s: &Settings) -> u32 {
@@ -103,12 +104,12 @@ pub mod index {
             .unwrap_or(0) as u32
     }
 
+    /// A count the table lacks reads as stereo, its first row.
     pub fn surround(s: &Settings) -> u32 {
-        match s.audio_channels {
-            6 => 1,
-            8 => 2,
-            _ => 0,
-        }
+        AUDIO_CHANNELS
+            .iter()
+            .position(|&(n, _)| n == s.audio_channels)
+            .unwrap_or(0) as u32
     }
 
     /// An unknown stored value (a newer client's row, via a shared preset) reads as row 0 —
@@ -180,14 +181,13 @@ pub fn at<T>(table: &[T], i: u32) -> &T {
     &table[(i as usize).min(table.len() - 1)]
 }
 
-/// A compact label for a render-scale multiplier: "Native" / "1.5×" / "2× (supersample)".
+/// A compact label for a render-scale multiplier: "Native" / "1.5×" / "2×".
 pub fn render_scale_label(scale: f64) -> String {
     if scale == 1.0 {
         client::player_render_scale_native().to_string()
     } else {
         // Just the multiplier: the row's caption already says what above and below 1× mean,
-        // and "2× (supersample)" is long enough that the value ellipsizes to "2× (su…" the
-        // moment the row grows another suffix.
+        // and a longer label ellipsizes in the row.
         format!("{scale}×")
     }
 }
@@ -216,24 +216,13 @@ pub const COMPOSITORS: &[&str] = &[
     "hyprland",
     "niri",
     "umbriel",
+    "mango",
     "wlroots",
     "gamescope",
 ];
-/// Codec setting values (persisted) paired with their display labels below. PyroWave is
-/// preference-only by design (`Settings::preferred_codec`) — the ladder falls back to
-/// HEVC when either side can't do it.
-pub const CODECS: &[&str] = &["auto", "hevc", "h264", "av1", "pyrowave"];
-pub const CODEC_LABELS: &[Text] = &[
-    client::player_codec_auto,
-    || "HEVC",
-    || "H.264",
-    || "AV1",
-    client::player_codec_pyrowave,
-];
-// Stored decoder-preference values. `native-*` since M10 — the bare "vulkan"/"vaapi"
-// named libavcodec's rungs, which are deleted; a store still holding them is migrated on
-// read (`pf_client_core::video::migrate_decoder_pref`) and simply matches no entry here
-// until the user re-picks. The labels below are unchanged and still true.
+// Stored decoder-preference values. `pf_client_core::video::migrate_decoder_pref` maps an
+// older bare "vulkan"/"vaapi" onto its `native-*` entry; `pages::display` applies it before
+// it looks a stored value up here.
 pub const DECODERS: &[&str] = &["auto", "native-vulkan", "native-vaapi", "software"];
 /// Touch-input model values (persisted) paired with their display labels below — the
 /// cross-client set (Android/Apple). Only meaningful on a touchscreen (Deck/tablet).
@@ -244,10 +233,10 @@ pub fn touch_mode_labels() -> Vec<&'static str> {
         .map(|name| TouchMode::from_name(name).label())
         .collect()
 }
-/// The SELECTED touch mode explained — the caption swaps with the choice (the Apple
-/// revamp's dynamic-caption idiom) instead of narrating every mode at once.
-/// Combo-row captions must stay ONE line (~66 chars at the default dialog width): a
-/// wrapped subtitle's natural width crushes the selected-value label into an ellipsis.
+/// The SELECTED touch mode explained — the caption swaps with the choice instead of
+/// narrating every mode at once.
+/// `cap_subtitle` wraps each caption at `CAPTION_CHARS`, so the selected-value label keeps
+/// its width.
 pub const TOUCH_MODE_CAPTIONS: &[Text] = &[
     client::player_touch_mode_trackpad_hint,
     client::player_touch_mode_pointer_hint,
@@ -286,8 +275,9 @@ pub const PRESENT_PRIORITY_CAPTIONS: &[Text] = &[
     client::player_present_priority_smooth_hint,
 ];
 /// Smoothness buffer depth, in frames — the index IS the stored `smooth_buffer` value
-/// (0 = Automatic, which resolves to 2). No millisecond hints: the cost is one refresh
-/// per frame, and the session's refresh isn't known here when the mode is Native.
+/// (0 = Automatic, resolved by `PresentPriority::resolve`). No millisecond hints: the cost
+/// is one refresh per frame, and the session's refresh isn't known here when the mode is
+/// Native.
 pub const SMOOTH_BUFFER_STEPS: u32 = 4;
 
 /// The Smoothness buffer row's entries: Automatic, then 1 to 3 frames.
@@ -301,7 +291,7 @@ pub fn smooth_buffer_labels() -> Vec<String> {
 }
 
 /// Physical-mouse model values (persisted) + labels + dynamic captions — same idiom as
-/// the touch rows. Ctrl+Alt+Shift+M flips the model live in-stream.
+/// the touch rows. The `SlotId::MouseMode` shortcut flips the model live in-stream.
 pub const MOUSE_MODES: &[&str] = &["capture", "desktop"];
 pub fn mouse_mode_labels() -> Vec<&'static str> {
     MOUSE_MODES
@@ -325,7 +315,7 @@ pub fn resolution_caption(i: u32) -> &'static str {
     }
 }
 
-/// The Resolution row's entries for one family: the D1 tri-state's Native and Match window,
+/// The Resolution row's entries for one family: Native and Match window,
 /// that family's sizes, then Custom, which shows the Width and Height rows.
 pub fn resolution_names(family: usize) -> Vec<String> {
     [
@@ -346,10 +336,22 @@ pub fn resolution_names(family: usize) -> Vec<String> {
 /// The SELECTED codec explained: the PyroWave entry is the one that needs its trade-off
 /// spelled out.
 pub fn codec_caption(i: u32) -> &'static str {
-    if CODECS.get(i as usize) == Some(&"pyrowave") {
+    if CODECS.get(i as usize).map(|c| c.0) == Some("pyrowave") {
         client::player_codec_pyrowave_hint()
     } else {
         client::player_codec_hint()
+    }
+}
+
+/// The Audio quality caption for row `format` at `channels`: the hint, plus the limit when
+/// the pick comes back as Opus.
+pub fn audio_format_caption(channels: u8, format: u32) -> String {
+    let hint = client::player_audio_format_hint();
+    if surround_over_limit(at(AUDIO_FORMATS, format).0, channels) {
+        let limit = client::player_audio_format_surround8_limit_hint();
+        format!("{hint} {limit}")
+    } else {
+        hint.to_string()
     }
 }
 
@@ -401,7 +403,7 @@ mod tests {
         };
         assert_eq!((index::aspect(&deck), index::resolution(&deck)), (1, 2));
 
-        // A refresh rung the console's table lacks round-trips here, so it must be written.
+        // A refresh rung in the table round-trips, so it must be written.
         let fast = Settings {
             refresh_hz: 240,
             ..Default::default()

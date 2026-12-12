@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { Circle, CircleDot, Square } from "lucide-react";
+import { motion } from "motion/react";
 import type { FC } from "react";
 import type { StatsStatus } from "@/api/gen/model/statsStatus";
 import {
@@ -11,6 +12,7 @@ import {
 	useStatsCaptureStop,
 } from "@/api/gen/stats/stats";
 import { QueryState } from "@/components/query-state";
+import { ROW } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -32,9 +34,8 @@ export const CaptureControlSection: FC = () => {
 
 	const refreshStatus = () =>
 		qc.invalidateQueries({ queryKey: getStatsCaptureStatusQueryKey() });
-	// Both paths report failure. A failed STOP is the one that matters: it is "stop & save", so
-	// swallowing the error let a capture the operator had been recording for minutes disappear with
-	// no recording written and nothing on screen to say so.
+	// Both paths report failure. A failed STOP is the one that matters: it is "stop & save", and
+	// the error is the only sign that no recording was written.
 	const onStart = () =>
 		start.mutate(undefined, {
 			onSuccess: refreshStatus,
@@ -101,7 +102,10 @@ export const CaptureControlCard: FC<{
 						{m.stats_capture_desc()}
 					</p>
 					{armed && s && (
-						<dl className="flex flex-wrap gap-x-8 gap-y-2 text-sm tabular-nums">
+						<motion.dl
+							variants={ROW}
+							className="flex flex-wrap gap-x-8 gap-y-2 text-sm tabular-nums"
+						>
 							<Stat
 								label={m.stats_elapsed()}
 								value={fmtClockDuration(elapsed / 1000)}
@@ -110,7 +114,7 @@ export const CaptureControlCard: FC<{
 							{s.kind && (
 								<Stat label={m.stats_kind()} value={kindLabel(s.kind)} />
 							)}
-						</dl>
+						</motion.dl>
 					)}
 					<div className="flex gap-2">
 						{armed ? (

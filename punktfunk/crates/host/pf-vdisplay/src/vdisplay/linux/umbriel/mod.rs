@@ -2,17 +2,16 @@
 //! Umbriel's IPC and captured directly over `ext-image-copy-capture-v1`. There is no PipeWire
 //! node (`node_id` 0): a session that cannot capture directly fails with one typed error.
 //!
-//! Outputs are `PF-<slot>` for a device with a slot, else `PF-<pid>-<n>` from Hyprland's counter
-//! ([`crate::hyprland::head_name`]). Every one is journaled for the next host; a counter-named
-//! leftover of a dead host is also recognisable by its pid, and [`reclaim_leftovers_once`]
-//! removes it. `design/umbriel-support.md`.
+//! Outputs are `PF-<slot>`, `PF-0` for a device with no slot, or `PF-<pid>-<n>` from Hyprland's
+//! counter while that name is taken ([`head_name`]). Every one is journaled for the next host; a
+//! counter-named leftover of a dead host is also recognisable by its pid, and
+//! [`reclaim_leftovers_once`] removes it. `design/umbriel-support.md`.
 
 pub(crate) mod desktop;
 pub(crate) mod ipc;
-mod output_mgmt;
 
-use super::{Mode, SessionCastParts, VirtualDisplay, VirtualOutput};
-use crate::hyprland::{head_name, is_managed_output};
+use super::{Mode, SessionCast, VirtualDisplay, VirtualOutput};
+use crate::output_name::{head_name, is_managed_output};
 use crate::topology_journal::{self as journal, Undo};
 use anyhow::{bail, Context, Result};
 use std::sync::Once;
@@ -52,7 +51,7 @@ pub(crate) fn is_available() -> bool {
 pub(crate) fn probe() -> Result<()> {
     ipc::outputs().context("ask umbriel over its IPC socket")?;
     if !ipc::has_virtual_outputs()? {
-        bail!("umbriel has no output-destroy: it predates virtual outputs (2026-09-28); update it")
+        bail!("umbriel has no output-destroy: it predates virtual outputs; update it")
     }
     Ok(())
 }
@@ -78,6 +77,7 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
                 scale: o.scale.filter(|s| *s > 0.0).unwrap_or(1.0),
                 primary: o.focused,
                 enabled: o.enabled,
+                extent: None,
                 managed: is_managed_output(&o.name),
                 connector: o.name,
             }
@@ -96,6 +96,7 @@ pub(crate) fn stream_existing_output(connector: &str) -> crate::mirror::MirrorSt
         remote_fd: None,
         cursor_mode: None,
         keepalive: Box::new(()),
+        deferred: None,
     }
 }
 
@@ -147,10 +148,9 @@ fn reclaim_leftovers_once() {
     });
 }
 
-/// `mode` is `width`×`height` at `hz`, its refresh within 1 Hz.
-fn mode_matches(mode: &ipc::OutputMode, width: u32, height: u32, hz: u32) -> bool {
-    (mode.width, mode.height) == (width, height)
-        && mode.refresh_mhz.abs_diff(hz.saturating_mul(1000)) <= 1000
+/// `mode` is `width`×`height` at `mhz`, its refresh within 1 Hz.
+fn mode_matches(mode: &ipc::OutputMode, width: u32, height: u32, mhz: u32) -> bool {
+    (mode.width, mode.height) == (width, height) && mode.refresh_mhz.abs_diff(mhz) <= 1000
 }
 
 /// Poll until `name` is listed at `mode`, then return what it runs as `(width, height,
@@ -163,7 +163,7 @@ fn wait_for_mode(name: &str, mode: Mode) -> Result<(u32, u32, u32)> {
             .find(|o| o.name == name)
             .and_then(|o| o.mode().cloned());
         match current {
-            Some(m) if mode_matches(&m, mode.width, mode.height, mode.refresh_hz) => {
+            Some(m) if mode_matches(&m, mode.width, mode.height, mode.millihz()) => {
                 return Ok((m.width, m.height, m.refresh_mhz));
             }
             Some(m) if Instant::now() >= deadline => {
@@ -239,13 +239,30 @@ impl Drop for UmbrielDisplay {
 }
 
 impl VirtualDisplay for UmbrielDisplay {
-    fn name(&self) -> &'static str {
-        "umbriel"
+    fn kind(&self) -> crate::DisplayKind {
+        crate::DisplayKind::Own(crate::Compositor::Umbriel)
     }
 
     /// Every head Umbriel lists: what the journal reads back after an `EnableHeads` undo.
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         list_monitors()
+    }
+
+    fn sleep_heads(&mut self, names: &[String]) -> Result<()> {
+        crate::monitors::power_heads(names, false, desktop::set_dpms, desktop::head_powered)
+    }
+
+    fn wake_heads(&mut self, names: &[String]) -> Result<()> {
+        crate::monitors::power_heads(names, true, desktop::set_dpms, desktop::head_powered)
+    }
+
+    /// Umbriel wakes no head on input.
+    fn idle_watch(&self) -> Option<crate::backend::IdleWatch> {
+        Some(crate::backend::IdleWatch::Wayland)
+    }
+
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        crate::output_mgmt::place(moves)
     }
 
     /// Direct capture paints Umbriel's pointer into the frames and has no cursor metadata.
@@ -258,6 +275,10 @@ impl VirtualDisplay for UmbrielDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
     }
 
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
@@ -287,12 +308,13 @@ impl VirtualDisplay for UmbrielDisplay {
 
     /// No cast to start: the capture opens the kept output by name. Recorded so the next
     /// `create` takes its windows.
-    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCastParts>> {
+    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCast>> {
         self.prev_output = Some(name.to_string());
         Ok(None)
     }
 
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
+        let mode = screen.mode();
         probe()?;
         reclaim_leftovers_once();
         self.last_slot = crate::identity::resolve_slot(
@@ -302,7 +324,7 @@ impl VirtualDisplay for UmbrielDisplay {
         );
         let name = head_name(self.last_slot, listed);
         let seq = journal::push(
-            "umbriel",
+            crate::Compositor::Umbriel.id(),
             Undo::RemoveOutput {
                 name: name.clone(),
                 instance: ipc::instance(),
@@ -314,7 +336,7 @@ impl VirtualDisplay for UmbrielDisplay {
             name: name.clone(),
             seq,
         };
-        ipc::create_output(&name, mode.width, mode.height, mode.refresh_hz)
+        ipc::create_output(&name, mode.width, mode.height, mode.millihz().max(1000))
             .context("create an umbriel virtual output")?;
         let (width, height, mhz) = wait_for_mode(&name, mode)?;
         focus_output(&name);
@@ -329,6 +351,7 @@ impl VirtualDisplay for UmbrielDisplay {
         }
         let mut out =
             VirtualOutput::owned(0, Some((width, height, mode.refresh_hz)), Box::new(output));
+        out.refresh_mhz = Some(mhz);
         // Direct capture and absolute input find the output by its `wl_output` name.
         out.output_name = Some(name);
         Ok(out)
@@ -340,10 +363,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_are_prefixed_and_unique() {
-        let a = head_name(None, |_| false);
-        let b = head_name(None, |_| false);
-        assert!(a.starts_with("PF-") && is_managed_output(&a), "{a}");
+    fn names_are_prefixed_and_standing_while_free() {
+        assert_eq!(head_name(None, |_| false), "PF-0");
+        let a = head_name(None, |n| n == "PF-0");
+        let b = head_name(None, |n| n == "PF-0");
+        assert!(
+            is_managed_output(&a) && output_owner_pid(&a).is_some(),
+            "{a}"
+        );
         assert_ne!(a, b);
         assert_eq!(head_name(Some(3), |_| false), "PF-3");
         assert_ne!(head_name(Some(3), |n| n == "PF-3"), "PF-3");
@@ -366,10 +393,11 @@ mod tests {
             refresh_mhz: mhz,
             current: true,
         };
-        assert!(mode_matches(&m(2560, 1600, 120_000), 2560, 1600, 120));
-        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 60));
-        assert!(!mode_matches(&m(1920, 1080, 58_000), 1920, 1080, 60));
-        assert!(!mode_matches(&m(1920, 1200, 60_000), 1920, 1080, 60));
+        assert!(mode_matches(&m(2560, 1600, 120_000), 2560, 1600, 120_000));
+        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 60_000));
+        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 59_940));
+        assert!(!mode_matches(&m(1920, 1080, 58_000), 1920, 1080, 60_000));
+        assert!(!mode_matches(&m(1920, 1200, 60_000), 1920, 1080, 60_000));
     }
 
     /// The journal reads the heads back after every `EnableHeads` undo; a backend that lists

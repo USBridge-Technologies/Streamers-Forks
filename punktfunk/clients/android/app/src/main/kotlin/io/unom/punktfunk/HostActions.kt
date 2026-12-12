@@ -7,6 +7,7 @@ import io.unom.punktfunk.kit.library.MgmtReply
 import io.unom.punktfunk.kit.library.mgmtCall
 import io.unom.punktfunk.kit.say
 import io.unom.punktfunk.kit.security.ClientIdentity
+import io.unom.punktfunk.kit.security.HostPins
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
@@ -16,9 +17,9 @@ import org.json.JSONObject
  * (`design/host-actions.md` §7), over the same mTLS identity the library fetch and the log
  * upload use.
  *
- * The HOST is the only enforcer: [Action.permitted] is what it says about *this* device's
- * access, so a device without the Host-power grant is offered nothing rather than shown a row
- * that will be refused. Discovery is best-effort by contract — an older host (no such route),
+ * The HOST is the only enforcer: each action's `permitted` flag is what it says about *this*
+ * device's access, so a device without the Host-power grant is offered nothing rather than shown
+ * a row that will be refused. Discovery is best-effort by contract — an older host (no such route),
  * an unreachable one, or a shape we don't recognise yields an empty list, because a missing
  * menu row costs a menu row and a thrown exception costs the screen.
  *
@@ -53,6 +54,7 @@ object HostActions {
             "power.reboot" -> res.getString(R.string.host_power_reboot)
             "power.shutdown" -> res.getString(R.string.host_power_shutdown)
             "host.restart" -> res.getString(R.string.host_power_restart_service)
+            "host.update" -> res.getString(R.string.hostaction_update)
             "display.next" -> res.getString(R.string.hostaction_display_next)
             else -> label
         }
@@ -70,8 +72,8 @@ object HostActions {
      * What this host lets this device do to it (`GET /api/v1/actions`). Only the PERMITTED rows
      * come back: what a device may not invoke is not its business to render.
      */
-    fun list(identity: ClientIdentity, addr: String, mgmtPort: Int, fpHex: String, streamPort: Int = 0): List<Action> {
-        val reply = mgmtCall(identity, addr, mgmtPort, fpHex, streamPort = streamPort) { base ->
+    fun list(identity: ClientIdentity, addr: String, mgmtPort: Int, pins: HostPins, streamPort: Int = 0): List<Action> {
+        val reply = mgmtCall(identity, addr, mgmtPort, pins, streamPort = streamPort) { base ->
             Request.Builder().url("$base/api/v1/actions").get().build()
         }
         if (reply !is MgmtReply.Answer || !reply.ok) return emptyList()
@@ -105,13 +107,13 @@ object HostActions {
         identity: ClientIdentity,
         addr: String,
         mgmtPort: Int,
-        fpHex: String,
+        pins: HostPins,
         hostName: String,
         actionId: String,
         label: String,
         streamPort: Int = 0,
     ): Say {
-        val reply = mgmtCall(identity, addr, mgmtPort, fpHex, streamPort = streamPort) { base ->
+        val reply = mgmtCall(identity, addr, mgmtPort, pins, streamPort = streamPort) { base ->
             Request.Builder()
                 .url("$base/api/v1/actions/$actionId")
                 // Empty body by design: the id is the whole request, and no request field ever

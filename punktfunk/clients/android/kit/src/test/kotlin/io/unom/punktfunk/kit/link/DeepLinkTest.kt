@@ -3,6 +3,7 @@ package io.unom.punktfunk.kit.link
 import io.unom.punktfunk.kit.Say
 import io.unom.punktfunk.kit.security.KnownHost
 import java.io.File
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,10 +32,11 @@ class DeepLinkVectorTest {
 
     @Test
     fun everySharedVectorAgrees() {
-        val cases = vectors.getJSONArray("cases")
-        assertTrue("the vector file is the contract; keep it rich", cases.length() > 20)
-        for (i in 0 until cases.length()) {
-            val case = cases.getJSONObject(i)
+        val cases = vectors.getJSONArray("cases").objects()
+        assertTrue("the vector file is the contract; keep it rich", cases.size > 20)
+        val rollover = vectors.getJSONArray("rollover").objects()
+        assertTrue("the rollover cases are part of the contract", rollover.size >= 7)
+        for (case in cases + rollover) {
             val name = case.getString("name")
             val result = DeepLinks.parse(case.getString("url"))
             if (case.has("error")) {
@@ -50,6 +52,7 @@ class DeepLinkVectorTest {
             assertEquals(name, want.getString("route"), link.route.word)
             assertEquals(name, want.getString("host_ref"), link.hostRef)
             assertEquals("$name fp", want.optStringOrNull("fp"), link.fp)
+            assertEquals("$name pq", want.optStringOrNull("pq"), link.pq)
             assertEquals("$name launch", want.optStringOrNull("launch"), link.launch)
             assertEquals("$name preset", want.optStringOrNull("preset"), link.preset)
             assertEquals("$name name", want.optStringOrNull("name"), link.name)
@@ -63,6 +66,20 @@ class DeepLinkVectorTest {
             if (case.has("emit")) assertEquals("$name emit", case.getString("emit"), link.toUrl())
         }
     }
+
+    @Test
+    fun everyForHostRowAgrees() {
+        for (case in vectors.getJSONArray("for_host").objects()) {
+            val h = case.getJSONObject("host")
+            val host = KnownHost(
+                h.getString("addr"), h.getInt("port"), "", h.optString("fp"), paired = true, id = h.getString("id"),
+            )
+            val link = DeepLinks.forHost(host, case.optStringOrNull("launch"), case.optStringOrNull("preset"))
+            assertEquals(case.getString("name"), case.getString("emit"), link.toUrl())
+        }
+    }
+
+    private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (has(key)) getString(key) else null
@@ -87,6 +104,19 @@ class DeepLinkResolutionTest {
 
     private fun resolve(url: String) =
         DeepLinks.resolveHost((DeepLinks.parse(url) as DeepLinkResult.Parsed).link, hosts)
+
+    /** A typed address is stored bare: no brackets, and a pasted port wins over the field. */
+    @Test
+    fun aTypedHostIsStoredBare() {
+        assertEquals("200:abcd::1" to 9777, DeepLinks.typedHost("[200:abcd::1]", 9777))
+        assertEquals("200:abcd::1" to 9800, DeepLinks.typedHost("[200:abcd::1]:9800", 9777))
+        assertEquals("200:abcd::1" to 9777, DeepLinks.typedHost("200:abcd::1", 9777))
+        assertEquals("fd00::9777" to 9800, DeepLinks.typedHost("fd00::9777", 9800))
+        assertEquals("desk.lan" to 9800, DeepLinks.typedHost(" desk.lan:9800 ", 9777))
+        assertEquals("192.168.1.9" to 9801, DeepLinks.typedHost("192.168.1.9", 9801))
+        // What reads as no host stays as typed, for the form to refuse.
+        assertEquals("[::1" to 9777, DeepLinks.typedHost("[::1", 9777))
+    }
 
     @Test
     fun idBeatsNameBeatsAddress() {
@@ -113,7 +143,7 @@ class DeepLinkResolutionTest {
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/DESK"))
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/192.168.1.50"))
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/192.168.1.50:9777"))
-        // …including the `host=` recovery path, exactly as its own doc always claimed.
+        // …including the `host=` recovery path, as `resolveHost`'s doc says.
         assertEquals(
             HostResolution.Confirm(desk),
             resolve("punktfunk://connect/00000000-0000-4000-8000-000000000000?host=192.168.1.50"),
@@ -174,6 +204,32 @@ class DeepLinkResolutionTest {
         assertFalse(link("punktfunk://connect/desk?fp=$fp").pinConflict(desk))
         // No pin stored (an address-only record) → nothing to contradict; the trust flow runs.
         assertFalse(link("punktfunk://connect/desk?fp=${"b".repeat(64)}").pinConflict(hosts[1]))
+    }
+
+    /** The ML-DSA-87 pin is held to the same rule as the name: a link that contradicts it lies. */
+    @Test
+    fun aPqThatContradictsTheStoredOneIsTheLinkLying() {
+        fun link(url: String) = (DeepLinks.parse(url) as DeepLinkResult.Parsed).link
+        val pq = "d".repeat(64)
+        val rolled = desk.copy(pqPin = pq)
+        assertTrue(link("punktfunk://connect/desk?pq=${"e".repeat(64)}").pinConflict(rolled))
+        assertTrue(link("punktfunk://connect/desk?pq=${"E".repeat(64)}").pinConflict(rolled))
+        assertFalse(link("punktfunk://connect/desk?pq=${pq.uppercase()}").pinConflict(rolled))
+        assertFalse(link("punktfunk://connect/desk?fp=$fp&pq=$pq").pinConflict(rolled))
+        // Either half contradicting is enough.
+        assertTrue(link("punktfunk://connect/desk?fp=${"b".repeat(64)}&pq=$pq").pinConflict(rolled))
+        // No ML-DSA-87 pin saved yet (the host is not rolled over) → nothing to contradict.
+        assertFalse(link("punktfunk://connect/desk?pq=${"e".repeat(64)}").pinConflict(desk))
+    }
+
+    @Test
+    fun aRolledOverHostEmitsItsPqAfterTheFingerprint() {
+        val pq = "d".repeat(64)
+        val link = DeepLinks.forHost(desk.copy(pqPin = pq))
+        assertEquals(pq, link.pq)
+        assertTrue(link.toUrl().contains("?fp=$fp&pq=$pq&host="))
+        assertEquals(link, (DeepLinks.parse(link.toUrl()) as DeepLinkResult.Parsed).link)
+        assertNull(DeepLinks.forHost(desk).pq)
     }
 
     @Test

@@ -1,7 +1,7 @@
 //! Windows backend selection: NVIDIA → NVENC, AMD → AMF, Intel → QSV, and an adapter with only
 //! a hardware MFT → Media Foundation. `auto` uses the selected render adapter so encode matches
-//! capture. The pf-vdisplay driver opens the encoder; the host asks these questions to
-//! negotiate and to plan capture.
+//! capture. The encoder opens out of process, in the pf-vdisplay driver or a capture worker;
+//! the host asks these questions to negotiate and to plan capture.
 
 use super::*;
 use crate::env_knobs::Knobs;
@@ -18,53 +18,19 @@ pub(crate) struct Probes {
     pub(crate) codecs_missed: OnceLock<()>,
 }
 
-/// Upstream: the pf-vdisplay driver holds the only Windows encoder (it opens the backend inside
-/// WUDFHost and `pf_capture::RemoteEncoder` wraps its access units), so this refused.
-///
-/// USBridge: a session captured with DXGI Desktop Duplication from the shared MttVDD monitor
-/// (`CaptureBackend::DxgiDup`) hands the host BGRA D3D11 textures, encoded here by the same
-/// backends the driver links (`pf-vdisplay`'s `encode/thread.rs::open_backend`, minus the
-/// WUDFHost plumbing). The session device comes from the first submitted frame.
+/// A Windows encoder runs in another process, the pf-vdisplay driver's WUDFHost (IDD-push) or a
+/// capture worker (WGC), and publishes access units into the session's AU section, which the
+/// source's `pf_capture::RemoteEncoder` wraps as the loop's `Encoder`. Reaching here means a
+/// session took a capture source with no remote encoder.
 pub(crate) fn open(
-    r: &Resolved,
-    p: &OpenParams,
+    _: &Resolved,
+    _: &OpenParams,
     _: &Knobs,
 ) -> Result<(Box<dyn Encoder>, &'static str)> {
-    let OpenParams {
-        codec,
-        format,
-        width,
-        height,
-        fps,
-        bitrate_bps,
-        bit_depth,
-        hdr,
-        chroma,
-        slices,
-        ..
-    } = *p;
-    let luid = pf_gpu::resolve_render_adapter_luid();
-    match r.backend() {
-        #[cfg(feature = "nvenc")]
-        WindowsBackend::Nvenc => nvenc::NvencD3d11Encoder::open(
-            codec, format, width, height, fps, bitrate_bps, bit_depth, chroma, slices.max(1), luid,
-        )
-        .map(|e| (Box::new(e) as Box<dyn Encoder>, "nvenc")),
-        WindowsBackend::Amf => amf::AmfEncoder::open(
-            codec, format, width, height, fps, bitrate_bps, bit_depth, chroma, hdr, luid,
-        )
-        .map(|e| (Box::new(e) as Box<dyn Encoder>, "amf")),
-        #[cfg(feature = "qsv")]
-        WindowsBackend::Qsv => qsv::QsvEncoder::open(
-            codec, format, width, height, fps, bitrate_bps, bit_depth, chroma, hdr, luid,
-        )
-        .map(|e| (Box::new(e) as Box<dyn Encoder>, "qsv")),
-        WindowsBackend::MediaFoundation => mf::MfEncoder::open(
-            codec, format, width, height, fps, bitrate_bps, bit_depth, chroma, luid,
-        )
-        .map(|e| (Box::new(e) as Box<dyn Encoder>, "mf")),
-        other => anyhow::bail!("no Windows hardware encoder for backend {other:?}"),
-    }
+    anyhow::bail!(
+        "on Windows the pf-vdisplay driver encodes; the host opens no local video encoder \
+         (the session must come from the IDD-push capture source)"
+    )
 }
 
 /// GameStream `SERVER_CODEC_MODE_SUPPORT` for an unprobed backend.
@@ -190,7 +156,8 @@ impl Resolved {
     }
 
     /// True if the codec advertisement comes from a real GPU probe ([`Self::codecs`]) rather
-    /// than the static superset. AMF always; QSV with `qsv`; NVENC with `nvenc`.
+    /// than the static superset. AMF and Media Foundation always; QSV with `qsv`; NVENC with
+    /// `nvenc`.
     fn is_probed(&self) -> bool {
         match self.backend() {
             WindowsBackend::Amf => true,
@@ -342,6 +309,7 @@ mod tests {
             gpu: String::new(),
             vulkan_row: false,
             nvidia: false,
+            intel: false,
             features,
         });
         r.probes
@@ -351,8 +319,8 @@ mod tests {
         r
     }
 
-    /// `wire_caps` reads one resolution (sweep R5-08): software is H.264 without PyroWave, a
-    /// probed set is its mask, and a backend this build has no probe for is the superset.
+    /// `wire_caps` reads one resolution: software is H.264 without PyroWave, a probed set is
+    /// its mask, and a backend this build has no probe for is the superset.
     #[test]
     fn wire_caps_reads_one_resolution() {
         assert_eq!(

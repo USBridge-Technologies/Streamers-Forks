@@ -30,8 +30,11 @@ fn seat_target(rest: &str, query: Option<&str>) -> String {
 }
 
 /// `ANY /api/v1/profiles/{id}/proxy/{*rest}`: the console reaching a seat profile's own host for
-/// what is per seat (library, game sources, plugins). Admin lane only: neither the plugin nor
-/// the device allowlist names it. Undocumented in the spec, because it forwards any method.
+/// what is per seat (library, game sources, plugins, a person's sign-in). Admin lane only:
+/// neither the plugin nor the device allowlist names it. Undocumented in the spec, because it
+/// forwards any method. Each call waits for one of the operator's turns on that host, a sign-in
+/// for one of the profile's own check turns, so an operator's load never holds a person out.
+/// One that gets no turn is a seat that didn't answer.
 pub(crate) async fn proxy_profile_seat(
     State(st): State<Arc<MgmtState>>,
     Path((id, rest)): Path<(String, String)>,
@@ -41,11 +44,7 @@ pub(crate) async fn proxy_profile_seat(
     body: axum::body::Bytes,
 ) -> Response {
     if proxy_refuses(&method, &rest) {
-        return api_error_coded(
-            StatusCode::FORBIDDEN,
-            "seat_part_is_box",
-            "That part of a seat is the box's. Change it on this page, not through a seat.",
-        );
+        return api_error_coded(StatusCode::FORBIDDEN, "seat_part_is_box");
     }
     let seats = seats_now(&st).await;
     let (_, seat) = match seat_of(&st, &id, &seats) {
@@ -53,21 +52,13 @@ pub(crate) async fn proxy_profile_seat(
         Err(refusal) => return refused(refusal),
     };
     let Some(row) = seats.seat(&seat).map(|(s, _)| s.clone()) else {
-        return api_error_coded(
-            StatusCode::NOT_FOUND,
-            "seat_gone",
-            "This profile's seat is gone.",
-        );
+        return api_error_coded(StatusCode::NOT_FOUND, "seat_gone");
     };
     // The owner's session starts on demand: the console asked for its library, and nobody has
     // logged in to make it.
-    if row.owner && needs_start(&row.runtime.state) {
+    if row.kind.is_owner() && needs_start(&row.runtime.state) {
         start_seat(&seat);
-        return api_error_coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "owner_session_starting",
-            "The owner's session is starting. Try again in a moment.",
-        );
+        return api_error_coded(StatusCode::SERVICE_UNAVAILABLE, "owner_session_starting");
     }
     let call = super::owner::Forwarded {
         method: method.as_str().to_string(),
@@ -79,19 +70,25 @@ pub(crate) async fn proxy_profile_seat(
         body: body.to_vec(),
         device: None,
         person: None,
+        local: false,
         stream: super::owner::tail(&rest),
         start: false,
     };
-    let forwarded = blocking("seat", move || crate::seats::forward(&row, call));
+    let host = if row.kind.is_owner() {
+        super::owner::Target::Owner
+    } else {
+        super::owner::Target::Seat(seat)
+    };
+    let Some(turn) = crate::seats::turn(host, caller_of(&method, &rest, &id)).await else {
+        return seat_no_answer();
+    };
+    let limit = crate::ctl::client::RAW_BODY_LIMIT;
+    let forwarded = blocking("seat", move || {
+        crate::seats::forward_in(&row, call, &turn, limit)
+    });
     let answer = match forwarded.await {
         Ok(Some(answer)) => answer,
-        Ok(None) => {
-            return api_error_coded(
-                StatusCode::BAD_GATEWAY,
-                "seat_no_answer_start",
-                "The seat didn't answer. Start it, then try again.",
-            )
-        }
+        Ok(None) => return seat_no_answer(),
         Err(resp) => return resp,
     };
     match answer {
@@ -114,11 +111,30 @@ pub(crate) async fn proxy_profile_seat(
     }
 }
 
+/// Whose turns a proxied call to profile `id`'s host waits for: a sign-in takes the profile's
+/// own check turns, the box's checks of that person's session take, and every other call the
+/// operator's.
+fn caller_of(method: &Method, rest: &str, id: &str) -> crate::seats::Caller {
+    if *method == Method::POST && rest == "auth/person/session" {
+        crate::seats::Caller::SessionCheck(id.to_string())
+    } else {
+        crate::seats::Caller::Admin
+    }
+}
+
+/// The 502 for a seat host that didn't answer the proxy.
+fn seat_no_answer() -> Response {
+    api_error_coded(StatusCode::BAD_GATEWAY, "seat_no_answer_start")
+}
+
 /// A seat host's answer, relayed on the console's origin. Only JSON and images keep their
-/// type, SVG excepted because it runs script; the rest is served as inert bytes, so a seat
-/// cannot run a page here.
+/// type, SVG excepted because it runs script, and never a list of types, of which a browser
+/// renders the last; the rest is served as inert bytes, so a seat can't run a page here.
 fn seat_answer(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -> Response {
     let passes = |c: &&str| {
+        if c.contains(',') {
+            return false;
+        }
         let media = c
             .split(';')
             .next()
@@ -157,10 +173,13 @@ mod tests {
             (Method::PUT, "plugins/rom-manager"),
             (Method::GET, "display/state"),
             (Method::PATCH, "host/settings"),
+            (Method::POST, "auth/person/session"),
         ] {
             assert!(!proxy_refuses(&method, passed), "{method} {passed}");
         }
         for (method, refused) in [
+            (Method::DELETE, "auth/person/session"),
+            (Method::POST, "auth/person/verify"),
             (Method::POST, "native/pair/arm"),
             (Method::GET, "profiles"),
             (Method::POST, "pair/pin"),
@@ -177,6 +196,26 @@ mod tests {
             (Method::POST, "library"),
         ] {
             assert!(proxy_refuses(&method, refused), "{method} {refused}");
+        }
+    }
+
+    /// A person's sign-in waits for their profile's own check turns; every other call, the
+    /// sign-in's other methods included, for the operator's.
+    #[test]
+    fn a_sign_in_takes_the_profile_s_check_turn() {
+        use crate::seats::Caller;
+        let caller = |m: Method, rest: &str| caller_of(&m, rest, "a1b2c3d4e5f6");
+        assert_eq!(
+            caller(Method::POST, "auth/person/session"),
+            Caller::SessionCheck("a1b2c3d4e5f6".into())
+        );
+        for (m, rest) in [
+            (Method::DELETE, "auth/person/session"),
+            (Method::GET, "auth/person/session"),
+            (Method::POST, "library"),
+            (Method::POST, "auth/person/session/x"),
+        ] {
+            assert_eq!(caller(m.clone(), rest), Caller::Admin, "{m} {rest}");
         }
     }
 
@@ -220,7 +259,6 @@ mod tests {
             ("GET", "/api/v1/webtransport"),
             ("POST", "/api/v1/auth/device/challenge"),
             ("POST", "/api/v1/auth/device/token"),
-            ("POST", "/api/v1/auth/person/session"),
             ("POST", "/api/v1/auth/person/verify"),
             ("POST", "/api/v1/client-logs"),
             ("POST", "/api/v1/display/presets"),
@@ -314,6 +352,8 @@ mod tests {
             "text/html",
             "text/html; charset=utf-8",
             "application/xhtml+xml",
+            "image/png, text/html",
+            "image/png;, text/html",
             "image/svg+xml",
             "IMAGE/SVG+XML; charset=utf-8",
             "image",

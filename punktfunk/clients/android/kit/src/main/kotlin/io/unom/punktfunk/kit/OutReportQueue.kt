@@ -5,23 +5,21 @@ package io.unom.punktfunk.kit
  * knows which reports may be thrown away and which may not. [T] is what one write carries —
  * the bytes on USB, the bytes and their characteristic on BLE.
  *
- * The queue exists because only one thread may drive a connection's `UsbRequest`s, so writes from
- * the feedback threads are handed to the reader thread rather than submitted directly — and on
- * BLE because Android takes one GATT operation per connection at a time. It has to
+ * The queue exists because a USB OUT endpoint carries one transfer at a time here, so a write that
+ * arrives while one is in flight waits for it — and on BLE because Android takes one GATT
+ * operation per connection at a time. It has to
  * be bounded — a stalled or unplugged device would otherwise grow it without limit — and the
  * question is what to discard when it fills.
  *
- * The old policy was "newest wins": drop from the head until there is room. That is right for
- * rumble, which is *level-styled* — the host re-sends it continuously, so a dropped frame is
- * replaced milliseconds later and nothing is permanently lost. It is wrong for everything else.
- * A lightbar colour, a player-LED mask and an adaptive-trigger effect are **one-shots**: the host
- * sends them on change and never repeats them. Dropping one leaves the pad wrong until the next
- * time that value happens to change, which may be never.
+ * Rumble is *level-styled* — the host renews it about every 120 ms, so a dropped frame is soon
+ * replaced. Everything else is a **one-shot**: a lightbar colour, a player-LED mask and an
+ * adaptive-trigger effect are sent on change and renewed only about once a second. Dropping one
+ * leaves the pad wrong until that renewal.
  *
  * So eviction is driven by an explicit [key] supplied by the caller, not by inspecting the bytes.
  * That distinction cannot be recovered from the report itself: every DualSense output report
  * carries the *same* report id and differs only in its `valid_flag` bytes, so an id-keyed policy
- * would happily let a rumble supersede a lightbar — the very bug this replaces, relocated.
+ * would let a rumble supersede a lightbar.
  *
  * Two rules:
  *  - A report offered with a coalescing key **replaces** the pending report with that key, in
@@ -31,7 +29,7 @@ package io.unom.punktfunk.kit
  *    one-shots — which needs [cap] distinct one-shots outstanding, far beyond what a real pad
  *    produces.
  *
- * Thread-safe: offered by the feedback threads, drained by the reader thread.
+ * Thread-safe: offered by the feedback threads, drained by whichever thread submits the next write.
  */
 internal class OutReportQueue<T>(private val cap: Int = CAP) {
     private class Entry<T>(val key: Int, val data: T)

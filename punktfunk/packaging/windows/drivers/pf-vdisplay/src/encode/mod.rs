@@ -54,7 +54,8 @@ fn wait_render_luid(monitor: &Monitor) -> Option<windows::Win32::Foundation::LUI
     }
 }
 
-/// Backend names in the order the addresses below pin them, for the load-time log.
+/// Names of the backends this build links, for the load-time log: the x86-64 build adds NVENC,
+/// QSV and PyroWave to AMF and Media Foundation.
 pub fn backends_linked() -> &'static [&'static str] {
     #[cfg(target_arch = "x86_64")]
     return &["nvenc", "amf", "qsv", "pyrowave", "mf", "convert"];
@@ -93,6 +94,7 @@ pub fn set_encode(owner: u32, req: &SetEncodeRequest) -> Result<SetEncodeReply, 
     else {
         return Err(STATUS_NOT_FOUND);
     };
+    crate::cursor::session_opening(&monitor);
     let section = match section::map(req.section, req.event, req.section_bytes) {
         Ok(s) => s,
         Err(_) => return Err(STATUS_INVALID_PARAMETER),
@@ -175,6 +177,7 @@ pub fn encode_ctl(owner: u32, req: &EncodeCtlRequest) -> NTSTATUS {
             if session.generation == req.arg0
                 && let Some(live) = monitor.take_encode_if(session.generation)
             {
+                crate::cursor::session_closed(&monitor);
                 live.stop();
                 if let Some(pool) = monitor.pool() {
                     pool.reclaim();

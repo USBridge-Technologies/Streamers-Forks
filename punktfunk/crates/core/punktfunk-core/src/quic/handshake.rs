@@ -57,8 +57,7 @@ pub struct Hello {
     pub audio_rate_hz: u32,
     /// Requested depth: [`BITS_16`](crate::audio::pcm::BITS_16) or
     /// [`BITS_24`](crate::audio::pcm::BITS_24). Host answers in [`Welcome::audio_bits`].
-    /// `0`/absence → 16-bit; only `audio_layout` can force this byte — a 96 kHz/16-bit
-    /// request emits the rate and stops.
+    /// `0`/absence → 16-bit.
     pub audio_bits: u8,
     /// Requested surround coupling, an [`AudioLayout`](crate::audio::AudioLayout) wire id.
     /// Host answers in [`Welcome::audio_layout`] with what it encodes. `0`/absence is the legacy
@@ -120,6 +119,27 @@ pub fn client_label(s: &str) -> String {
     bounded_label(s, EXT_CLIENT_MAX)
 }
 
+/// Longest [`ClientHello::platform`] in bytes. An id such as `macos`, so short. Private: a
+/// public const lands in the C header and changes the ABI hash.
+const PLATFORM_MAX: usize = 16;
+
+/// The platform this build sends: the OS it was compiled for (`std::env::consts::OS`, such as
+/// `macos`, `ios`, `android`), and `web` in a browser.
+pub const PLATFORM: &str = if cfg!(target_family = "wasm") {
+    "web"
+} else {
+    std::env::consts::OS
+};
+
+/// `s` as a [`ClientHello::platform`]: 1 to 16 lowercase ASCII letters, digits, `-` or `_`.
+/// Anything else is no platform, never a cut or cleaned one.
+pub fn platform_id(s: &str) -> Option<String> {
+    let ok = (1..=PLATFORM_MAX).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    ok.then(|| s.to_string())
+}
+
 /// Control characters go before the trim and the cut is trimmed again, so whitespace one of
 /// them hid or the cut exposed does not survive: a second pass changes nothing.
 fn bounded_label(s: &str, max: usize) -> String {
@@ -133,9 +153,9 @@ fn bounded_label(s: &str, max: usize) -> String {
 }
 
 /// [`ClientHello::abr_features`] bit 0: the client reads the reason byte on
-/// [`BitrateChanged`](super::control::BitrateChanged). The host sends that tenth byte only
-/// toward this bit, because every client without it rejects an ack of any other length.
-/// Core sets it for every embedder that links the controller reading it, not the embedder.
+/// [`BitrateChanged`](super::control::BitrateChanged). The host sends the reason only
+/// toward this bit. Core sets it for every embedder that links the controller reading it,
+/// not the embedder.
 pub const EXT_ABR_ACK_REASON: u8 = 0x01;
 
 /// The connect-options bit that dials a diagnostic session ([`ClientHello::probe_only`]): the
@@ -255,7 +275,7 @@ pub struct Welcome {
     /// events. Omit → `0`.
     pub host_caps: u8,
     /// Management-API port (game library). Distinct from the QUIC port.
-    /// `0` = not advertised; the client uses 47990.
+    /// `0` = not advertised; the client keeps its own default.
     pub mgmt_port: u16,
     /// [`GRANT_GAMEPAD`](super::GRANT_GAMEPAD)-family mask. The client uses this to skip
     /// capture that cannot land. Omit → [`GRANT_ALL`](super::GRANT_ALL).

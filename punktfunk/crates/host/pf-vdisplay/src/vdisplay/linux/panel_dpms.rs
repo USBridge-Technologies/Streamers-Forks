@@ -7,16 +7,19 @@
 //! EIS socket).
 //!
 //! Each arm self-gates: KDE in-process `org_kde_kwin_dpms` then `kscreen-doctor`; sway /
-//! Hyprland / niri via native IPC; DRM CRTCs when no compositor holds master. GNOME cannot be
-//! served (Mutter exposes no client DPMS and holds DRM master); [`darken`] logs that at
-//! `warn!`.
+//! Hyprland / Umbriel / mango / niri via native IPC; DRM CRTCs when no compositor holds master.
+//! GNOME cannot be served (Mutter exposes no client DPMS and holds DRM master); [`darken`]
+//! logs that at `warn!`.
 //!
 //! The hold is refcounted here, not floated through the registry's per-group restore —
 //! every gamescope spawn is its own display group, so group restore would re-light under
 //! a second still-streaming session. [`acquire_stream_darken`] on 0→1,
 //! [`release_stream_darken`] as per-display topology restore on 1→0. KWin and niri wake a
-//! blanked panel on input; sway and Hyprland do not, so their heads are journaled as
-//! `EnableHeads` before they go dark, and the next host wakes them when this one dies.
+//! blanked panel on input; sway, Hyprland, Umbriel and mango do not, so their heads are journaled
+//! as `EnableHeads` before they go dark, and the next host wakes them when this one dies.
+//!
+//! [`wake_head`] is the reverse for a mirror stream: it lights the one head the stream
+//! captures, which a dark panel never paints.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -382,6 +385,8 @@ enum Darkened {
     Niri,
     /// Umbriel: `dpms-off` per name. Same per-name discipline as [`Darkened::Sway`].
     Umbriel(Journaled),
+    /// mango: `sleep_monitor` per name, which keeps each head's place. Same discipline.
+    Mango(Journaled),
     /// [`crate::drm_dpms`] hold: open `/dev/dri/cardN` fds. Re-light is
     /// [`crate::drm_dpms::release`]; the kernel restores the console on last close.
     Drm(crate::drm_dpms::DrmDarken),
@@ -496,9 +501,9 @@ pub fn release_stream_darken() {
 }
 
 /// Non-KDE desktops, preference order. Each self-gates on its IPC
-/// (`SWAYSOCK` / `HYPRLAND_INSTANCE_SIGNATURE` / Umbriel's or niri's socket). Heads are
+/// (`SWAYSOCK` / `HYPRLAND_INSTANCE_SIGNATURE` / Umbriel's, mango's or niri's socket). Heads are
 /// addressed by name so re-light never wakes a sibling session's output, and
-/// journaled on sway, Hyprland and Umbriel, which input never wakes; niri has no
+/// journaled on sway, Hyprland, Umbriel and mango, which input never wakes; niri has no
 /// per-output DPMS. GNOME is absent on purpose — see the module docs.
 fn non_kde_desktop_darken() -> Option<Darkened> {
     if let Some(sway) = journaled("wlroots", |record| crate::wlroots::dpms_other_heads(record)) {
@@ -525,6 +530,15 @@ fn non_kde_desktop_darken() -> Option<Darkened> {
             "umbriel: desktop outputs off for the exclusive gamescope stream"
         );
         return Some(Darkened::Umbriel(umbriel));
+    }
+    if let Some(mango) = journaled("mango", |record| {
+        crate::mango::desktop::dpms_other_heads(record)
+    }) {
+        tracing::info!(
+            outputs = ?mango.heads,
+            "mango: desktop outputs asleep for the exclusive gamescope stream"
+        );
+        return Some(Darkened::Mango(mango));
     }
     if crate::niri::is_available() && crate::niri::desktop::power_off_others() {
         tracing::info!("niri: desktop monitors off for the exclusive gamescope stream");
@@ -609,7 +623,7 @@ fn darken() -> Option<Darkened> {
 
 /// 1→0 re-light. Every arm that gives up logs it: a dark panel with no
 /// line is the failure this chain exists to prevent. Local input still wakes a
-/// KWin or niri panel; a sway, Hyprland or Umbriel head stays journaled until it is back.
+/// KWin or niri panel; a sway, Hyprland, Umbriel or mango head stays journaled until it is back.
 fn relight(d: Darkened) {
     match d {
         Darkened::Wayland(outputs) => {
@@ -682,6 +696,18 @@ fn relight(d: Darkened) {
                 tracing::info!(outputs = ?back, "umbriel: desktop outputs back on");
             }
         }
+        Darkened::Mango(blanked) => {
+            let back = relit(&blanked, crate::mango::desktop::relight_heads);
+            if back.is_empty() {
+                tracing::error!(
+                    outputs = ?blanked.heads,
+                    "mango: the desktop outputs did not re-light — they stay dark until \
+                     `mmsg dispatch wakeup_monitor,<name>`"
+                );
+            } else {
+                tracing::info!(outputs = ?back, "mango: desktop outputs back on");
+            }
+        }
         Darkened::Niri => match crate::niri::desktop::power_on_all() {
             Ok(()) => tracing::info!("niri: desktop monitors back on"),
             Err(e) => tracing::error!(
@@ -695,8 +721,94 @@ fn relight(d: Darkened) {
     }
 }
 
-/// `kscreen-doctor --dpms <on|off>`. Shared `kwin.rs` budget: `Some(true)`
-/// succeeded, `Some(false)` refused, `None` killed at budget (applies first,
+/// Light `connector` for a mirror stream when its compositor reports it powered off: a dark
+/// head paints nothing to capture, and a pad wakes no panel. `Ok(true)` when this call lit
+/// it; `Err` when it stays dark.
+///
+/// Never darkened again here. The desktop's idle daemon takes the panel back after its own
+/// timeout; a darken at session end would leave a user back at the desk on a sway or
+/// Hyprland panel their input cannot wake. niri powers only every head at once, Mutter has
+/// no client DPMS, and gamescope drives its own head, so those are left as they are.
+pub(crate) fn wake_head(compositor: crate::Compositor, connector: &str) -> anyhow::Result<bool> {
+    use crate::Compositor;
+    match compositor {
+        Compositor::Hyprland => wake_if_dark(crate::hyprland::monitor_dpms(connector), || {
+            crate::hyprland::dpms_one(connector, true)
+        }),
+        Compositor::Wlroots => wake_if_dark(crate::wlroots::head_powered(connector), || {
+            crate::wlroots::set_dpms(connector, true)
+        }),
+        Compositor::Umbriel => {
+            wake_if_dark(crate::umbriel::desktop::head_powered(connector), || {
+                crate::umbriel::desktop::set_dpms(connector, true)
+            })
+        }
+        Compositor::Mango => wake_if_dark(crate::mango::desktop::head_powered(connector), || {
+            crate::mango::desktop::set_dpms(connector, true)
+        }),
+        Compositor::Kwin => Ok(wake_kwin_head(connector)),
+        Compositor::Niri | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
+            Ok(false)
+        }
+    }
+}
+
+/// Run `wake` only for a head that reads powered off. An unread state is left alone: Hyprland's
+/// dispatcher toggles, so a blind "on" could darken a lit head.
+fn wake_if_dark(
+    powered: Option<bool>,
+    wake: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    if powered == Some(false) {
+        wake()
+    } else {
+        Ok(false)
+    }
+}
+
+/// KWin's in-process DPMS on for the output named `connector`. `false` when it was on, or KWin
+/// is not there to ask.
+fn wake_kwin_head(connector: &str) -> bool {
+    let Ok(mut s) = Session::connect() else {
+        return false;
+    };
+    let named: Vec<u32> = s
+        .state
+        .outputs
+        .iter()
+        .filter(|(_, o)| o.connector.as_deref() == Some(connector))
+        .map(|(g, _)| *g)
+        .collect();
+    !s.set_mode(DPMS_MODE_ON, Some(&named)).is_empty()
+}
+
+/// The connectors KWin reports powered off; none off KWin. Read before a virtual output is
+/// created: KWin lights every screen when a new output appears.
+pub(crate) fn kwin_dark_heads() -> Vec<String> {
+    let Ok(s) = Session::connect() else {
+        return Vec::new();
+    };
+    let dark = |o: &&OutputState| o.mode.is_some_and(|m| m != DPMS_MODE_ON);
+    let outputs = s.state.outputs.values().filter(dark);
+    outputs.filter_map(|o| o.connector.clone()).collect()
+}
+
+/// KWin DPMS off for the outputs named `names`, once no virtual output of ours is left: KWin
+/// finishes an off only when every output takes it. Its input filter wakes them again.
+pub(crate) fn kwin_sleep_heads(names: &[String]) -> anyhow::Result<()> {
+    let mut s = Session::connect().map_err(|e| anyhow::anyhow!("KWin DPMS: {e}"))?;
+    let named = |o: &OutputState| o.connector.as_ref().is_some_and(|c| names.contains(c));
+    let globals: Vec<u32> = (s.state.outputs.iter())
+        .filter(|(_, o)| named(o))
+        .map(|(g, _)| *g)
+        .collect();
+    anyhow::ensure!(!globals.is_empty(), "KWin lists none of {names:?}");
+    s.set_mode(DPMS_MODE_OFF, Some(&globals));
+    Ok(())
+}
+
+/// `kscreen-doctor --dpms <on|off>` through `kscreen_verdict`, which owns the budget:
+/// `Some(true)` succeeded, `Some(false)` refused, `None` killed at budget (applies first,
 /// then waits — a kill usually means it landed).
 fn kscreen_dpms(mode: &'static str) -> Option<bool> {
     crate::kwin::kscreen_verdict(&["--dpms".to_string(), mode.to_string()])
@@ -704,7 +816,7 @@ fn kscreen_dpms(mode: &'static str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{journaled, relit, Darkened, Holds};
+    use super::{journaled, relit, wake_if_dark, Darkened, Holds};
     use crate::fake::{Call, FakeDisplay};
     use crate::topology_journal::{Head, Undo};
 
@@ -804,6 +916,7 @@ mod tests {
                     scale: 1.0,
                     primary: false,
                     enabled: true,
+                    extent: None,
                     managed: false,
                 }]
             });
@@ -813,11 +926,24 @@ mod tests {
                 heads: vec![Head {
                     name: "DP-1".into(),
                     mode: None,
+                    at: None,
+                    asleep: false,
                 }],
             };
             assert_eq!(sway.take_calls(), [Call::Undo(woken)]);
             assert_eq!(journal_text(), "");
         });
+    }
+
+    /// Only a head read as off is woken; a lit or unread one is never sent the dispatch.
+    #[test]
+    fn only_a_head_read_as_off_is_woken() {
+        let wake = || Ok(true);
+        assert!(wake_if_dark(Some(false), wake).unwrap());
+        let refused = || -> anyhow::Result<bool> { panic!("the dispatch must not run") };
+        assert!(!wake_if_dark(Some(true), refused).unwrap());
+        assert!(!wake_if_dark(None, refused).unwrap());
+        assert!(wake_if_dark(Some(false), || anyhow::bail!("refused")).is_err());
     }
 
     #[test]

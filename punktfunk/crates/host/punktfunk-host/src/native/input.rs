@@ -14,19 +14,20 @@ use super::*;
 /// Pointer/keyboard injector target, re-pointable without restarting [`input_thread`].
 /// Isolated gamescope sessions pin their own [`crate::inject::InjectorService`]; everyone
 /// else shares the host-lifetime one (`design/gamescope-multiuser.md`). A `Mutex` per event,
-/// not a second channel: input is a few kHz and the clone is cheap.
+/// not a second channel: input is a few kHz and the clone is cheap. Each event carries its
+/// session's end flag ([`crate::inject::Queued`]).
 #[derive(Clone)]
 pub(crate) struct InputRoute(std::sync::Arc<std::sync::Mutex<RouteTargets>>);
 
 /// The injector input goes to, and the one a switch moved it off until the input thread has
 /// let go of what was pressed there.
 struct RouteTargets {
-    live: std::sync::mpsc::Sender<InputEvent>,
-    retired: Option<std::sync::mpsc::Sender<InputEvent>>,
+    live: crate::inject::InputSender,
+    retired: Option<crate::inject::InputSender>,
 }
 
 impl InputRoute {
-    pub(crate) fn new(tx: std::sync::mpsc::Sender<InputEvent>) -> InputRoute {
+    pub(crate) fn new(tx: crate::inject::InputSender) -> InputRoute {
         InputRoute(std::sync::Arc::new(std::sync::Mutex::new(RouteTargets {
             live: tx,
             retired: None,
@@ -36,26 +37,26 @@ impl InputRoute {
     /// Send error means the injector is gone. Input is lossy — drop it.
     pub(crate) fn send(
         &self,
-        ev: InputEvent,
-    ) -> Result<(), std::sync::mpsc::SendError<InputEvent>> {
+        queued: crate::inject::Queued,
+    ) -> Result<(), std::sync::mpsc::SendError<crate::inject::Queued>> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .live
-            .send(ev)
+            .send(queued)
     }
 
     /// Mid-stream compositor switch. Does not restart [`input_thread`]; the old target is kept
     /// for [`Self::take_retired`], so what is held there is released there.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn set(&self, tx: std::sync::mpsc::Sender<InputEvent>) {
+    pub(crate) fn set(&self, tx: crate::inject::InputSender) {
         let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut t.live, tx);
         t.retired = Some(old);
     }
 
     /// The target a switch moved input off, once.
-    fn take_retired(&self) -> Option<std::sync::mpsc::Sender<InputEvent>> {
+    fn take_retired(&self) -> Option<crate::inject::InputSender> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -64,20 +65,32 @@ impl InputRoute {
     }
 }
 
-/// What this session holds down on the injector, and the route its ups go out on. Dropping it
-/// sends them, so a thread that unwinds leaves no key or button down on the host.
+/// What this session holds down on the injector, the route its ups go out on, and the session's
+/// end flag every event it sends carries. Dropping it sends the ups, so a thread that unwinds
+/// leaves no key or button down on the host.
 struct Held {
     held: crate::inject::held::HeldInput,
     route: InputRoute,
+    /// The session's `stop` (`Lifecycle::stop_flag`). Once it is set, the injector drops what
+    /// this session queued and has not injected yet, all but its releases.
+    ended: Arc<AtomicBool>,
 }
 
 impl Held {
+    /// `ev` on the live route under this session's end flag. A send error means the injector
+    /// is gone, and input is lossy.
+    fn send(&self, ev: InputEvent) {
+        let _ = self
+            .route
+            .send(crate::inject::Queued::of_session(ev, &self.ended));
+    }
+
     /// A compositor switch moved the route: let go, on the old target, of what was pressed
     /// there. Its matching ups would otherwise reach the new one and leave the old one latched.
     fn follow_route(&mut self) {
         if let Some(old) = self.route.take_retired() {
             for ev in self.held.release() {
-                let _ = old.send(ev);
+                let _ = old.send(crate::inject::Queued::of_session(ev, &self.ended));
             }
         }
     }
@@ -86,7 +99,7 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         for ev in self.held.release() {
-            let _ = self.route.send(ev);
+            self.send(ev);
         }
     }
 }
@@ -181,6 +194,8 @@ struct Pads {
     backends: PadBackends,
     /// The session's `PUNKTFUNK_STEAM_FORCE`, for every kind [`resolve_pad_kind`] folds.
     steam_force: bool,
+    /// This session in the buddy table: its devices fold buddy posts in and post rumble out.
+    buddy: crate::inject::pad_buddy::BuddyMember,
 }
 
 impl Pads {
@@ -214,6 +229,7 @@ impl Pads {
             xbox360: None,
             backends: PadBackends::default(),
             steam_force,
+            buddy: crate::inject::pad_buddy::BuddyMember::new(crate::inject::pad_buddy::global()),
         }
     }
 
@@ -332,10 +348,21 @@ impl Pads {
         }
     }
 
-    /// Apply wire pad `idx`'s frame, and show it on the Controllers feed.
+    /// Apply wire pad `idx`'s frame, and show it on the Controllers feed and its roster.
     fn apply_wire(&mut self, wire: &WirePads, idx: usize, feed: &crate::pad_feed::PadFeed) {
         self.handle(&punktfunk_core::input::GamepadEvent::State(wire.frame(idx)));
         feed.publish(|| self.feed_frame(idx, wire));
+        let present = wire.mask & (1 << idx) != 0;
+        self.note(idx, present, feed);
+    }
+
+    /// Pad `idx` on the feed's roster: its device and slot while `present`, else gone.
+    fn note(&self, idx: usize, present: bool, feed: &crate::pad_feed::PadFeed) {
+        let entry = present
+            .then(|| self.device_kind(idx))
+            .flatten()
+            .map(|kind| (kind, self.slots.slot_of(idx)));
+        feed.note_pad(idx, entry);
     }
 
     /// An unchanged refresh of built wire pad `idx`: no frame goes out, but a state that reads
@@ -349,6 +376,19 @@ impl Pads {
         }
     }
 
+    /// Rests built wire pad `idx`: touch, motion and its output memory clear. A pad with no
+    /// owner, as a buddy pad has, has nothing to rest.
+    fn rest(&mut self, idx: usize) {
+        let Some(kind) = self.owner.get(idx).copied().flatten() else {
+            return;
+        };
+        if let Some(slot) = self.slots.slot_of(idx) {
+            self.backends.rest(kind, slot);
+        }
+    }
+
+    /// One event onto its device, in slot space. A present state carries the slot's buddy
+    /// posts too ([`crate::inject::pad_buddy::merge`]).
     fn handle(&mut self, ev: &punktfunk_core::input::GamepadEvent) {
         use punktfunk_core::input::GamepadEvent;
         // Present = mask bit set (create/update). Cleared bit is the `GamepadRemove` frame.
@@ -390,11 +430,32 @@ impl Pads {
         }
         let (kind, new_owner) = route_decision(self.owner[idx], self.kinds[idx], present);
         self.owner[idx] = new_owner;
-        self.route_handle(kind, &self.re_index(ev, slot));
+        let ev = match self.re_index(ev, slot) {
+            GamepadEvent::State(f) if present => {
+                GamepadEvent::State(self.buddy.hub().merge_into(slot, f))
+            }
+            ev => ev,
+        };
+        self.route_handle(kind, &ev);
         if present {
             self.pending_release[idx] = None;
         } else {
+            self.buddy.stop_leading(slot);
             self.note_removed(idx, had_device, std::time::Instant::now());
+        }
+    }
+
+    /// Unplug every device and slot this session holds: its pads now play another's slot.
+    fn unplug_all(&mut self, wire: &WirePads) {
+        let mut mask = wire.mask;
+        for idx in 0..MAX_WIRE_PADS {
+            if self.owner[idx].is_some() {
+                mask &= !(1 << idx);
+                let gone = wire.state[idx].to_frame(idx as u8, mask);
+                self.handle(&punktfunk_core::input::GamepadEvent::State(gone));
+            } else {
+                self.release_unbuilt(idx);
+            }
         }
     }
 
@@ -477,10 +538,10 @@ impl Pads {
         self.slots.claim_for(wire)
     }
 
-    /// The OS slots this session holds, when they have moved since the last call.
-    /// Bit `n` = slot `n` = player `n + 1`.
-    fn take_slot_change(&mut self) -> Option<u16> {
-        let now = self.slots.held_mask();
+    /// The OS slots this session holds or `shared` names, when they have moved since the last
+    /// call. Bit `n` = slot `n` = player `n + 1`.
+    fn take_slot_change(&mut self, shared: u16) -> Option<u16> {
+        let now = self.slots.held_mask() | shared;
         (now != self.published).then(|| {
             self.published = now;
             now
@@ -550,13 +611,18 @@ impl Pads {
 
     /// Pump every live backend. `rumble` is `(pad, low, high, lt, rt)` on 0xCA;
     /// `hidout` is lightbar / LEDs / adaptive triggers on UHID/UMDF. Closures
-    /// re-borrow to satisfy `FnMut`.
+    /// re-borrow to satisfy `FnMut`. Rumble, light bar, player LEDs and trigger effects also
+    /// go to the slot's buddies.
     ///
     /// Only the Windows HID Xbox managers ever report non-zero trigger levels;
     /// every other backend's source packet has no field for them, so v3 goes
     /// out as v2 plus a zero tail (`PadFeedback::rumble`).
+    ///
+    /// With `forward` false the backends still pump, so a game's handshakes are answered, but
+    /// no feedback reaches the client or the buddies.
     fn pump(
         &mut self,
+        forward: bool,
         mut rumble: impl FnMut(u16, u16, u16, u16, u16),
         mut hidout: impl FnMut(punktfunk_core::quic::HidOutput),
     ) {
@@ -567,16 +633,24 @@ impl Pads {
         // cannot also borrow `self.slots`.
         let mut wire_of = [None; MAX_WIRE_PADS];
         for (slot, wire) in wire_of.iter_mut().enumerate() {
-            *wire = self.slots.wire_of(slot as u8);
+            *wire = self.slots.wire_of(slot as u8).filter(|_| forward);
         }
-        // No wire index = not this session's pad; drop the feedback.
+        // No wire index = not this session's pad; drop the feedback. Buddies on the slot
+        // play the same rumble; shared output is collected and stored after the pump, since
+        // only one closure may hold `buddy`.
+        let buddy = &mut self.buddy;
+        let mut shared_out = Vec::new();
         let mut rumble = |pad: u16, low, high, lt, rt| {
             if let Some(wire) = wire_of.get(pad as usize).copied().flatten() {
+                buddy.lead_rumble(pad as u8, (low, high, lt, rt));
                 rumble(wire as u16, low, high, lt, rt);
             }
         };
         let mut hidout = |h: punktfunk_core::quic::HidOutput| {
             if let Some(wire) = wire_of.get(h.pad() as usize).copied().flatten() {
+                if crate::inject::pad_buddy::BuddyHub::shares_output(&h) {
+                    shared_out.push(h.clone());
+                }
                 hidout(h.with_pad(wire as u16));
             }
         };
@@ -584,17 +658,21 @@ impl Pads {
             m.pump_rumble(&mut rumble); // Xbox has no rich-feedback plane
         }
         self.backends.pump(&mut rumble, &mut hidout);
+        for h in shared_out {
+            self.buddy.lead_output(h.pad() as u8, &h);
+        }
     }
 
-    /// Re-emit HID reports so kernel/SDL do not drop a held-steady UHID/UMDF pad.
-    /// Xbox evdev holds last-known state — no heartbeat. Cadence is each manager's
-    /// gap timer, not this per-tick call.
+    /// Every pass: a paced pad's reports go out from here, on its slots, and a held-steady
+    /// UHID/UMDF pad's reports are re-emitted so kernel/SDL do not drop it. Xbox evdev holds
+    /// last-known state — no heartbeat. Cadence is each manager's gap timer.
     fn heartbeat(&mut self) {
         self.backends.heartbeat();
     }
 }
 
-/// Per-pad 0xD1 streamers (`super::pad_audio`). `spawn` refuses pads past 0..4.
+/// Per-pad 0xD1 streamers (`super::pad_audio`). `spawn` refuses an OS slot past
+/// `PUNKTFUNK_PAD_AUDIO_SLOTS`.
 /// Opened when a DualSense-family arrival declares renderer bits; reaped on
 /// remove / re-declare / teardown.
 struct PadAudioSlots {
@@ -691,8 +769,15 @@ impl PadAudioSlots {
         }
     }
 
-    /// Signal every streamer first so they wind down concurrently, then join.
-    /// Worst case is one ~5 s quiet-endpoint timeout, inside the session's 10 s
+    /// Stop every streamer, each reaped on its own detached thread, for a live session.
+    fn stop_each(&mut self) {
+        for idx in 0..self.slots.len() {
+            self.stop(idx);
+        }
+    }
+
+    /// Session end only: signal every streamer first so they wind down concurrently, then
+    /// join. Worst case is one ~5 s quiet-endpoint timeout, inside the session's 10 s
     /// side-thread grace — not one timeout per pad.
     fn stop_all(&mut self) {
         for s in self.slots.iter().flatten() {
@@ -707,7 +792,7 @@ impl PadAudioSlots {
 }
 
 /// Both input planes on one channel so the thread wakes on either. A second
-/// rich channel drained after the 4 ms recv timeout quantized every gyro sample.
+/// rich channel drained after the 4 ms recv timeout would quantize every gyro sample.
 pub(super) enum ClientInput {
     /// 0xC8: pointer / keyboard / gamepad button+axis.
     Event(InputEvent),
@@ -716,8 +801,69 @@ pub(super) enum ClientInput {
     /// 0xCC/0x05 stylus batches, diffed into a per-session virtual tablet
     /// (`design/pen-tablet-input.md`).
     Pen(punktfunk_core::quic::PenBatch),
+    /// 0xCC/0x06 touchpad frames, presented on a per-session virtual touchpad.
+    Touchpad(punktfunk_core::quic::TouchpadFrame),
     /// A captured Steam Controller's serial and feature replies, off the control stream.
     PadIdentity(punktfunk_core::quic::PadIdentity),
+    /// A pad has a request waiting: pump feedback now ([`PadWakeup`]).
+    #[cfg(target_os = "linux")]
+    Wake,
+    /// A sender of this queue, its first item ([`queue`]): the pads wake the thread through it.
+    #[cfg(target_os = "linux")]
+    WakeVia(std::sync::mpsc::SyncSender<ClientInput>),
+}
+
+/// The session's input queue. On Linux its first item is a sender of the queue itself, which
+/// the input thread gives its pads' waker.
+pub(super) fn queue(
+    depth: usize,
+) -> (
+    std::sync::mpsc::SyncSender<ClientInput>,
+    std::sync::mpsc::Receiver<ClientInput>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(depth);
+    #[cfg(target_os = "linux")]
+    let _ = tx.try_send(ClientInput::WakeVia(tx.clone()));
+    (tx, rx)
+}
+
+/// Wakes the input thread when one of its pads has a request waiting, so a game's `EVIOCSFF`
+/// or GET_REPORT is answered at once instead of at the next poll. At most one
+/// [`ClientInput::Wake`] waits in the queue, so a busy pad cannot fill it.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PadWakeup {
+    queued: Arc<AtomicBool>,
+    watch: Option<crate::inject::pad_wake::PadWake>,
+}
+
+#[cfg(target_os = "linux")]
+impl PadWakeup {
+    /// Watch the pads this thread builds from now on. Without it they answer on the poll.
+    fn start(&mut self, tx: std::sync::mpsc::SyncSender<ClientInput>) {
+        let queued = self.queued.clone();
+        let wake = move || {
+            if !queued.swap(true, Ordering::AcqRel) && tx.try_send(ClientInput::Wake).is_err() {
+                queued.store(false, Ordering::Release);
+            }
+        };
+        match crate::inject::pad_wake::PadWake::install(wake) {
+            Ok(watch) => self.watch = Some(watch),
+            Err(e) => {
+                tracing::warn!(error = %e, "pad wake-up unavailable; pads answer on the poll")
+            }
+        }
+    }
+
+    /// The loop took the queued wake; the next readable pad queues another.
+    fn taken(&self) {
+        self.queued.store(false, Ordering::Release);
+    }
+
+    /// Whether this thread's pads wake it when they have a request or an output.
+    fn active(&self) -> bool {
+        self.watch.is_some()
+    }
 }
 
 /// Whether `input` is a person acting. A pad's 10 Hz snapshot beacon, its gyro and its raw HID
@@ -729,7 +875,9 @@ fn is_activity(input: &ClientInput) -> bool {
         ClientInput::Event(ev) => ev.kind != InputKind::GamepadState,
         ClientInput::Rich(RichInput::Touchpad { .. } | RichInput::TouchpadEx { .. }) => true,
         ClientInput::Rich(_) | ClientInput::PadIdentity(_) => false,
-        ClientInput::Pen(_) => true,
+        ClientInput::Pen(_) | ClientInput::Touchpad(_) => true,
+        #[cfg(target_os = "linux")]
+        ClientInput::Wake | ClientInput::WakeVia(_) => false,
     }
 }
 
@@ -741,9 +889,10 @@ struct PenSession {
 }
 
 impl PenSession {
-    fn new() -> PenSession {
+    /// `offered` is the Welcome's `HOST_CAP_PEN`; without it batches build no tablet.
+    fn new(offered: bool) -> PenSession {
         PenSession {
-            sink: Default::default(),
+            sink: crate::pen_sink::PenSink::new(offered),
             last_rx: std::time::Instant::now(),
         }
     }
@@ -763,13 +912,8 @@ impl PenSession {
                 >= punktfunk_core::quic::PEN_TOUCH_TIMEOUT_MS as u128
         {
             tracing::debug!("pen: sample stream went silent — force-releasing the stroke");
-            self.release_all();
+            self.sink.force_release();
         }
-    }
-
-    /// Session end and the timeout.
-    fn release_all(&mut self) {
-        self.sink.force_release();
     }
 
     fn active(&self) -> bool {
@@ -1144,10 +1288,11 @@ fn declare_pad(
     }
 }
 
-/// The session's one `read_datagram` loop (two would race): 0xCB mic, 0xCC rich and pen, 0xC8
-/// input, magics disjoint. Each is tested against the live grant mask before it is offered, and a
-/// full queue drops rather than block the mic and this reader. The client's feedback goes to the
-/// control task. Ends with the connection.
+/// The session's one `read_datagram` loop (two would race): 0xCB mic, 0xCC rich, pen and
+/// touchpad, 0xC8 input, magics disjoint. Each is tested against the live grant mask before it
+/// is offered, and a full queue drops rather than block the mic and this reader. The client's
+/// feedback goes to the control task. A 0xCC datagram no decoder takes warns once with its
+/// bytes and is counted at the end. Ends with the connection.
 pub(super) fn spawn_datagram_reader(
     conn: super::link::SessionLink,
     grants: Arc<AtomicU32>,
@@ -1162,6 +1307,7 @@ pub(super) fn spawn_datagram_reader(
         let n = &*counters;
         let mut denied = crate::session_status::GrantDrops::new(conn.plane());
         let mic_source = crate::audio::mic_source_id();
+        let mut undecoded = 0u64;
         // Full queue: drop, never block (would stall mic + this reader). Disconnected ends the loop.
         let offer = |tx: &std::sync::mpsc::SyncSender<ClientInput>, item: ClientInput| match tx
             .try_send(item)
@@ -1181,7 +1327,7 @@ pub(super) fn spawn_datagram_reader(
                     continue;
                 }
             };
-            // One relaxed load per datagram; test before offering. Mic/rich/pen by plane tag;
+            // One relaxed load per datagram; test before offering. Mic/rich/pen/touchpad by tag;
             // 0xC8 through `classify`.
             let mask = grants.load(Ordering::Relaxed);
             if let Some((seq, pts, opus)) = punktfunk_core::quic::decode_mic_datagram(&d) {
@@ -1214,6 +1360,14 @@ pub(super) fn spawn_datagram_reader(
                 if !offer(&input_tx, ClientInput::Pen(pen)) {
                     break;
                 }
+            } else if let Some(frame) = punktfunk_core::quic::TouchpadFrame::decode(&d) {
+                if !denied.permitted(mask, GrantClass::Pointer) {
+                    continue;
+                }
+                n.input_rich.fetch_add(1, Ordering::Relaxed);
+                if !offer(&input_tx, ClientInput::Touchpad(frame)) {
+                    break;
+                }
             } else if let Some(mut ev) = InputEvent::decode(&d) {
                 if !denied.permitted(mask, classify(ev.kind)) {
                     continue;
@@ -1233,12 +1387,25 @@ pub(super) fn spawn_datagram_reader(
                 if !offer(&input_tx, ClientInput::Event(ev)) {
                     break;
                 }
+            } else if d.first() == Some(&punktfunk_core::quic::RICH_INPUT_MAGIC) {
+                // No decoder took it: a pen batch with a coordinate that is not finite, a torn
+                // frame, or a kind this build does not know.
+                if undecoded == 0 {
+                    tracing::warn!(
+                        kind = ?d.get(1),
+                        len = d.len(),
+                        bytes = %hex::encode(&d),
+                        "rich input did not decode"
+                    );
+                }
+                undecoded += 1;
             }
         }
         tracing::info!(
             input = n.input_events.load(Ordering::Relaxed),
             mic = n.input_mic.load(Ordering::Relaxed),
             rich = n.input_rich.load(Ordering::Relaxed),
+            undecoded,
             dropped = n.input_dropped.load(Ordering::Relaxed),
             denied = denied.summary().as_deref().unwrap_or("none"),
             "client datagram stream ended"
@@ -1277,12 +1444,191 @@ struct InputLoop {
     /// Its route is the injector every pointer and key goes to.
     held: Held,
     pen: PenSession,
+    touchpad: crate::touchpad_sink::TouchpadSink,
+    /// The operator's share pick ([`crate::session_status::SessionControls::shared`]).
+    shared: Arc<std::sync::atomic::AtomicU8>,
+    /// The slot this session's pads post into instead of building devices.
+    joined: Option<u8>,
+    /// Lead side: the buddy-post stamp last written, by OS slot.
+    posts_seen: [u32; MAX_WIRE_PADS],
+    /// Buddy side: the lead rumble stamp last played.
+    rumble_seen: Option<u32>,
+    /// Buddy side: the lead output stamp last sent.
+    out_seen: Option<u32>,
+    /// Whether the pads play: false on macOS while another login session holds the console.
+    desk: bool,
+    #[cfg(target_os = "linux")]
+    pad_wake: PadWakeup,
 }
 
 impl InputLoop {
+    /// Follows whether the pads play ([`crate::native::gamepad::pads_play`]). Off the console
+    /// the pads rest in place and stay: client moves drop, nothing a game writes goes back, the
+    /// client's rumble stops and its trigger effects release. Back on the console the seq gates
+    /// open and the output memory clears. An arm that builds or moves a pad checks `desk`.
+    fn on_desk(&mut self) {
+        let desk = crate::native::gamepad::pads_play();
+        if desk == self.desk {
+            return;
+        }
+        self.desk = desk;
+        let attached: Vec<usize> = self.wire.attached().collect();
+        if desk {
+            tracing::info!("gamepad: pads play, this login session holds the console again");
+            self.wire.forget_seqs();
+            for &idx in &attached {
+                self.pads.rest(idx);
+            }
+            return;
+        }
+        tracing::info!("gamepad: pads at rest while another login session holds the console");
+        self.rest_pads();
+        for &idx in &attached {
+            let stop = self.rumble.on_level(idx as u16, (0, 0, 0, 0));
+            self.conn.send_datagram(stop);
+            for h in crate::inject::pad_buddy::BuddyHub::release_triggers() {
+                self.conn.send_datagram(h.with_pad(idx as u16).encode());
+            }
+        }
+    }
+
+    /// Every attached pad back to rest, still attached: buttons and sticks, then touch, motion
+    /// and the output memory, which a pad at neutral buttons can still hold.
+    fn rest_pads(&mut self) {
+        for idx in self.wire.rest_all() {
+            self.apply(idx);
+        }
+        for idx in self.wire.attached().collect::<Vec<_>>() {
+            self.pads.rest(idx);
+        }
+    }
+
+    /// Follow the share pick. Pads post into a slot another session holds; with no one
+    /// there they build their own device on it, so the next buddy has a lead. Leaving a
+    /// share stops the pads' rumble and releases their trigger effects. While the pads rest
+    /// off the console the pick waits: leaving would build this session's own devices.
+    fn on_shared(&mut self) {
+        if !self.desk {
+            return;
+        }
+        let target = match self.shared.load(Ordering::Relaxed) {
+            crate::session_status::NO_PAD_SLOT => None,
+            slot => Some(slot),
+        };
+        let want = target.filter(|&s| self.pads.slots.held_elsewhere(s));
+        if want == self.joined {
+            return;
+        }
+        let attached: Vec<usize> = self.wire.attached().collect();
+        if self.joined.take().is_some() {
+            self.pads.buddy.hub().withdraw(self.pads.buddy.id, None);
+            for &idx in &attached {
+                let stop = self.rumble.on_level(idx as u16, (0, 0, 0, 0));
+                self.conn.send_datagram(stop);
+                for h in crate::inject::pad_buddy::BuddyHub::release_triggers() {
+                    self.conn.send_datagram(h.with_pad(idx as u16).encode());
+                }
+            }
+            self.rumble_seen = None;
+            self.out_seen = None;
+        }
+        match want {
+            Some(slot) => {
+                tracing::info!(slot, "gamepad: this session's pads share a player");
+                self.pads.unplug_all(&self.wire);
+                self.pad_streams.stop_each();
+                self.joined = Some(slot);
+            }
+            None => {
+                if let Some(slot) = target {
+                    self.pads.slots.reserve(slot);
+                }
+            }
+        }
+        for idx in attached {
+            self.apply(idx);
+        }
+    }
+
+    /// Wire pad `idx`'s state to the device it plays: its own, or the shared slot's.
+    fn apply(&mut self, idx: usize) {
+        let Some(slot) = self.joined else {
+            return self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+        };
+        let (hub, id) = (self.pads.buddy.hub(), self.pads.buddy.id);
+        if self.wire.mask & (1 << idx) != 0 {
+            hub.post(
+                slot,
+                id,
+                idx as u8,
+                shared_frame(self.wire.frame(idx), self.granted),
+            );
+        } else {
+            hub.withdraw(id, Some(idx as u8));
+        }
+        self.pad_feed.publish(|| crate::pad_feed::PadFrame {
+            slot: Some(slot),
+            ..self.pads.feed_frame(idx, &self.wire)
+        });
+    }
+
+    /// Lead side: a buddy moved a slot one of this session's devices is on. Write it again.
+    fn follow_buddies(&mut self) {
+        let hub = self.pads.buddy.hub();
+        for idx in self.wire.attached() {
+            let Some(slot) = self.pads.slots.slot_of(idx) else {
+                continue;
+            };
+            let stamp = hub.posts_gen(slot);
+            if self.pads.owner[idx].is_some() && stamp != self.posts_seen[usize::from(slot)] {
+                self.posts_seen[usize::from(slot)] = stamp;
+                self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+            }
+        }
+    }
+
+    /// Buddy side: the shared slot's rumble plays on every pad of this session, unless the pads
+    /// rest off the console.
+    fn play_shared_rumble(&mut self) {
+        let Some(slot) = self.joined.filter(|_| self.desk) else {
+            return;
+        };
+        let hub = self.pads.buddy.hub();
+        let Some(lv) = hub.rumble_since(slot, &mut self.rumble_seen) else {
+            return;
+        };
+        for idx in self.wire.attached() {
+            self.conn
+                .send_datagram(self.rumble.on_level(idx as u16, lv));
+        }
+    }
+
+    /// Buddy side: the lead's light bar, player LEDs and trigger effects show on every pad
+    /// of this session, unless the pads rest off the console. A client drops what its pad can't
+    /// render.
+    fn play_shared_output(&mut self) {
+        let Some(slot) = self.joined.filter(|_| self.desk) else {
+            return;
+        };
+        let hub = self.pads.buddy.hub();
+        let Some(out) = hub.outputs_since(slot, &mut self.out_seen) else {
+            return;
+        };
+        for idx in self.wire.attached() {
+            for h in &out {
+                self.conn
+                    .send_datagram(h.clone().with_pad(idx as u16).encode());
+            }
+        }
+    }
+
     /// A grant withdrawn mid-session filters that class's releases from here on: let go of
     /// what it holds now, or a key, button or stick stays down for the session. A regained
-    /// gamepad grant opens the seq gate. The held set first follows a moved route.
+    /// gamepad or pointer grant opens that class's seq gates: the client stamps seqs while its
+    /// sends are filtered. The held set first follows a moved route. Pads are marked
+    /// gamepad-only without the pointer grant or while another user's session holds the desk.
+    /// Runs before the first input and on every wake, so a session builds marked pads from the
+    /// start and rebuilds them when the desk changes hands.
     fn on_grants(&mut self) {
         use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_KEYBOARD, GRANT_POINTER};
         let now_granted = self.grants.load(Ordering::Relaxed);
@@ -1292,22 +1638,33 @@ impl InputLoop {
         if gained & GRANT_GAMEPAD != 0 {
             self.wire.forget_seqs();
         }
+        if gained & GRANT_POINTER != 0 {
+            self.pen.sink.restart();
+            self.touchpad.restart();
+        }
         self.held.follow_route();
-        if lost == 0 {
-            return;
-        }
-        let ups = self
-            .held
-            .held
-            .release_classes(lost & GRANT_KEYBOARD != 0, lost & GRANT_POINTER != 0);
-        for ev in ups {
-            let _ = self.held.route.send(ev);
-        }
-        if lost & GRANT_GAMEPAD != 0 {
-            for idx in self.wire.rest_all() {
-                self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+        if lost != 0 {
+            let ups = self
+                .held
+                .held
+                .release_classes(lost & GRANT_KEYBOARD != 0, lost & GRANT_POINTER != 0);
+            for ev in ups {
+                self.held.send(ev);
+            }
+            if lost & GRANT_GAMEPAD != 0 {
+                self.rest_pads();
+            } else if lost & GRANT_POINTER != 0 && self.joined.is_some() {
+                for idx in self.wire.attached().collect::<Vec<_>>() {
+                    self.apply(idx);
+                }
             }
         }
+        // After the rest above: a pad that rest reaches is not rebuilt only to be rested.
+        // Another user's desk would read a pad's touchpad as its own pointer. Only Linux marks a
+        // pad, so only Linux asks whose desk it is.
+        let pointer = now_granted & GRANT_POINTER != 0
+            && (!cfg!(target_os = "linux") || crate::inject::desk_is_ours());
+        self.pads.backends.set_gamepad_only(!pointer);
     }
 
     /// A console just opened the Controllers page. A held button sends no further frames, so
@@ -1322,11 +1679,15 @@ impl InputLoop {
         }
     }
 
-    /// [`Pads::feedback_poll_interval`], at most 100 ms while the pen is in range so
-    /// [`PenSession::check_timeout`] meets its 200 ms deadline.
+    /// [`Pads::feedback_poll_interval`], at most 100 ms while the pen is in range or a touchpad
+    /// contact is down, so their timeouts meet the 200 ms deadline. A buddy plays its lead's
+    /// rumble at the 4 ms a device would.
     fn poll_interval(&self) -> std::time::Duration {
-        let poll = self.pads.feedback_poll_interval();
-        if self.pen.active() {
+        let mut poll = self.pads.feedback_poll_interval();
+        if self.joined.is_some() {
+            poll = poll.min(std::time::Duration::from_millis(4));
+        }
+        if self.pen.active() || self.touchpad.active() {
             poll.min(std::time::Duration::from_millis(100))
         } else {
             poll
@@ -1342,8 +1703,9 @@ impl InputLoop {
 
     /// One item off the datagram reader. A person acting drops a standing suspend veto before
     /// the grant tests: a denied event still means someone is here. The guards repeat
-    /// dispatch's grant test: an arm that creates a virtual pad, tablet or pad-audio streamer
-    /// stays unreachable if an upstream filter regresses. A missed grant drops the item.
+    /// dispatch's grant test: an arm that creates a virtual pad, tablet, touchpad or pad-audio
+    /// streamer stays unreachable if an upstream filter regresses. A missed grant drops the item,
+    /// and so does a pad's rich input while the pads rest off the console ([`Self::on_desk`]).
     fn on_input(&mut self, input: ClientInput) {
         use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_POINTER};
         if is_activity(&input) {
@@ -1351,7 +1713,7 @@ impl InputLoop {
         }
         let mask = self.grants.load(Ordering::Relaxed);
         match input {
-            ClientInput::Rich(rich) if mask & GRANT_GAMEPAD != 0 => self.on_rich(rich),
+            ClientInput::Rich(rich) if mask & GRANT_GAMEPAD != 0 && self.desk => self.on_rich(rich),
             ClientInput::PadIdentity(id) if mask & GRANT_GAMEPAD != 0 => {
                 self.pads.set_identity(&id)
             }
@@ -1359,6 +1721,9 @@ impl InputLoop {
                 &batch,
                 &self.frame_map.lock().unwrap_or_else(|e| e.into_inner()),
             )),
+            ClientInput::Touchpad(frame) if mask & GRANT_POINTER != 0 => {
+                self.touchpad.apply(&frame)
+            }
             ClientInput::Event(ev) if mask & punktfunk_core::quic::classify(ev.kind).bit() != 0 => {
                 self.on_event(ev)
             }
@@ -1367,7 +1732,7 @@ impl InputLoop {
     }
 
     /// A raw report builds its Steam Controller ([`Pads::raw_builds`]) before it lands; any
-    /// other rich input only reaches a device that exists.
+    /// other rich input only reaches a device that exists. A buddy's goes nowhere.
     fn on_rich(&mut self, rich: punktfunk_core::quic::RichInput) {
         use punktfunk_core::quic::RichInput;
         match rich {
@@ -1376,6 +1741,7 @@ impl InputLoop {
                 self.counters
                     .note_motion(self.motion_cadence.record(pad, now));
             }
+            _ if self.joined.is_some() => return,
             RichInput::HidReport { pad, .. } if self.pads.raw_builds(usize::from(pad)) => {
                 let idx = usize::from(pad);
                 self.wire.attach_at_rest(idx);
@@ -1386,30 +1752,39 @@ impl InputLoop {
         self.pads.apply_rich(rich);
     }
 
+    /// A button or axis move drops while the pads rest off the console. Arrivals and removals
+    /// pass then too: they move nothing.
     fn on_event(&mut self, ev: InputEvent) {
         match ev.kind {
+            InputKind::GamepadButton | InputKind::GamepadAxis if !self.desk => {}
             InputKind::GamepadButton | InputKind::GamepadAxis => {
                 // Bad index / unknown axis: nothing to apply, and the tick still runs: the
                 // DualSense GET_REPORT handshake is answered there.
                 if let Some(idx) = self.wire.fold(&ev) {
-                    self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+                    self.apply(idx);
                 }
             }
             InputKind::GamepadState => self.on_snapshot(&ev),
             InputKind::GamepadRemove => self.on_remove(&ev),
-            InputKind::GamepadArrival => declare_pad(
-                &mut self.pads,
-                &mut self.pad_streams,
-                &self.conn,
-                &ev,
-                self.pad_audio_on,
-            ),
+            // A buddy's pad has no device of its own to stream audio to.
+            InputKind::GamepadArrival => {
+                declare_pad(
+                    &mut self.pads,
+                    &mut self.pad_streams,
+                    &self.conn,
+                    &ev,
+                    self.pad_audio_on && self.joined.is_none(),
+                );
+                let (pad, _) = punktfunk_core::input::decode_gamepad_arrival(ev.flags);
+                self.pads.note(usize::from(pad), true, &self.pad_feed);
+            }
             _ => self.inject(ev),
         }
     }
 
     /// A pad's whole state. The uplink counts it as it arrived; it holds off the suspend veto
-    /// only when it moves the pad ([`WirePads::changes`]).
+    /// only when it moves the pad ([`WirePads::changes`]). While the pads rest off the console
+    /// it is counted and dropped.
     fn on_snapshot(&mut self, ev: &InputEvent) {
         let Some(snap) = punktfunk_core::input::GamepadSnapshot::from_event(ev) else {
             return;
@@ -1425,6 +1800,9 @@ impl InputLoop {
                  client sent none"
             );
         }
+        if !self.desk {
+            return;
+        }
         if self.wire.changes(&snap) {
             crate::sleep_inhibit::note_input();
         }
@@ -1436,15 +1814,15 @@ impl InputLoop {
         match self.wire.snapshot(snap, built) {
             Snapshot::Moved(idx) => {
                 self.pad_uplink.note_change(idx);
-                self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+                self.apply(idx);
             }
             Snapshot::Unchanged(idx) => self.pads.heard(idx),
             Snapshot::Stale => {}
         }
     }
 
-    /// A hot-unplug. Its device, rumble lease and streamer go with it; the seq gate keeps a
-    /// stale removal off a re-plugged pad.
+    /// A hot-unplug. Its device or buddy post, rumble lease and streamer go with it; the seq
+    /// gate keeps a stale removal off a re-plugged pad.
     fn on_remove(&mut self, ev: &InputEvent) {
         let (pad, seq) = punktfunk_core::input::decode_gamepad_remove(ev.flags);
         let idx = pad as usize;
@@ -1454,18 +1832,19 @@ impl InputLoop {
         self.pads.raw_armed[idx] = false;
         self.pad_uplink.forget(idx);
         if attached {
-            self.pads.apply_wire(&self.wire, idx, &self.pad_feed);
+            self.apply(idx);
             tracing::info!(pad = idx, "gamepad unplugged (native detach)");
         } else {
             self.pads.release_unbuilt(idx);
+            self.pads.note(idx, false, &self.pad_feed);
         }
         self.rumble.clear(idx);
         self.pad_streams.stop(idx);
     }
 
-    /// Pointer and keyboard, noted in the held set first so a mid-press disconnect is undone.
-    /// The framing is the first screen's encoder's; the others are not cropped. A send error
-    /// means the injector is gone, and input is lossy.
+    /// Pointer and keyboard, noted in the held set first so a mid-press disconnect is undone,
+    /// and sent under the session's end flag ([`Held::send`]). The framing is the first
+    /// screen's encoder's; the others are not cropped.
     fn inject(&mut self, mut ev: InputEvent) {
         self.held.held.note(&ev);
         if ev.screen() == 0 {
@@ -1474,16 +1853,24 @@ impl InputLoop {
                 &self.frame_map.lock().unwrap_or_else(|e| e.into_inner()),
             );
         }
-        let _ = self.held.route.send(ev);
+        self.held.send(ev);
     }
 
-    /// Every wake, after its input: the pen's timeout, the feedback pump, the heartbeat, the
-    /// slot report and the rumble leases.
-    fn on_tick(&mut self) {
+    /// Every wake, after its input: the pen's and touchpad's timeouts and the lead side of
+    /// buddy pads.
+    fn on_item(&mut self) {
         self.pen.check_timeout();
+        self.touchpad.check_timeout();
+        self.follow_buddies();
+    }
+
+    /// Once per [`Self::poll_interval`], at once when a pad wakes the thread, and after every
+    /// item where pads cannot wake it ([`Self::pads_wake`]): the buddy side's rumble and output,
+    /// the feedback pump, the slot report and the rumble leases.
+    fn on_tick(&mut self) {
+        self.play_shared_rumble();
+        self.play_shared_output();
         self.pump_feedback();
-        // Held-steady UHID pads send no wire events; heartbeat re-emits. Xbox is a no-op.
-        self.pads.heartbeat();
         self.report_slots();
         let conn = &self.conn;
         self.rumble.tick(std::time::Instant::now(), |d| {
@@ -1491,13 +1878,15 @@ impl InputLoop {
         });
     }
 
-    /// Every wake (≤1 ms Triton, ≤4 ms else): games block on EVIOCSFF and HID GET_REPORT.
-    /// Rumble is 0xCA; rich HID-out is 0xCD, and a feature report goes to the control task
-    /// for a client that reads them there.
+    /// Every tick (≤1 ms Steam Controller, ≤4 ms else, at once on a pad's wake, after every item
+    /// off Linux): games block on EVIOCSFF and HID GET_REPORT. Rumble is 0xCA; rich HID-out is 0xCD, and a feature
+    /// report goes to the control task for a client that reads them there.
+    /// While the pads rest off the console the backends pump and nothing goes out.
     fn pump_feedback(&mut self) {
         let (conn, rumble) = (&self.conn, &mut self.rumble);
         let (pad_tx, pad_writes) = (&self.pad_tx, self.pad_writes);
         self.pads.pump(
+            self.desk,
             |pad, low, high, lt, rt| {
                 conn.send_datagram(rumble.on_level(pad, (low, high, lt, rt)));
             },
@@ -1517,10 +1906,27 @@ impl InputLoop {
         );
     }
 
+    /// Whether every pad of this thread wakes it when it has a request or an output, so the
+    /// tick may wait for its interval. Off Linux, and on Linux without a waker, it may not.
+    fn pads_wake(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.pad_wake.active()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// After the pump reaped the unplug grace, so a re-plug inside it is not reported as a pad
-    /// leaving and coming back. Silent while the slots stand.
+    /// leaving and coming back. Silent while the slots stand. A buddy reports the shared slot.
     fn report_slots(&mut self) {
-        if let Some(mask) = self.pads.take_slot_change() {
+        let shared = match self.joined {
+            Some(slot) if self.wire.mask != 0 => 1 << slot,
+            _ => 0,
+        };
+        if let Some(mask) = self.pads.take_slot_change(shared) {
             self.pad_slots.store(mask, Ordering::Relaxed);
             if let Some(tx) = &self.pad_tx {
                 let slots = punktfunk_core::quic::PadSlots { slots: mask };
@@ -1529,13 +1935,16 @@ impl InputLoop {
         }
     }
 
-    /// Session end. Ink lifts (buttons → tip → proximity) and the held set lets go on the
-    /// injector, which outlives the session: a client that vanishes mid-press is undone here.
-    /// The pads and their OS slots go before the streamer join, which can sit ~5 s on a quiet
-    /// endpoint, so a session that preempted this one claims them inside its 1.5 s grace.
+    /// Session end. The pen lifts and its tablet goes, touchpad contacts lift, and the held set
+    /// lets go on the injector, which outlives the session: a client that vanishes mid-press is
+    /// undone here.
+    /// The tablet, the pads and their OS slots go before the streamer join, which can sit ~5 s
+    /// on a quiet endpoint: the next session's tablet never overlaps this one, and a session
+    /// that preempted this one claims the slots inside its 1.5 s grace.
     fn finish(self) {
         let InputLoop {
-            mut pen,
+            pen,
+            mut touchpad,
             mut held,
             pads,
             mut pad_streams,
@@ -1543,7 +1952,8 @@ impl InputLoop {
             mut pad_uplink,
             ..
         } = self;
-        pen.release_all();
+        drop(pen); // the pen lifts and its tablet goes before the streamer join
+        touchpad.force_release();
         let ups = held.held.release();
         if !ups.is_empty() {
             tracing::debug!(
@@ -1552,7 +1962,7 @@ impl InputLoop {
             );
         }
         for ev in ups {
-            let _ = held.route.send(ev);
+            held.send(ev);
         }
         drop(pads);
         pad_streams.stop_all();
@@ -1569,12 +1979,16 @@ impl InputLoop {
 /// Per-session input thread. Pointer/keyboard go through [`InputRoute`]; gamepad through
 /// [`Pads`] (Hello kind is the per-pad default), and every pad state that reaches `Pads` also
 /// reaches `pad_feed`, which the console's Controllers page draws. Rich input applies on
-/// arrival; rumble and HID-output pump between events. Gamepads die with the session; the
-/// pointer/keyboard injector (and its portal grant) outlives it.
+/// arrival; rumble and HID-output pump once per poll interval and whenever a pad wakes the
+/// thread ([`PadWakeup`]), or after every item where pads cannot wake it. The heartbeat runs on
+/// every pass. Gamepads die with the session; the pointer/keyboard injector (and its portal
+/// grant) outlives it, and drops what this session queued once `stop` is set ([`Held`]).
 ///
-/// Ends on `stop` or when `rx` disconnects ([`InputLoop::finish`]). `pad_id` names the device
-/// its pads belong to and the player slot the operator picked for it; `pad_slots` and `pad_tx`
-/// publish the slots it ends up with, to `/status` and to the client's overlay.
+/// Ends on `stop` ([`InputLoop::finish`]), or when `rx` disconnects, which a [`queue`] does not
+/// while the pads' waker holds its sender. `pad_id` names the device its pads belong to and the
+/// player slot the operator picked for it; `pad_slots` and `pad_tx` publish the slots it ends up
+/// with, to `/status` and to the client's overlay. `touchpad_on` and `pen_on` are what the
+/// Welcome offered: frames for a device it left out build nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn input_thread(
     rx: std::sync::mpsc::Receiver<ClientInput>,
@@ -1584,9 +1998,13 @@ pub(super) fn input_thread(
     pad_audio_on: bool,
     pad_id: crate::inject::pad_pool::PadIdentity,
     pad_slots: Arc<std::sync::atomic::AtomicU16>,
+    // The slot the operator shares this session's pads into, live.
+    shared: Arc<std::sync::atomic::AtomicU8>,
     pad_tx: Option<tokio::sync::mpsc::UnboundedSender<PadToClient>>,
     // The client reads feature reports off the control stream (`FEATURE_PAD_WRITES`).
     pad_writes: bool,
+    touchpad_on: bool,
+    pen_on: bool,
     // Live grant mask. Dispatch already drops non-granted traffic; `InputLoop::on_input`
     // tests it again, deny-at-setup: without `GRANT_GAMEPAD` no arm that could create a
     // virtual pad or pad-audio streamer runs. One relaxed load per item.
@@ -1601,6 +2019,10 @@ pub(super) fn input_thread(
     counters: Arc<crate::session_status::SessionCounters>,
     knobs: super::SessionKnobs,
 ) {
+    // Input is the first leg of input-to-photon: it runs above a game, as send does. Windows
+    // raises the whole process for a session instead.
+    #[cfg(target_os = "linux")]
+    pf_frame::thread_qos::boost_thread_priority(false);
     let mut lp = InputLoop {
         pads: Pads::new(gamepad, pad_id, knobs.steam_force),
         pad_streams: PadAudioSlots::new(),
@@ -1611,8 +2033,10 @@ pub(super) fn input_thread(
         held: Held {
             held: crate::inject::held::HeldInput::default(),
             route: inj_tx,
+            ended: stop.clone(),
         },
-        pen: PenSession::new(),
+        pen: PenSession::new(pen_on),
+        touchpad: crate::touchpad_sink::TouchpadSink::new(touchpad_on),
         granted: grants.load(Ordering::Relaxed),
         conn,
         pad_audio_on,
@@ -1623,29 +2047,119 @@ pub(super) fn input_thread(
         frame_map,
         pad_feed,
         counters,
+        shared,
+        joined: None,
+        posts_seen: [0; MAX_WIRE_PADS],
+        rumble_seen: None,
+        out_seen: None,
+        desk: true,
+        #[cfg(target_os = "linux")]
+        pad_wake: PadWakeup::default(),
     };
     // A reconnect or steal sets `stop` while this connection is still open and
     // claims this session's OS slots 1.5 s later; the channel outlives that.
+    // Where pads wake the thread, a burst of input runs one tick per interval, not one per item.
+    let mut ticked = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
+        lp.on_desk();
         lp.on_grants();
+        lp.on_shared();
         lp.resync_feed();
-        let arrived = rx.recv_timeout(lp.poll_interval());
+        let due = ticked + lp.poll_interval();
+        let arrived = rx.recv_timeout(due.saturating_duration_since(std::time::Instant::now()));
         lp.log_uplink_window();
-        match arrived {
-            Ok(input) => lp.on_input(input),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        let woken = match arrived {
+            #[cfg(target_os = "linux")]
+            Ok(ClientInput::Wake) => {
+                lp.pad_wake.taken();
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Ok(ClientInput::WakeVia(tx)) => {
+                lp.pad_wake.start(tx);
+                false
+            }
+            Ok(input) => {
+                lp.on_input(input);
+                false
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        lp.on_item();
+        // The interval again: the item may have built a pad that wants a shorter one.
+        let now = std::time::Instant::now();
+        if woken || !lp.pads_wake() || now >= ticked + lp.poll_interval() {
+            lp.on_tick();
+            ticked = now;
         }
-        lp.on_tick();
+        lp.pads.heartbeat();
     }
     lp.finish();
+}
+
+/// What a pad that shares a player posts. On Linux the lead's touchpad clicks the desktop, so
+/// a session without the pointer grant shares no touchpad click.
+fn shared_frame(
+    mut f: punktfunk_core::input::GamepadFrame,
+    granted: u32,
+) -> punktfunk_core::input::GamepadFrame {
+    if cfg!(target_os = "linux") && granted & punktfunk_core::quic::GRANT_POINTER == 0 {
+        f.buttons &= !punktfunk_core::input::gamepad::BTN_TOUCHPAD;
+    }
+    f
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inject::pad_pool::PadIdentity;
+    use crate::inject::Queued;
     use punktfunk_core::input::{InputEvent, InputKind};
+
+    #[test]
+    fn a_shared_pad_without_the_pointer_clicks_no_touchpad() {
+        use punktfunk_core::input::gamepad::{BTN_A, BTN_TOUCHPAD};
+        use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_POINTER};
+        let f = punktfunk_core::input::GamepadFrame {
+            buttons: BTN_A | BTN_TOUCHPAD,
+            ..Default::default()
+        };
+        let pointed = shared_frame(f, GRANT_GAMEPAD | GRANT_POINTER).buttons;
+        assert_eq!(pointed, BTN_A | BTN_TOUCHPAD);
+        let pad_only = shared_frame(f, GRANT_GAMEPAD).buttons;
+        let want = if cfg!(target_os = "linux") {
+            BTN_A
+        } else {
+            BTN_A | BTN_TOUCHPAD
+        };
+        assert_eq!(pad_only, want);
+    }
+
+    /// A mirror the stream scales to the picture maps a pointer as the encoder-scaled one did:
+    /// neither crops, so the event keeps its fraction of the picture for the injector.
+    #[test]
+    fn a_scaled_mirror_points_where_it_did() {
+        use punktfunk_core::video_fit::{Reframe, VideoFit};
+        for view in [(1280, 720), (960, 540), (1440, 1080)] {
+            let encoder_scaled = Reframe::plan(VideoFit::Fit, (1920, 1080), view);
+            let stream_scaled = Reframe::full(encoder_scaled.out);
+            assert_eq!(stream_scaled.out, encoder_scaled.out, "{view:?}");
+            let (w, h) = encoder_scaled.out;
+            let ev = InputEvent {
+                kind: InputKind::MouseMoveAbs,
+                _pad: [0; 3],
+                code: 0,
+                x: (w / 3) as i32,
+                y: (h / 4) as i32,
+                flags: (w << 16) | h,
+            };
+            let (mut before, mut after) = (ev, ev);
+            reframe_input(&mut before, &encoder_scaled);
+            reframe_input(&mut after, &stream_scaled);
+            assert_eq!((before, after), (ev, ev), "{view:?}");
+        }
+    }
 
     #[test]
     fn a_cropped_joiner_points_into_the_owner_picture() {
@@ -1697,46 +2211,104 @@ mod tests {
             y: 0,
             flags: 0,
         };
-        let (old_tx, old_rx) = std::sync::mpsc::channel::<InputEvent>();
-        let (new_tx, new_rx) = std::sync::mpsc::channel::<InputEvent>();
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<Queued>();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<Queued>();
         let route = InputRoute::new(old_tx);
         let mut held = Held {
             held: crate::inject::held::HeldInput::default(),
             route: route.clone(),
+            ended: Arc::new(AtomicBool::new(false)),
         };
         held.held.note(&key(InputKind::KeyDown));
         route.set(new_tx);
         held.follow_route();
-        assert_eq!(old_rx.try_recv().map(|e| e.kind), Ok(InputKind::KeyUp));
+        assert_eq!(old_rx.try_recv().map(|q| q.ev.kind), Ok(InputKind::KeyUp));
         held.held.note(&key(InputKind::KeyDown));
         drop(held);
         assert_eq!(
-            new_rx.try_recv().map(|e| e.kind),
+            new_rx.try_recv().map(|q| q.ev.kind),
             Ok(InputKind::KeyUp),
             "released on drop"
         );
     }
 
+    /// A client that closes its connection ends its session: a press it queued and the injector
+    /// has not reached yet stays untyped, and the release the input thread sends still lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_close_drops_what_its_session_queued() {
+        use punktfunk_core::quic::endpoint;
+        let server = endpoint::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = endpoint::client_insecure().unwrap();
+        let (host_conn, client_conn) = tokio::join!(
+            async { server.accept().await.expect("incoming").await },
+            async { client.connect(addr, "punktfunk").unwrap().await },
+        );
+        let (host_conn, client_conn) = (host_conn.unwrap(), client_conn.unwrap());
+        let link = super::super::link::SessionLink::QuicV2(
+            host_conn.clone(),
+            Arc::new(super::super::link::V2Link::new(
+                host_conn,
+                Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()),
+            )),
+        );
+        let life = crate::lifecycle::Lifecycle::new();
+        let scope = super::super::SessionScope::new(life.clone(), link);
+        super::super::spawn_end_watch(&scope);
+
+        let key = |kind| InputEvent {
+            kind,
+            _pad: [0; 3],
+            code: 30,
+            x: 0,
+            y: 0,
+            flags: 0,
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Queued>();
+        let mut held = Held {
+            held: crate::inject::held::HeldInput::default(),
+            route: InputRoute::new(tx),
+            ended: life.stop_flag().clone(),
+        };
+        held.held.note(&key(InputKind::KeyDown));
+        held.send(key(InputKind::KeyDown));
+        let press = rx.try_recv().expect("the press is queued");
+        assert!(press.admitted(), "a live session's press injects");
+
+        client_conn.close(0u32.into(), b"bye");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !life.stopping() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(life.stopping(), "the client's close ends the session");
+        assert!(!press.admitted(), "its queued press no longer injects");
+        drop(held);
+        let release = rx.try_recv().expect("the release is queued");
+        assert_eq!(release.ev.kind, InputKind::KeyUp);
+        assert!(release.admitted(), "its release still lands");
+        drop(scope);
+    }
+
     /// Mid-stream compositor switch: later events land on the new target.
     #[test]
     fn input_route_swaps_targets_mid_flight() {
-        let ev = InputEvent {
+        let ev = Queued::without_session(InputEvent {
             kind: InputKind::MouseMove,
             _pad: [0; 3],
             code: 0,
             x: 1,
             y: 2,
             flags: 0,
-        };
-        let (shared_tx, shared_rx) = std::sync::mpsc::channel::<InputEvent>();
-        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<InputEvent>();
+        });
+        let (shared_tx, shared_rx) = std::sync::mpsc::channel::<Queued>();
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<Queued>();
         let route = InputRoute::new(shared_tx);
-        route.send(ev).unwrap();
-        assert_eq!(shared_rx.try_recv().unwrap().x, 1);
+        route.send(ev.clone()).unwrap();
+        assert_eq!(shared_rx.try_recv().unwrap().ev.x, 1);
         route.set(pinned_tx);
         route.send(ev).unwrap();
         assert!(shared_rx.try_recv().is_err(), "old target no longer fed");
-        assert_eq!(pinned_rx.try_recv().unwrap().y, 2);
+        assert_eq!(pinned_rx.try_recv().unwrap().ev.y, 2);
     }
 
     /// Two pads whose OS slots were claimed out of wire order — the pad that moves
@@ -1896,12 +2468,12 @@ mod tests {
     #[test]
     fn the_slot_map_is_reported_only_when_it_moves() {
         let mut pads = Pads::new(GamepadPref::Xbox360, PadIdentity::anonymous(), false);
-        assert_eq!(pads.take_slot_change(), None, "no pad, nothing to say");
+        assert_eq!(pads.take_slot_change(0), None, "no pad, nothing to say");
         let slot = pads.claim_os_slot(0).expect("a free OS slot");
-        assert_eq!(pads.take_slot_change(), Some(1 << slot));
-        assert_eq!(pads.take_slot_change(), None, "the same slots, again");
+        assert_eq!(pads.take_slot_change(0), Some(1 << slot));
+        assert_eq!(pads.take_slot_change(0), None, "the same slots, again");
         pads.slots.release(0);
-        assert_eq!(pads.take_slot_change(), Some(0), "the pad left");
+        assert_eq!(pads.take_slot_change(0), Some(0), "the pad left");
     }
 
     /// A pad-audio streamer starts at the arrival and captures the endpoint / card / sink
@@ -1938,7 +2510,7 @@ mod tests {
 
         // Held open for the whole test: `Disconnected` must not be what ends the thread.
         let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<ClientInput>(8);
-        let (inj_tx, _inj_rx) = std::sync::mpsc::channel::<InputEvent>();
+        let (inj_tx, _inj_rx) = std::sync::mpsc::channel::<Queued>();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = stop.clone();
@@ -1957,7 +2529,12 @@ mod tests {
                     false,
                     PadIdentity::anonymous(),
                     Arc::new(std::sync::atomic::AtomicU16::new(0)),
+                    Arc::new(std::sync::atomic::AtomicU8::new(
+                        crate::session_status::NO_PAD_SLOT,
+                    )),
                     None,
+                    false,
+                    false,
                     false,
                     Arc::new(AtomicU32::new(0)),
                     Arc::new(std::sync::Mutex::new(

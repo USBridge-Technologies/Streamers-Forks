@@ -31,16 +31,70 @@ the stream fullscreen and in front.
   motion while a host app grabs or hides the pointer, and back when it lets go. The mouse-mode
   shortcut overrides this until the host app changes its mind.
 
+## Pointer speed
+
+In **Capture (games)** your mouse reaches the host as its own counts, as if it were plugged into
+the host. The host's mouse settings decide how far and how fast the pointer travels. Set the
+speed there; no client has a sensitivity setting.
+
+| Host | Where the stream's mouse takes its speed |
+|---|---|
+| Windows | **Settings → Bluetooth & devices → Mouse**: pointer speed and **Enhance pointer precision** |
+| KDE Plasma | **System Settings → Mouse & Touchpad**, device **Punktfunk Mouse**: a speed and acceleration of its own |
+| GNOME | **Settings → Mouse & Touchpad**: the speed and acceleration every mouse shares |
+| Sway, Hyprland | The compositor's input settings for the device named `Punktfunk Mouse` (Sway: `4617:20557:Punktfunk_Mouse`) |
+| gamescope, a headless Linux session | One pixel a count, as gamescope moves a plugged-in mouse. No setting |
+| macOS | One point a count, with no acceleration. With the virtual mouse on: **System Settings → Mouse** |
+
+- On Linux the **Punktfunk Mouse** appears with the first input a client sends and stays until
+  the host stops. Its buttons and wheel follow the host's mouse settings too: left-handed
+  buttons, natural scrolling.
+- Out of the box KDE Plasma moves it one pixel a count, with no acceleration. GNOME, Sway and
+  Hyprland accelerate it like any mouse: a fast stroke travels up to twice as far.
+- A Mac host started with `PUNKTFUNK_HID_INPUT=1` in its environment adds a virtual mouse and
+  keyboard, which games that read input through Apple's GameController also see. The host's
+  signature needs the HID virtual device entitlement; without it, input works as before.
+- A game that reads the mouse directly gets the counts untouched on every host, so its own
+  sensitivity applies, as it does to a mouse on the host.
+- The Linux, Windows, Mac, iPhone, iPad and Android clients send counts. A TV's or a console's
+  mouse moves the host pointer one pixel a count on Linux.
+- A browser sends your device's own pointer travel, with its speed and acceleration. **Raw mouse
+  input** in the browser's settings sends the mouse's counts instead. A Linux host moves the
+  pointer one pixel for each unit of either.
+- **Desktop (absolute)** follows your own pointer, at your device's speed.
+
+Too fast or too slow? See [Input & controllers](/docs/troubleshooting-input#the-pointer-is-too-fast-or-too-slow).
+
 ## Scrolling
 
 Wheels, touchpads, touchscreens and controllers all scroll the host, with no setting to tune.
 A flick's glide is the one your device produced, on every host. On GNOME, Sway and Hyprland a
 touchpad scrolls host apps by the pixel, like a local one. KDE, gamescope and Windows take only
-wheel steps from a remote device, so apps there move a touchpad scroll in lines or ticks.
+wheel steps from a remote device, so apps there move a touchpad scroll in lines or ticks. Fingers
+on [the host's touchpad](#the-hosts-touchpad) scroll by the host's own touchpad settings instead.
 
 **Invert scroll direction** reverses every scroll you send, the controller mouse's included. To
 flip it for one stream, open the dial's centre sheet and choose **Input → Invert scroll
 direction**; your saved settings stay as they are.
+
+## The host's touchpad
+
+A Windows host, and a Linux desktop host, show these fingers to their OS as a touchpad of their
+own. gamescope and a headless Linux session read no input devices, so there your device moves
+the pointer itself:
+
+| Your device | What reaches the host's touchpad |
+|---|---|
+| A touchscreen in **Trackpad** mode | Up to two fingers |
+| A Mac's trackpad, with **Mouse input** on **Capture (games)** | Up to two fingers. Clicks stay your Mac's |
+| An Android device's touchpad, with the mouse captured | Every finger and the pad's press |
+| An iPad's trackpad | Pinch and rotate. Its motion and scroll stay a mouse's |
+
+The host makes the pointer motion, the scrolling and the zoom from them, by its own touchpad
+settings: pointer speed, scroll direction, tap to click. Change those on the host.
+
+With **Invert scroll direction** on, your fingers stay off the host's touchpad and scroll as
+that setting says.
 
 ## Touch modes
 
@@ -64,10 +118,14 @@ Trackpad and Direct pointer share these gestures:
 | Two-finger drag | Scroll |
 | Tap, then press and drag; or press and hold, then drag | Held left drag |
 | Three-finger tap | Cycle the [stats overlay](/docs/stats) |
-| Three-finger swipe up / down (Android, iPhone, iPad) | Show or hide the on-screen keyboard |
+| Three-finger swipe up / down (Android, iPhone, iPad) | Show or hide the [on-screen keyboard](#on-screen-keyboard) |
 | Two-finger twist | Open the [quick-action dial](/docs/shortcuts#the-quick-action-dial) |
 
 In **Off**, only the last three work.
+
+In **Trackpad** mode on [the host's touchpad](#the-hosts-touchpad), a Windows host with tap to
+click on makes the clicks itself. Its touchpad settings decide what a tap and a two-finger tap
+do, a double tap and drag holds the left button, and press and hold does nothing.
 
 Touch passthrough depends on the host:
 
@@ -75,8 +133,34 @@ Touch passthrough depends on the host:
 |---|---|
 | KDE Plasma, GNOME | Full multi-touch |
 | Windows 10 1809 and newer | Full multi-touch |
+| macOS | As Sidecar does it: a tap clicks, a pan scrolls with momentum, a long press right-clicks and drags, two fingers scroll or pinch and rotate |
 | Sway, Hyprland, niri, Umbriel and other wlroots compositors | Not supported: the client uses Trackpad and says so |
 | gamescope | One finger, as an absolute pointer ([gamescope](/docs/gamescope)) |
+
+## On-screen keyboard
+
+Your device's keyboard types on the host. On an Android phone or tablet, an iPhone or an iPad, a
+row of buttons sits above it. It starts with the keys the keyboard lacks: **Esc**, **Tab**,
+**Ctrl**, **Alt**, **Shift**, **Win**, the arrows, **Del**, **Home**, **End**, **PgUp**, **PgDn**
+and **F1** to **F12**. Swipe the row sideways to reach them all. Press and hold a key to repeat
+it, such as an arrow.
+
+Tap **Ctrl**, **Alt**, **Shift** or **Win** to hold it for the next key, from the row or the
+keyboard: **Ctrl**, then **c**, sends Ctrl+C. Tap it again to let it go. Hiding the keyboard lets
+go of every held key.
+
+On Android 9 and 10 the row sits at the top of the screen. On an iPad with a keyboard attached,
+showing the keyboard brings up the row alone, along the bottom of the screen.
+
+To choose the row's buttons, open **Quick actions** in settings, then **Keyboard row**. A button
+is a key or any [quick action](/docs/shortcuts#the-quick-action-dial).
+
+| | Android | iPhone and iPad |
+|---|---|---|
+| Change a button | Tap it | Tap it |
+| Move a button | Hold it, then drag it onto another | Tap **Edit**, then drag it |
+| Remove a button | Tap it, then **Remove** | Swipe it away |
+| Add a button | Tap **+** | Tap **Add** |
 
 ## Controller mouse
 
@@ -168,6 +252,7 @@ so drawing apps on the host see a real pen.
 |---|---|
 | Linux | A **Punktfunk Pen** tablet for the session, mapped by your compositor. Needs `/dev/uinput`, the `input` group step of your [install guide](/docs/install) |
 | Windows 10 1809 and newer | A system pen with pressure, tilt, rotation, barrel button and eraser |
+| macOS | A tablet pen with pressure, tilt, rotation, both barrel buttons and eraser |
 
 Without host support, the stylus works as a finger, without pressure or tilt. To turn pen off
 for every client, switch off **Pen input** in the web console under **Host → Input**,

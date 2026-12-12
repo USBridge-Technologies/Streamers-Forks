@@ -64,8 +64,8 @@ impl EncoderWatchdog {
     }
 
     /// Spend one reset. `None` once [`MAX_ENCODER_RESETS`] are spent, else the backoff:
-    /// 100 ms doubling to 1.6 s, never under one frame. Instant retries would burn all five
-    /// inside one driver hiccup.
+    /// 100 ms doubling to 1.6 s, never under one frame. Instant retries would burn the whole
+    /// budget inside one driver hiccup.
     pub(crate) fn spend(&mut self, interval: Duration) -> Option<Duration> {
         self.resets += 1;
         (self.resets <= MAX_ENCODER_RESETS)
@@ -273,8 +273,9 @@ impl RebuildBudget {
     }
 
     /// The budget for `compositor` has run out. Checked per attempt: re-detection can move it.
+    /// A compositor the host starts itself gets the longer one.
     pub(crate) fn expired(&self, compositor: Option<crate::vdisplay::Compositor>) -> bool {
-        let budget = if compositor == Some(crate::vdisplay::Compositor::Gamescope) {
+        let budget = if compositor.is_some_and(|c| c.session().is_nested()) {
             GAMESCOPE_REBUILD_BUDGET
         } else {
             REBUILD_BUDGET

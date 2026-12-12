@@ -4,8 +4,9 @@ description: Run a command or call a webhook when the host does something, or pr
 ---
 
 Make the host do something when a stream starts, a device knocks or a game exits: turn on
-Do-Not-Disturb, send a phone notification, pause downloads, switch the TV's HDR. The host publishes
-an **event** for each of these, and you react with:
+Do-Not-Disturb, send a phone notification, pause downloads, switch the TV's HDR, open a
+[hotspot for your phone](/docs/wifi-hotspot). The host publishes an **event** for each of these,
+and you react with:
 
 - **Hooks**: run a command or call a webhook. Set them on the console's **Automation** page or in
   `hooks.json`.
@@ -16,8 +17,8 @@ an **event** for each of these, and you react with:
 event stream.
 
 Hooks only observe. They can't veto or delay a connection, a stream or a pairing, and they never
-run in the streaming path. The one exception is a launch: a hook with `hold` set on
-`game.launching` runs before the game starts, and the game waits for it.
+run in the streaming path. Two things wait for a hook with `hold` set: a launch
+(`game.launching`) and the machine's sleep (`host.sleeping`).
 
 ## Hooks
 
@@ -52,15 +53,21 @@ didn't set.
 | `on` | An [event kind](/docs/host-events#the-events) (`stream.started`) or a domain (`pairing.*`). Required, with `run`, `webhook` or both. |
 | `run` | A shell command. |
 | `webhook` | A URL the event JSON is POSTed to. |
-| `filter` | Optional exact matches, all of which must hold: `fingerprint` (the device), `client` (its name), `plane` (`native`, `gamestream`, `web`), `app`, `preset` (its name or id), `profile` (its id). |
+| `filter` | Optional exact matches, all of which must hold: `fingerprint` (the device), `client` (its name), `plane` (`native`, `gamestream`, `web`, `local`), `app`, `preset` (its name or id), `profile` (its id). |
 | `timeout_s` | Seconds before a command is killed with everything it started. 1–600, default 30. |
 | `debounce_ms` | Minimum gap between firings of this hook. Default 0. |
-| `hold` | Only with `on: game.launching`: the game waits for this hook, up to `timeout_s`. |
+| `hold` | Only with `on: game.launching` or `on: host.sleeping`: the launch or the sleep waits for this hook, up to `timeout_s`. |
 | `elevated` | Windows: runs `run` as administrator. See [Run as administrator](#run-as-administrator). |
 | `hmac_secret_file` | Signs webhooks with `X-Punktfunk-Signature: sha256=<hex HMAC-SHA256 of the body>`. |
 
 Filter on `fingerprint`, not `client`: names aren't unique and change on rename. The console's
 device picker stores the fingerprint; `GET /api/v1/clients` lists both.
+
+A game the host starts on its own screen ([Play on this device](/docs/play-on-this-device)) has the
+plane `local` and no fingerprint, so a hook that filters on a `fingerprint` never fires for it. A
+hook on `game.*` with no filter does. Add `"plane": "local"` to run a hook only for the desk. To
+keep one off it, filter on the plane your streams use, such as `native`: see
+[A game at the desk](/docs/host-events#a-game-at-the-desk).
 
 ### Commands
 
@@ -127,14 +134,38 @@ A hook on `game.launching` with `hold` set runs before the game starts, and the 
 for it: the command until it exits, the webhook until it answers. Each gets `timeout_s`; past
 it, or on a failure, the game starts anyway and the log says why. The device shows its launch
 screen meanwhile. `debounce_ms` doesn't apply, and a held hook never runs a second time on its
-own.
+own. A launch at the desk is held the same way.
 
 ```json
 { "on": "game.launching", "filter": { "preset": "Docked" }, "hold": true, "timeout_s": 20,
   "run": "/home/me/.config/punktfunk/scripts/tv-profile.sh" }
 ```
 
-Plugins hold the same stage: see [Writing plugins](/docs/developers/writing-plugins#hold-a-launch).
+Plugins hold the same stage: see [Plugin recipes](/docs/developers/writing-plugins/recipes#hold-a-launch).
+
+### Before the host sleeps
+
+A hook on `host.sleeping` with `hold` set runs before the machine sleeps, and the sleep waits for
+it. It fires for every sleep: a power menu, a closed lid, an idle timer, or
+[Sleep host](/docs/host-power) from a device. In the console, pick **Host going to sleep** under
+**When**; **Delay sleep until this finishes** is ticked for you.
+
+This hook ends the stream and releases a screen
+[kept until released](/docs/virtual-displays#keep-alive) each time the host sleeps:
+
+```json
+{ "on": "host.sleeping", "hold": true,
+  "run": "punktfunk-host ctl stop-session && punktfunk-host ctl display release" }
+```
+
+The operating system limits the wait. Past it the machine sleeps anyway, and the hook finishes
+after the wake.
+
+| Host | The sleep waits |
+|---|---|
+| Linux | 5 s. For more, raise `InhibitDelayMaxSec` in `/etc/systemd/logind.conf`. |
+| Windows | about 2 s |
+| macOS | 30 s |
 
 ### A hook that doesn't fire
 
@@ -150,7 +181,8 @@ Attach `prep` steps to a [custom library entry](/docs/game-library#adding-a-game
 `library.json`, or to a GameStream `apps.json` entry. Each `do` runs before the title launches, and
 the launch waits for it (up to 30 s per step). Each `undo` runs when the session ends, in reverse
 order, even when it ends in an error. A `do` that fails is logged and its `undo` skipped. The
-console's Library form keeps prep steps but can't edit them.
+console's Library form keeps prep steps but can't edit them. A game started at the desk runs none:
+prep steps belong to a stream.
 
 Every step gets the session's mode: `PF_STREAM_WIDTH`, `PF_STREAM_HEIGHT`, `PF_STREAM_REFRESH`,
 `PF_STREAM_HDR` (`1` / `0`), plus `PF_APP_ID` (a Punktfunk client's launch) or `PF_APP_TITLE`
@@ -186,7 +218,7 @@ esac
 
 ### A launch on its own workspace
 
-On Hyprland, sway, niri and Umbriel, a library launch opens on an empty workspace of the streamed screen instead
+On Hyprland, sway, niri, Umbriel and mango, a library launch opens on an empty workspace of the streamed screen instead
 of on top of your desk, and the host switches back when the game ends. A reconnect returns to that
 game's workspace. KWin, GNOME, gamescope and Windows open it where the screen already is.
 

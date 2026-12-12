@@ -8,9 +8,9 @@ import { apiErrorCode } from "@/lib/errors";
 import { m } from "@/paraglide/messages";
 import { inSeat } from "./fetcher";
 
-/** A seat that runs on a person's own account, by the host's platform. Its host refuses hooks; a
- * Linux one also every plugin and emulator change, a Windows one unreviewed plugins and emulator
- * copies added by hand. */
+/** A seat that runs on a person's own account, by the host's platform. Its host refuses the
+ * console's hooks and plugin changes. A Linux one also refuses every emulator change, a Windows
+ * one an emulator copy added by hand. */
 export type OwnAccount = "linux" | "windows";
 
 /** A profile whose seat has a host of its own, so it has a library of its own. */
@@ -132,7 +132,7 @@ export const whose = (name: string, you: boolean): Whose =>
 		: {
 				own: m.profile_view_own({ name }),
 				hidden: m.profile_view_hidden_badge({ name }),
-				hide: m.profile_view_hide({ name }),
+				hide: m.lib_hide_for({ name }),
 				show: m.profile_view_show({ name }),
 				sourceOff: m.profile_view_source_off_own({ name }),
 				library: m.seat_library_of({ name }),

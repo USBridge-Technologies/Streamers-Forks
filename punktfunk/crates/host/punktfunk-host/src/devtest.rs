@@ -1,11 +1,11 @@
 //! CLI arms that exercise a host subsystem without a streaming client.
 //!
-//! Linux: UHID DualSense / Switch Pro, libei/wlr input, pad-sink and usbip audio,
-//! per-monitor mirror, libei absolute-input ladder. Windows: UMDF DualSense-family,
-//! Steam Deck spike, pad-audio endpoints. Each fn is the full `punktfunk-host`
-//! subcommand; `main.rs` only forwards. Flags live on the fn.
+//! Linux: UHID DualSense / Switch Pro, pen, libei/wlr input, pad-sink and usbip audio,
+//! per-monitor mirror, libei absolute-input ladder, HDR probe, monitor list. Linux and
+//! Windows: the virtual touchpad. The Windows-only arms live in `windows/devtest.rs`. Each fn is
+//! the full `punktfunk-host` subcommand; `main.rs` only forwards. Flags live on the fn.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context;
 use anyhow::Result;
 
@@ -67,69 +67,82 @@ fn meter_split_quad(
 /// Scripted stylus through [`PenTracker`](punktfunk_core::quic::PenTracker) → the "Punktfunk Pen"
 /// uinput tablet. No client.
 ///
-/// Hover in, tip down, sine stroke with pressure ramp + tilt, tip up, hover out.
-/// Watch a pressure brush, or `sudo libinput debug-events` (`TABLET_TOOL_PROXIMITY`
-/// / `TIP` / `AXIS`). `design/pen-tablet-input.md`.
+/// Hover in, a 400 ms still hover, tip down, sine stroke with pressure ramp + tilt, tip up,
+/// hover out. Twice: the second tablet hovers in as the pen, switches to the eraser in range,
+/// then draws. Watch a pressure brush, or `sudo libinput debug-events --verbose`
+/// (`TABLET_TOOL_PROXIMITY` / `TIP` / `AXIS`): the still hover must show no forced proximity
+/// out. `design/pen-tablet-input.md`.
 #[cfg(target_os = "linux")]
 pub fn pen_test() -> Result<()> {
     use punktfunk_core::quic::{
-        PenBatch, PenSample, PenTracker, PenTransition, PEN_IN_RANGE, PEN_TOUCHING,
+        PenBatch, PenSample, PenTool, PenTracker, PenTransition, PEN_IN_RANGE, PEN_TOUCHING,
     };
     use std::time::Duration;
 
-    let mut dev = crate::inject::pen::VirtualPen::create()?;
-    let mut tracker = PenTracker::default();
-    let mut out: Vec<PenTransition> = Vec::new();
-    // 2 s: compositor enumerates the new evdev node; events before that are dropped.
-    std::thread::sleep(Duration::from_secs(2));
+    for tool in [PenTool::Pen, PenTool::Eraser] {
+        let mut dev = crate::inject::pen::VirtualPen::create()?;
+        let mut tracker = PenTracker::default();
+        let mut out: Vec<PenTransition> = Vec::new();
+        // 2 s: compositor enumerates the new evdev node; events before that are dropped.
+        std::thread::sleep(Duration::from_secs(2));
 
-    let mut seq = 0u16;
-    let mut send = |tracker: &mut PenTracker, out: &mut Vec<PenTransition>, s: PenSample| {
-        out.clear();
-        tracker.apply(&PenBatch::new(seq, &[s]), out);
-        seq = seq.wrapping_add(1);
-        dev.apply_batch(out);
-    };
+        let mut seq = 0u16;
+        let mut send = |s: PenSample| {
+            out.clear();
+            tracker.apply(&PenBatch::new(seq, &[s]), &mut out);
+            seq = seq.wrapping_add(1);
+            dev.apply_batch(&out);
+        };
 
-    tracing::info!("pen-test: hover in, then a 3 s pressure-ramped sine stroke");
-    let hover = |x: f32| PenSample {
-        state: PEN_IN_RANGE,
-        x,
-        y: 0.5,
-        distance: 300,
-        ..Default::default()
-    };
-    for i in 0..20 {
-        send(&mut tracker, &mut out, hover(0.05 + i as f32 * 0.005));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    const STEPS: u32 = 360;
-    for i in 0..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        send(
-            &mut tracker,
-            &mut out,
-            PenSample {
+        tracing::info!(
+            ?tool,
+            "pen-test: hover in, then a 3 s pressure-ramped sine stroke"
+        );
+        let hover = |x: f32, tool: PenTool| PenSample {
+            state: PEN_IN_RANGE,
+            tool,
+            x,
+            y: 0.5,
+            distance: 300,
+            ..Default::default()
+        };
+        for i in 0..20 {
+            // The first half hovers as the pen, so the eraser pass switches tool in range.
+            let t = if i < 10 { PenTool::Pen } else { tool };
+            send(hover(0.05 + i as f32 * 0.005, t));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tracing::info!("pen-test: hold the hover still, as a client's heartbeat repeats it");
+        for _ in 0..5 {
+            send(hover(0.15, tool));
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        const STEPS: u32 = 360;
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            send(PenSample {
                 state: PEN_IN_RANGE | PEN_TOUCHING,
+                tool,
                 x: 0.15 + 0.7 * t,
                 y: 0.5 + 0.2 * (t * std::f32::consts::TAU * 2.0).sin(),
-                // 6553..65535 (10 %→100 %): a pressure brush must visibly widen.
-                pressure: (6553.0 + 58982.0 * t) as u16,
+                // 655..65535 (1 %→100 %): ink starts at the first touching sample, under
+                // libinput's 5 % trigger, and a pressure brush must visibly widen.
+                pressure: (655.0 + 64880.0 * t) as u16,
                 distance: 0,
                 tilt_deg: 25 + (20.0 * t) as u8,
                 azimuth_deg: ((90.0 + 180.0 * t) as u16) % 360,
                 roll_deg: ((360.0 * t) as u16) % 360,
                 ..Default::default()
-            },
-        );
-        std::thread::sleep(Duration::from_millis(8));
+            });
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        for i in 0..10 {
+            send(hover(0.85 + i as f32 * 0.005, tool));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        send(PenSample::default()); // state 0 = out of range
     }
-    for i in 0..10 {
-        send(&mut tracker, &mut out, hover(0.85 + i as f32 * 0.005));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    send(&mut tracker, &mut out, PenSample::default()); // state 0 = out of range
-    tracing::info!("pen-test: done (stroke drawn, pen out of range) — device destroyed on exit");
+    tracing::info!("pen-test: done (two strokes drawn, pen out of range), tablets destroyed");
     Ok(())
 }
 
@@ -210,6 +223,87 @@ pub fn input_test() -> Result<()> {
     anyhow::bail!("input-test requires Linux")
 }
 
+/// Scripted frames on this OS's virtual touchpad, the way a session presents them. No client.
+///
+/// A 100 × 70 mm surface at 125 Hz: one finger glides left↔right, two fingers swipe down then
+/// up, a tap, a click-pad press, a two-finger pinch out and in. Watch the cursor and a page
+/// under it. Windows: stop the host service first and run elevated.
+pub fn touchpad_spike() -> Result<()> {
+    use punktfunk_core::quic::{touchpad_scan_time, TouchpadContact, TouchpadFrame};
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "windows")]
+    anyhow::Context::context(
+        pf_frame::privilege::enable("SeDebugPrivilege"),
+        "enable SeDebugPrivilege",
+    )?;
+    let mut dev = crate::inject::touchpad::VirtualTouchpad::create()?;
+    println!("touchpad-spike: waiting 3 s for the device to come up");
+    std::thread::sleep(Duration::from_secs(3));
+
+    let (mut seq, t0) = (0u16, Instant::now());
+    // Fingers as (x, y) in millimetres on the 100 × 70 mm surface; ids are their order.
+    let mut frame = |button: bool, fingers: &[(f32, f32)]| {
+        let contacts: Vec<_> = fingers
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| TouchpadContact {
+                id: i as u8,
+                tip: true,
+                confident: true,
+                x: (x / 100.0 * 65535.0) as u16,
+                y: (y / 70.0 * 65535.0) as u16,
+            })
+            .collect();
+        seq = seq.wrapping_add(1);
+        let f =
+            TouchpadFrame::new(seq, button, 1000, 700, &contacts).expect("build a touchpad frame");
+        let at = touchpad_scan_time(t0.elapsed().as_micros() as u64);
+        dev.apply(&f.stamped(at).to_pad());
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+
+    println!("one finger glides left↔right three times");
+    for i in 0..375 {
+        let t = (i % 125) as f32 / 125.0;
+        let x = 20.0 + 60.0 * if t < 0.5 { 2.0 * t } else { 2.0 - 2.0 * t };
+        frame(false, &[(x, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(500);
+    for (what, from, to) in [("down", 20.0, 50.0), ("up", 50.0, 20.0)] {
+        println!("two fingers swipe {what}");
+        for i in 0..=60 {
+            let y = from + (to - from) * i as f32 / 60.0;
+            frame(false, &[(40.0, y), (60.0, y)]);
+        }
+        frame(false, &[]);
+        pause(500);
+    }
+    println!("a tap at the centre");
+    for _ in 0..8 {
+        frame(false, &[(50.0, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(1000);
+    println!("a click-pad press at the centre");
+    for i in 0..30 {
+        frame((5..20).contains(&i), &[(50.0, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(500);
+    println!("two fingers pinch out, then in");
+    for i in 0..=120 {
+        let half = 10.0 + 20.0 * if i <= 60 { i } else { 120 - i } as f32 / 60.0;
+        frame(false, &[(50.0 - half, 35.0), (50.0 + half, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(200);
+    println!("touchpad-spike: done; the device goes with this process");
+    Ok(())
+}
+
 /// What decides HDR on this box: the monitor's colour mode, gamescope's PQ capture and
 /// knob, the encoder's 10-bit profiles, and the verdict for each plane.
 #[cfg(target_os = "linux")]
@@ -246,7 +340,7 @@ pub fn hdr_probe() -> Result<()> {
 }
 
 /// Connector names `PUNKTFUNK_CAPTURE_MONITOR` takes — available before the mgmt API is up.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn list_monitors() -> Result<()> {
     let compositor = crate::vdisplay::detect()?;
     let monitors = crate::vdisplay::monitors::list(compositor)
@@ -309,7 +403,7 @@ pub fn dualsense_test(args: &[String]) -> Result<()> {
         (DsUhidIdentity::dualsense(), "DualSense")
     };
     use std::time::{Duration, Instant};
-    let mut pad = DualSensePad::open(0, &identity)
+    let mut pad = DualSensePad::open(0, &identity, false)
         .with_context(|| format!("create virtual {label} via /dev/uhid"))?;
     // 800 ms: hid-playstation GET_REPORT init; input nodes appear after that.
     let init = Instant::now() + Duration::from_millis(800);
@@ -407,7 +501,7 @@ pub fn pad_usbip_test(args: &[String]) -> Result<()> {
     let secs: u64 = flag_or(args, "--seconds", 30);
     let pad: u8 = flag_or(args, "--pad", 0);
 
-    let _pad = pf_inject::dualsense_usbip::DualSenseUsbip::open(pad).context(
+    let _pad = pf_inject::dualsense_usbip::DualSenseUsbip::open(pad, false).context(
         "attach the usbip DualSense (is vhci_hcd loaded, and is \
          /sys/devices/platform/vhci_hcd.0/attach writable by the `punktfunk` group?)",
     )?;
@@ -560,8 +654,10 @@ pub fn mirror_test(args: &[String]) -> Result<()> {
         width: target.width,
         height: target.height,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
-    let vout = vd.create(mode).context("open the mirror display")?;
+    let screen = crate::vdisplay::Screen::without_client(vd.kind(), mode);
+    let vout = vd.create(&screen).context("open the mirror display")?;
     println!(
         "mirror-test: node_id={} preferred={:?} ownership={:?}",
         vout.node_id, vout.preferred_mode, vout.ownership
@@ -581,8 +677,7 @@ pub fn mirror_test(args: &[String]) -> Result<()> {
             codec: None,
             encoder: crate::encode::resolve(),
             capture: crate::session_plan::CaptureBackend::resolve(true),
-            kwin: compositor == crate::vdisplay::Compositor::Kwin,
-            gamescope: compositor == crate::vdisplay::Compositor::Gamescope,
+            producer: pf_capture::Producer::of(compositor),
             stream_hz: mode.refresh_hz,
             screen: 0,
             gamescope_cursor: false,

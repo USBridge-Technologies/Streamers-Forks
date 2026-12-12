@@ -12,7 +12,7 @@
 //!   punktfunk-client                          (open the WinUI 3 window: host list, settings, pairing)
 //!   punktfunk-client --discover               (list punktfunk hosts on the LAN)
 //!   punktfunk-client --headless --speed-test --connect host[:port]
-//!                    (measure the path: probe burst → goodput / loss / recommended bitrate)
+//!                    (measure the path: ceiling, clean-round loss and jitter, recommended bitrate)
 
 // Link as a GUI (windows) subsystem binary so the default windowed launch (MSIX / double-click)
 // does NOT pop a console window. The CLI paths (--headless/--discover) reattach to the launching
@@ -35,7 +35,9 @@ mod gpu;
 mod hello;
 #[cfg(windows)]
 mod logfile;
+// The delay-load hook that runs the Windows App Runtime bootstrap on Windows 10.
 #[cfg(windows)]
+mod package_dependency;
 #[cfg(windows)]
 mod shell_window;
 #[cfg(windows)]
@@ -43,6 +45,8 @@ mod spawn;
 #[cfg(windows)]
 mod trust;
 
+#[cfg(windows)]
+use pf_client_core::host_text::shown;
 #[cfg(windows)]
 use pf_client_core::wol;
 
@@ -122,8 +126,8 @@ fn main() {
 
     // The shared SDL gamepad service (pf-client-core). The shell only enumerates pads (Settings
     // list) and persists the pin; the spawned punktfunk-session runs the SAME service and does the
-    // actual forwarding — so, unlike the old shell fork, we never `attach()` here. Idle it stays
-    // hands-off the hardware (id-getter metadata, no device open, the Deck HIDAPI driver off).
+    // actual forwarding — so we never `attach()` here. Idle it stays hands-off the hardware
+    // (id-getter metadata, no device open, the Deck HIDAPI driver off).
     let gamepad = pf_client_core::gamepad::GamepadService::start();
     // From here this process IS the shell: queue the link it was launched with (the router
     // picks it up once the window is live) and start listening for links from later instances.
@@ -145,7 +149,7 @@ fn main() {
     }
 }
 
-/// Tag unpackaged (dev) runs with the explicit AppUserModelID that `pf-presenter`'s
+/// Tag unpackaged runs (dev, installer, portable) with the AppUserModelID that `pf-presenter`'s
 /// session window also adopts, so the shell and the stream window group as ONE taskbar
 /// app across the shell⇄session visibility handoff. MSIX runs already carry the package
 /// identity — overriding it would detach the window from the Start-menu pin, so packaged
@@ -165,8 +169,8 @@ fn set_app_user_model_id() {
 }
 
 /// `--headless --speed-test --connect host[:port]`: measure the path over the real data plane and
-/// print the outcome — the Windows analogue of `punktfunk-probe`. The former in-process
-/// frame-count connect path went with the legacy builtin stream; real streaming is windowed-only.
+/// print the outcome — the Windows analogue of `punktfunk-probe`. A failure's reason prints
+/// without control characters ([`shown`]). Real streaming is windowed-only.
 #[cfg(windows)]
 fn run_headless_cli(args: &[String], identity: (String, String)) {
     let arg = |name: &str| -> Option<String> {
@@ -192,7 +196,8 @@ fn run_headless_cli(args: &[String], identity: (String, String)) {
         let fp = trust::KnownHosts::load()
             .find_by_addr(&host, port)
             .map(|k| k.fp_hex.clone());
-        match pf_client_core::speed::run_speed_probe(&host, port, fp.as_deref(), identity) {
+        let codecs = pf_client_core::video::decodable_codecs();
+        match pf_client_core::speed::run_speed_probe(&host, port, fp.as_deref(), identity, codecs) {
             Ok(r) => {
                 let mbps = f64::from(r.ceiling_kbps) / 1000.0;
                 let recommended =
@@ -211,19 +216,20 @@ fn run_headless_cli(args: &[String], identity: (String, String)) {
                 );
             }
             Err(e) => {
-                eprintln!("speed test failed: {e}");
+                eprintln!("speed test failed: {}", shown(&e.to_string()));
                 std::process::exit(1);
             }
         }
         return;
     }
-    // Only --speed-test remains headless: real streaming runs in the windowed app's spawned
-    // punktfunk-session binary, which the deleted in-process frame-count path was replaced by.
+    // Only --speed-test is headless: real streaming runs in the windowed app's spawned
+    // punktfunk-session binary.
     eprintln!("--headless supports only --speed-test now \u{2014} run the windowed app to stream");
     std::process::exit(2);
 }
 
-/// `--discover`: browse the LAN for punktfunk hosts (mDNS) and print them, then exit.
+/// `--discover`: browse the LAN for punktfunk hosts (mDNS) and print them without control
+/// characters ([`shown`]), then exit.
 #[cfg(windows)]
 fn discover_and_print() {
     use std::time::{Duration, Instant};
@@ -239,15 +245,19 @@ fn discover_and_print() {
             if seen.insert(h.key.clone()) {
                 println!(
                     "  {}  {}:{}  pair={}  fp={}",
-                    h.name,
-                    h.addr,
+                    shown(&h.name),
+                    shown(&h.addr),
                     h.port,
                     if h.pair.is_empty() {
-                        "optional"
+                        "optional".into()
                     } else {
-                        &h.pair
+                        shown(&h.pair)
                     },
-                    if h.fp_hex.is_empty() { "-" } else { &h.fp_hex },
+                    if h.fp_hex.is_empty() {
+                        "-".into()
+                    } else {
+                        shown(&h.fp_hex)
+                    },
                 );
             }
         }
@@ -258,9 +268,8 @@ fn discover_and_print() {
     }
 }
 
-/// WinUI 3 / Direct3D11 / WASAPI / SDL3 are Windows turf; this stub keeps `cargo build
-/// --workspace` green on Linux/macOS (the other native clients live in
-/// clients/linux and clients/apple).
+/// WinUI 3 is Windows-only; this stub keeps `cargo build --workspace` green on Linux/macOS
+/// (the other native clients live in clients/linux and clients/apple).
 #[cfg(not(windows))]
 fn main() {
     eprintln!(

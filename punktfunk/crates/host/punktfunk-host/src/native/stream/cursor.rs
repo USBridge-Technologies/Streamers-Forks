@@ -22,8 +22,8 @@ pub(super) fn composite_plan(
 /// rebuild so the two cannot drift.
 ///
 /// Returns whether "no cursor overlay" still means the pointer is off the streamed output, and
-/// clears `metadata_composite` when the negotiated mode makes it a fiction. wlr portals
-/// (`Hidden|Embedded`) paint the pointer into the frames and never send `SPA_META_Cursor`, so a
+/// clears `metadata_composite` when the negotiated mode makes it a fiction. A negotiated
+/// `Hidden` or `Embedded` (pointer burnt into the frames) never sends `SPA_META_Cursor`, so a
 /// metadata composite can never be fed and "no overlay" is not a park signal. `None` (KWin,
 /// Mutter, gamescope, Windows) leaves both answers alone.
 ///
@@ -55,9 +55,10 @@ pub(super) fn settle_portal_cursor(
 /// client input takes.
 ///
 /// A fresh virtual output leaves the seat wherever it last was. A relative-only client never
-/// moves it onto the streamed output, so input lands on the wrong monitor and Mutter suppresses
-/// `SPA_META_Cursor` while the pointer is off the recorded view. Retry only for relative-only
-/// clients: a desktop-model client's own `MouseMoveAbs` is the retry, and a synthetic one fights it.
+/// moves it onto the streamed output, so input lands on the wrong monitor and Mutter 50
+/// suppresses `SPA_META_Cursor` while the pointer is off the recorded view. Retry only for
+/// relative-only clients: a desktop-model client's own `MouseMoveAbs` is the retry, and a
+/// synthetic one fights it.
 #[cfg(target_os = "linux")]
 fn park_pointer(
     input_tx: &std::sync::mpsc::SyncSender<super::super::input::ClientInput>,
@@ -117,7 +118,6 @@ impl StreamState {
         c: crate::vdisplay::Compositor,
         route: Option<&crate::vdisplay::GamescopeRoute>,
     ) -> bool {
-        let gamescope = c == crate::vdisplay::Compositor::Gamescope;
         self.plan.cursor_blend = crate::session_plan::cursor_blend_for(
             self.plan.cursor_forward,
             c,
@@ -125,22 +125,27 @@ impl StreamState {
             self.plan.bit_depth,
             self.plan.hdr,
             route,
-            &self.facts.encoder,
+            &self.facts.terms.encoder,
         );
-        self.plan.gamescope_cursor = crate::session_plan::gamescope_cursor_for(gamescope, route);
+        self.plan.gamescope_cursor =
+            crate::session_plan::gamescope_cursor_for(c.pointer().has_own_seat(), route);
         self.plan.sdr10_native = crate::session_plan::sdr10_native_for(&self.plan, c, route);
         (
             self.display.gamescope_composite,
             self.display.metadata_composite,
-        ) = composite_plan(&self.plan, self.display.cursor_fwd.is_some(), gamescope);
+        ) = composite_plan(
+            &self.plan,
+            self.display.cursor_fwd.is_some(),
+            !c.pointer().carries_metadata(),
+        );
         self.plan.cursor_forward || self.display.metadata_composite
     }
 
     /// Route this tick's cursor: forward it when the client draws, else put the live overlay on
-    /// the frame for the encoder blend. Either way the capturer hears the host places it, so it
-    /// bakes no second copy. An invisible cursor never reaches the encoder.
+    /// the frame for the encoder blend. The capturer hears which
+    /// ([`pf_capture::CursorSource::set_forward`]). An invisible cursor never reaches the encoder.
     pub(super) fn tick_cursor(&mut self) {
-        if let Some(fwd) = self.display.cursor_fwd.as_mut() {
+        if self.display.cursor_fwd.is_some() {
             let client_draws = self.shared.cursor_client_draws.load(Ordering::Relaxed);
             if let Some(c) = self.live.capturer.cursor() {
                 c.set_forward(client_draws);
@@ -163,18 +168,7 @@ impl StreamState {
                 }
             }
             if client_draws {
-                let live = self.live.capturer.cursor().and_then(|c| c.overlay());
-                let reframe = *self
-                    .shared
-                    .frame_map
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                fwd.tick(
-                    live.as_ref().or(self.live.frame.cursor.as_ref()),
-                    &reframe,
-                    &self.facts.conn,
-                    &self.ends.cursor_shape_tx,
-                );
+                self.forward_pointer();
                 self.live.frame.cursor = None;
             } else {
                 #[cfg(not(target_os = "windows"))]
@@ -199,6 +193,29 @@ impl StreamState {
         if self.live.frame.cursor.as_ref().is_some_and(|c| !c.visible) {
             self.live.frame.cursor = None;
         }
+    }
+
+    /// Send a client that draws the pointer its live place: each tick, and on a move between
+    /// ticks ([`crate::send_pacing::Waited::Pointer`]).
+    pub(super) fn forward_pointer(&mut self) {
+        let Some(fwd) = self.display.cursor_fwd.as_mut() else {
+            return;
+        };
+        if !self.display.cursor_client_drew {
+            return;
+        }
+        let live = self.live.capturer.cursor().and_then(|c| c.overlay());
+        let reframe = *self
+            .shared
+            .frame_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        fwd.tick(
+            live.as_ref().or(self.live.frame.cursor.as_ref()),
+            &reframe,
+            &self.facts.conn,
+            &self.ends.cursor_shape_tx,
+        );
     }
 
     /// Hand the capture's live overlay to the encoder blend. Each of the two outcomes is logged once.
@@ -233,7 +250,7 @@ impl StreamState {
     /// frame means the player steers; the flip does not reset that.
     #[cfg(target_os = "linux")]
     pub(super) fn park_seat_pointer(&mut self) {
-        if self.display.compositor == pf_vdisplay::Compositor::Gamescope
+        if self.display.compositor.pointer().has_own_seat()
             || self.display.park_attempts >= PARK_ATTEMPTS_MAX
             || std::time::Instant::now() < self.display.next_park_at
         {
@@ -303,12 +320,12 @@ mod tests {
     fn an_embedded_portal_voids_both_the_composite_and_the_starvation_signal() {
         struct Fake(Option<pf_vdisplay::PortalCursorMode>);
         impl crate::vdisplay::VirtualDisplay for Fake {
-            fn name(&self) -> &'static str {
-                "fake"
+            fn kind(&self) -> crate::vdisplay::DisplayKind {
+                crate::vdisplay::DisplayKind::Own(crate::vdisplay::Compositor::Hyprland)
             }
             fn create(
                 &mut self,
-                _mode: pf_vdisplay::Mode,
+                _screen: &pf_vdisplay::Screen,
             ) -> anyhow::Result<crate::vdisplay::VirtualOutput> {
                 anyhow::bail!("this test never creates a display")
             }

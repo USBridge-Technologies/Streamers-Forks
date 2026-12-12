@@ -1,5 +1,5 @@
-//! Pure capture-policy decisions extracted from [`wasapi_cap`](super::wasapi_cap) so they compile
-//! and their tests run on every platform, same as [`wiring_plan`](super::wiring_plan).
+//! Pure capture-policy decisions, kept out of the platform backends so they compile and their
+//! tests run on every platform, same as [`wiring_plan`](super::wiring_plan).
 //!
 //! * [`FightDamper`] — how hard to fight another program for the default playback device.
 //! * [`CaptureStats`] / [`SendStats`] — capture and egress vitals for one reporting window.
@@ -168,8 +168,8 @@ impl CaptureStats {
 
     /// `since_last` is `None` on the first callback and after a state transition: the caller
     /// drops its stamp across pause so a legitimate Paused span is not one enormous hole.
-    /// [`Self::observe_pause`] records that span. `quantum` is the negotiated buffer duration,
-    /// not the one we asked for — a 21.3 ms graph is not gapping at 21.3 ms cadence.
+    /// The caller adds that span to `pauses` / `paused_us`. `quantum` is the negotiated buffer
+    /// duration, not the one we asked for — a 21.3 ms graph is not gapping at 21.3 ms cadence.
     pub fn observe_callback(&mut self, since_last: Option<Duration>, quantum: Duration) {
         let Some(delta) = since_last else { return };
         if delta > (quantum * 2).max(GAP_FLOOR) {
@@ -211,7 +211,7 @@ impl CaptureStats {
             .join("/")
     }
 
-    /// Record a span away from `Streaming`. Called on the transition back so the span lands in
+    /// Record a span away from `Streaming`. Call it on the transition back so the span lands in
     /// the same window whose `delivered_pct` it diluted.
     pub fn observe_pause(&mut self, span: Duration) {
         self.pauses += 1;
@@ -222,21 +222,37 @@ impl CaptureStats {
         self.paused_us / 1_000
     }
 
-    /// Once [`STATS_EVERY`] has passed since `since`: log the window (with a warning when
-    /// chunks were dropped) and start the next. `device` names the endpoint on a backend
-    /// that picks one; `pauses` stays zero on a backend that never pauses.
+    /// Once [`STATS_EVERY`] has passed since `since`: log the window and start the next.
+    /// `device` names the endpoint on a backend that picks one.
     pub fn flush_window(&mut self, since: &mut Instant, rate_hz: u32, device: Option<&str>) {
-        if since.elapsed() < STATS_EVERY {
-            return;
+        if let Some((window, elapsed)) = self.take_window(since) {
+            window.log_window(elapsed, rate_hz, device);
         }
-        let (peak_db, rms_db, delivered_pct) = self.summary(since.elapsed(), rate_hz);
+    }
+
+    /// Once [`STATS_EVERY`] has passed since `since`: the finished window and its length, and
+    /// the next one starts. No log, no allocation: a realtime callback calls this and hands the
+    /// window to a thread that may log.
+    pub fn take_window(&mut self, since: &mut Instant) -> Option<(CaptureStats, Duration)> {
+        let elapsed = since.elapsed();
+        if elapsed < STATS_EVERY {
+            return None;
+        }
+        *since = Instant::now();
+        Some((std::mem::take(self), elapsed))
+    }
+
+    /// One finished window as a log line, with a warning when chunks were dropped. `pauses`
+    /// stays zero on a backend that never pauses.
+    pub fn log_window(&self, elapsed: Duration, rate_hz: u32, device: Option<&str>) {
+        let (peak_db, rms_db, delivered_pct) = self.summary(elapsed, rate_hz);
         let device = device.map(tracing::field::display);
         if self.dropped_chunks > 0 {
             tracing::warn!(
                 device,
                 dropped_chunks = self.dropped_chunks,
-                "the audio encode thread could not keep up — captured audio was DROPPED; the \
-                 stream will click and everything after it shifts"
+                "the audio encode thread fell behind — captured audio was dropped, so the \
+                 stream clicks"
             );
         }
         tracing::info!(
@@ -257,8 +273,6 @@ impl CaptureStats {
             dropped_chunks = self.dropped_chunks,
             "desktop audio capture"
         );
-        *self = CaptureStats::default();
-        *since = Instant::now();
     }
 
     /// `(peak dBFS, rms dBFS, delivered %)`. Silence is -120 dB, not -inf, so the log stays parseable.
@@ -374,8 +388,6 @@ pub enum Infill {
     Quiet,
 }
 
-/// Whether, and for how long, the wire covers a capture hole with silence.
-///
 /// How long a capture-chunk size is remembered. A graph delivers its buffer every cycle, so
 /// that size stays; one merged wake after a capture stall ages out instead of raising a
 /// threshold for the rest of the session.
@@ -418,7 +430,7 @@ pub struct InfillPolicy {
     /// written in 5 ms units would cover a fifth as long and spend the budget five times as fast.
     frame: Duration,
     /// Silence already sent for the open hole, in wall-clock time, not frames. A frame count
-    /// made the same 500 ms budget a different amount of real time on every lossless rung.
+    /// would make the same 500 ms budget a different amount of real time on every lossless rung.
     filled: Duration,
     broke: bool,
     /// Largest recent capture chunk; see [`Self::after`]. Zero until the caller reports one.
@@ -733,7 +745,7 @@ mod tests {
     }
 
     /// A graph's buffer arrives every cycle and stays remembered; one merged capture wake after
-    /// a stall ages out, where a session-long max kept the bonus drain off for good.
+    /// a stall ages out instead of holding the max for the rest of the session.
     #[test]
     fn a_one_off_chunk_ages_out_of_the_recent_max() {
         let t0 = Instant::now();

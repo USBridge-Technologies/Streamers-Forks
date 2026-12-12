@@ -11,7 +11,7 @@ const CLIENT_BIN = /^\/[A-Za-z0-9._/+@-]+$/;
 
 const MAX_LEN = 128;
 
-/** A host ref, preset, game or profile id. A leading `-` would read as a flag to the wrapper. */
+/** A host ref, preset, game or profile id. A leading `-` would read as a flag to the CLI. */
 export function isSafeLaunchId(id: string): boolean {
   return id.length <= MAX_LEN && !id.startsWith("-") && ID_TOKEN.test(id);
 }
@@ -88,4 +88,13 @@ export function launchOptions(
   // KEY=value ... %command% args — %command% expands to the shortcut exe (/bin/sh); the wrapper
   // script rides behind it as an argument and reads PF_* from the environment.
   return `${env.join(" ")} %command% "${runner}"`;
+}
+
+/** The launch options of a title synced from this device's library. No library id rides them:
+ *  `play` asks the host by Steam's SteamGameId. */
+export function localLaunchOptions(runner: string, hostBin: string): string {
+  if (!isSafeClientBin(hostBin)) {
+    throw new Error(`host path can't ride the launch options: ${hostBin}`);
+  }
+  return `PF_LOCAL=1 PF_HOST_BIN=${hostBin} %command% "${runner}"`;
 }

@@ -3,10 +3,15 @@
 
 use super::{Shell, Takeover, ToastKind};
 use crate::anim::Spring;
-use crate::model::{ConsoleCmd, HostRow, ProfilesAnswer};
+use crate::model::{ConsoleCmd, HostRow, ProfilesAnswer, SeatWake};
 use crate::screens::{ConnectIntent, Nav, ProfileAsk, Screen, Seated};
+use pf_client_core::connect::{ConnectAttempt, ConnectOutcome, ExitRoute, HostTarget};
 use pf_client_core::console::OverlayAction;
-use pf_client_core::profiles::{seat_gate, ListedProfile, ProfilePick, SeatGate, UnlockNeed};
+use pf_client_core::library::LocalLaunch;
+use pf_client_core::profiles::{
+    self, seat_gate, Ask, ListedProfile, ProfilePick, Relisted, SeatGate, UnlockNeed,
+};
+use pf_client_core::trust::KnownHost;
 use pf_client_core::unlock::{self, Gate, Pending};
 use punktfunk_core::quic::v2::msg::ProfileUnlock;
 use skia_safe::Rect;
@@ -18,25 +23,32 @@ pub(super) enum Connect {
     Idle,
     /// Waiting on the box's profile list; `card` is the connect card a slow list puts up.
     Asking {
-        ask: Asking,
+        ask: Box<Asking>,
         card: Option<Connecting>,
     },
     SeatWait(SeatWait),
     /// Dialed, until the stream or a failure.
     Connecting(Connecting),
-    /// Dialed for a title: the hold stays up over the stream until the game is.
+    /// Dialed for a title: the hold stays up over the stream until the game is. On this
+    /// device's own host nothing dials: the host's answer stands in for the dial.
     Launching(Launching),
+    /// A launch on this device whose hold Back took down: still asked after, with nothing on
+    /// screen, until the title is up, refused or gone.
+    Watching(Launching),
+    /// A title this device's own host started is up.
+    PlayingHere(PlayingHere),
 }
 
 impl Connect {
     /// The takeover this phase raises.
     pub(super) fn takeover(&self) -> Option<Takeover> {
         match self {
-            Connect::Idle => None,
+            Connect::Idle | Connect::Watching(_) => None,
             Connect::Asking { .. } => Some(Takeover::Asking),
             Connect::SeatWait(_) => Some(Takeover::SeatWait),
             Connect::Connecting(_) => Some(Takeover::Connecting),
             Connect::Launching(_) => Some(Takeover::Launching),
+            Connect::PlayingHere(_) => Some(Takeover::PlayingHere),
         }
     }
 
@@ -107,20 +119,55 @@ impl Connect {
             _ => None,
         }
     }
+
+    pub(super) fn playing_here(&self) -> Option<&PlayingHere> {
+        match self {
+            Connect::PlayingHere(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub(super) fn playing_here_mut(&mut self) -> Option<&mut PlayingHere> {
+        match self {
+            Connect::PlayingHere(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The launch on this device not yet up: its hold, or the watch Back left.
+    fn here(&self) -> Option<&Launching> {
+        match self {
+            Connect::Launching(l) | Connect::Watching(l) if l.local => Some(l),
+            _ => None,
+        }
+    }
+
+    fn here_mut(&mut self) -> Option<&mut Launching> {
+        match self {
+            Connect::Launching(l) | Connect::Watching(l) if l.local => Some(l),
+            _ => None,
+        }
+    }
+
+    /// The hold that asks the host after its title: up, watched, or behind a title playing here.
+    fn polling(&mut self) -> Option<&mut Launching> {
+        match self {
+            Connect::Launching(l)
+            | Connect::Watching(l)
+            | Connect::PlayingHere(PlayingHere { hold: l, .. }) => Some(l),
+            _ => None,
+        }
+    }
 }
 
-/// How far a connect is from asking its profiles a second time, after the box answered
-/// `profile-unknown`. A connect asks again at most once.
-#[derive(Default)]
-pub(super) enum Reask {
-    #[default]
-    None,
-    /// Dialed, and might still come back `profile-unknown`: the connect as it would ask again.
-    Armed(ConnectIntent),
-    /// [`Shell::profile_gone`] came: the failure that follows asks again instead of toasting.
-    Due(ConnectIntent),
-    /// The ask in flight is the second one.
-    Asking,
+/// The last dial the shell raised, which its end is read against.
+pub(super) struct Dialed {
+    /// The dial again: its profile named, its checks behind it.
+    intent: ConnectIntent,
+    /// What core's `exit_route` reads: the profile named, the retry, the unlock carried.
+    attempt: ConnectAttempt,
+    /// The dial streamed: an unknown profile after that is a toast.
+    streamed: bool,
 }
 
 /// A connect waiting on its box's profile list (§10.1) before it dials.
@@ -128,6 +175,9 @@ pub(super) struct Asking {
     pub(super) intent: ConnectIntent,
     pub(super) ask: ProfileAsk,
     pub(super) since: f64,
+    /// The ask reads the list again for the profile the host just refused as unknown; this
+    /// is the refusal's line, said when the list can't settle it.
+    pub(super) relist: Option<String>,
 }
 
 /// Seconds a connect waits for the profile list before it dials with the remembered pick.
@@ -159,27 +209,20 @@ pub(super) struct Connecting {
     /// The host's name; `None` for a redial no connect raised, which the card words without it.
     pub(super) title: Option<String>,
     pub(super) appear: f64,
-    /// Host is parked pending operator approval. Takeover title is
-    /// "Waiting for approval", not "Connecting".
-    pub(super) request_access: bool,
+    /// The host is asking its operator about this device, and the connect waits on that
+    /// answer: the card says "Waiting for approval", not "Connecting".
+    pub(super) approval: bool,
     /// The host holds a dial that carries an unlock while the profile's desktop starts: this
     /// progress line instead of the approval wait.
     pub(super) starting: Option<String>,
-}
-
-/// The last dial that named a profile: what a `ProfileLocked` close prompts for.
-pub(super) struct LockedDial {
-    /// The dial again: its profile named, its checks behind it.
-    intent: ConnectIntent,
-    need: UnlockNeed,
-    /// It carried an unlock and has not streamed: a `Pending` is the desktop starting.
-    sent: bool,
-    /// [`Shell::profile_locked`] came: the failure that follows prompts.
-    refused: bool,
+    /// The title this card dials for while its shelf does not list it, and the catalog
+    /// generation last read: once listed, the title's hold takes the card's place.
+    pub(super) unlisted: Option<(LaunchHost, u64)>,
 }
 
 /// Where the launch hold asks after its title: the shelf's host, on the
 /// management lane the shelf already reads `/status` from.
+#[derive(Clone)]
 pub(super) struct LaunchHost {
     pub(super) id: String,
     pub(super) addr: String,
@@ -191,8 +234,8 @@ pub(super) struct LaunchHost {
 /// holds — through the dial, then over the stream — until the game is up.
 ///
 /// Every launch begins with the launcher's own window (Steam booting, a
-/// desktop) — the first thing a player used to see of a game. The host tells
-/// `launching` from `running` per lease (`punktfunk-host::gamelease`), and a
+/// desktop) — the first thing a player would otherwise see of a game. The host tells
+/// `launching` from `running` per lease (`punktfunk-host`'s `game::gamelease`), and a
 /// paired client may read it, so the hold polls that until it changes.
 ///
 /// Raised at the press rather than at the first frame, because the shelf is
@@ -212,6 +255,9 @@ pub(super) struct Launching {
     pub(super) genres: String,
     /// Backdrop and copy fade, 0 → 1.
     pub(super) appear: f64,
+    /// How far a takeover's field was up when the hold began. The hold's field starts there:
+    /// the shelf never shows between a connect card and the hold.
+    pub(super) ground: f64,
     /// The cover's flight out of its tile, 0 (tile) → 1 (settled).
     pub(super) flight: Spring,
     /// The tile it leaves, in the shell's layout space. Empty = no tile to
@@ -234,6 +280,47 @@ pub(super) struct Launching {
     /// Why the hold gave up, once it has. Latched: the hold holds the screen and says this
     /// instead of sliding away onto a desktop nobody asked for.
     pub(super) failed: Option<String>,
+    /// The title starts on this device's own host: no stream lies under the hold, and
+    /// `connected` is the host's answer to [`ConsoleCmd::LaunchLocal`].
+    pub(super) local: bool,
+    /// When the host first listed nothing for the title on this device; `None` while it
+    /// lists it. A failed `/status` read lists nothing too, so one alone ends nothing.
+    pub(super) gone_since: Option<f64>,
+    /// The host has listed the title on this device at least once. A title Steam starts has
+    /// no row until Steam hands it over, so an empty list before that is still a start.
+    pub(super) seen: bool,
+}
+
+impl Launching {
+    /// Whether the host has listed nothing for the title for [`LOCAL_GONE`] since it last
+    /// did, or for [`LAUNCH_NO_LEASE`] when it never has; a listing starts the count again.
+    fn gone(&mut self, t: f64, listed: bool) -> bool {
+        self.seen |= listed;
+        self.gone_since = if listed {
+            None
+        } else {
+            self.gone_since.or(Some(t))
+        };
+        let wait = if self.seen {
+            LOCAL_GONE
+        } else {
+            LAUNCH_NO_LEASE
+        };
+        self.gone_since.is_some_and(|since| t - since >= wait)
+    }
+}
+
+/// A title this device's own host started is up. The console draws nothing and holds no pad
+/// until the title ends, or until focus comes back after leaving: then `card` offers End
+/// game, and the next focus loss lets go again. Focus alone decides nothing; under gamescope
+/// it never moves.
+pub(super) struct PlayingHere {
+    /// The hold it came from: the host and title it keeps asking after.
+    pub(super) hold: Launching,
+    /// Focus left the console while the title ran.
+    pub(super) left: bool,
+    /// Focus came back after leaving: the card is up and the pads are the console's.
+    pub(super) card: bool,
 }
 
 /// Why the hold is giving up, in one sentence, or `None` while it should keep waiting.
@@ -259,86 +346,127 @@ pub(super) fn launch_gave_up(title: &str, state: Option<&str>, elapsed: f64) -> 
 pub(super) const LAUNCH_POLL: f64 = 1.0;
 pub(super) const LAUNCH_POLL_STALL: f64 = 5.0;
 /// The host lists nothing for the title: the launch did not resolve
-/// (no recipe, launcher missing). The host logs it and streams on; so do we.
+/// (no recipe, launcher missing). The hold says so and waits for the player's press.
 /// Three [`LAUNCH_POLL_STALL`] retries, so a lost answer or two cannot end the hold.
 pub(super) const LAUNCH_NO_LEASE: f64 = 15.0;
 /// A game still `launching`, or `running` without its window, this long is one
 /// the player wants to see for themselves — a cold Steam boot with shader work
-/// runs to minutes, and the host waits five for it.
+/// runs to minutes, and the host waits `START_GRACE` (`game::gamelease`) for it.
 pub(super) const LAUNCH_HOLD_MAX: f64 = 120.0;
+/// A title on this device the host lists no more for this long is gone: three polls at
+/// [`LAUNCH_POLL`], so one late answer does not end it.
+pub(super) const LOCAL_GONE: f64 = 3.0;
 
 impl Shell {
     /// The connect card for `title`, over an ask still waiting; `None` takes the card down.
+    /// It starts as far up as the takeover it follows.
     pub(crate) fn set_connecting(&mut self, title: Option<String>) {
         match title {
             Some(title) => {
                 self.last_connect_title = Some(title.clone());
                 self.connect.show_card(Connecting {
                     title: Some(title),
-                    appear: 0.0,
-                    request_access: false,
+                    appear: self.field_up,
+                    approval: false,
                     starting: None,
+                    unlisted: None,
                 })
             }
             None => self.connect.drop_card(),
         }
     }
 
-    /// A due re-ask connects again; a second ask in flight stays the second. A `ProfileLocked`
-    /// close reopens the password prompt with the host's sentence, and never dials by itself.
-    pub(crate) fn session_failed(&mut self, msg: &str) {
+    /// The session is gone: the dial's takeovers go, and its end goes where core's
+    /// `exit_route` sends it for the last dial. An end that is no failure refreshes the shelf
+    /// and says the host's reason. A failure says "Couldn't connect" with its sentence, unless
+    /// the route reads the profiles again or reopens the unlock prompt. The card's pick goes
+    /// only when the route says so.
+    pub(crate) fn session_ended(&mut self, outcome: ConnectOutcome) {
         self.connect.end_dial();
         self.in_stream = false;
-        match std::mem::take(&mut self.reask) {
-            Reask::Due(intent) => {
-                self.reask = Reask::Asking;
-                return self.start_connect(intent);
-            }
-            Reask::Asking => self.reask = Reask::Asking,
-            Reask::None | Reask::Armed(_) => {}
-        }
-        if let Some(d) = self.locked.take().filter(|d| d.refused) {
-            let error = unlock::refusal_line(msg);
-            if let Gate::Prompt { error } = unlock::after_refusal(d.need, None, d.sent, error) {
-                return self.prompt_unlock(d.intent, error);
-            }
-        }
-        self.show_toast_kind(pf_l10n::client::dial_connect_failed(msg), ToastKind::Error);
-    }
-
-    /// The box no longer has the profile the last connect named: forget the card's pick and
-    /// ask its list once more. A second miss fails as any other refusal does.
-    pub(crate) fn profile_gone(&mut self) {
-        if !matches!(self.reask, Reask::Armed(_)) {
-            return;
-        }
-        let Reask::Armed(intent) = std::mem::take(&mut self.reask) else {
-            return;
+        let (intent, mut attempt, streamed) = match self.dialed.take() {
+            Some(d) => (Some(d.intent), d.attempt, d.streamed),
+            None => (None, ConnectAttempt::default(), false),
         };
-        if let Some(ask) = &intent.ask {
-            self.send_cmd(ConsoleCmd::SetProfile {
-                key: ask.key.clone(),
-                profile: None,
-            });
+        // The console wakes a host before it dials and arms no wake, so no target is read.
+        let route = attempt.on_exit(&HostTarget::default(), &outcome, None);
+        let said = outcome.console_banner(None);
+        if matches!(
+            outcome,
+            ConnectOutcome::Ended(_) | ConnectOutcome::Cancelled
+        ) {
+            return self.session_over(said.as_deref());
         }
-        self.reask = Reask::Due(intent);
+        let line = pf_l10n::client::dial_connect_failed(said.unwrap_or_default());
+        match (route, intent) {
+            (ExitRoute::RedialProfile { .. }, Some(intent)) if !streamed => {
+                if let Some(ask) = self.ask_of(&intent) {
+                    let intent = ConnectIntent {
+                        seat: None,
+                        ask: Some(ask),
+                        ..intent
+                    };
+                    return self.ask_again(intent, line);
+                }
+            }
+            (ExitRoute::ForgetProfileThen(_), Some(intent)) => {
+                if let Some(ask) = self.ask_of(&intent) {
+                    self.send_cmd(ConsoleCmd::SetProfile {
+                        key: ask.key,
+                        profile: None,
+                    });
+                }
+            }
+            (ExitRoute::Unlock { error, sent, .. }, Some(intent)) if self.prompts_unlock => {
+                let need = (self.listed_row(&intent)).map_or(UnlockNeed::Password, |p| p.unlock);
+                if let Gate::Prompt { error } = unlock::after_refusal(need, None, sent, error) {
+                    return self.prompt_unlock(intent, error);
+                }
+            }
+            (ExitRoute::Repair(_), intent) => return self.repair(line, intent.as_ref()),
+            _ => {}
+        }
+        self.show_toast_kind(line, ToastKind::Error);
     }
 
-    /// The host closed the last dial with `profile-locked`. A console that prompts reopens the
-    /// password prompt on the failure that follows; one that doesn't toasts it.
-    pub(crate) fn profile_locked(&mut self) {
-        if let Some(d) = &mut self.locked {
-            d.refused = true;
+    /// A dial the host refused under the pin this console holds for it: `line` toasts, and
+    /// the host's card, when the rows list it, opens Pair with the PIN alone. A host the rows
+    /// don't list (a link, a typed address) keeps the toast alone.
+    fn repair(&mut self, line: String, intent: Option<&ConnectIntent>) {
+        self.show_toast_kind(line, ToastKind::Error);
+        let row = intent.and_then(|i| {
+            (self.hosts.iter()).find(|h| !h.fp_hex.is_empty() && h.fp_hex == i.fp_hex)
+        });
+        if let Some(row) = row {
+            use crate::screens::pair::{Offer, PairScreen};
+            let screen = PairScreen::new(row, &self.device.name, Offer::PinOnly);
+            self.apply_nav(Nav::Push(Box::new(Screen::Pair(screen))));
+        }
+    }
+
+    /// The profile check a connect to `intent`'s host makes, as its card stands now. `None`: a
+    /// connect there does not ask.
+    fn ask_of(&self, intent: &ConnectIntent) -> Option<ProfileAsk> {
+        let row = (self.hosts.iter()).find(|h| !h.fp_hex.is_empty() && h.fp_hex == intent.fp_hex);
+        row.and_then(ProfileAsk::of)
+            .filter(|_| self.profiles.asks())
+    }
+
+    /// Read `intent`'s list again for the profile the host refused as unknown, `line` the
+    /// refusal's. The dial that follows is the one retry.
+    fn ask_again(&mut self, intent: ConnectIntent, line: String) {
+        self.start_connect(intent);
+        self.retry = true;
+        if let Connect::Asking { ask, .. } = &mut self.connect {
+            ask.relist = Some(line);
         }
     }
 
     pub(crate) fn session_streaming(&mut self) {
         self.connect.drop_card();
-        if let Some(d) = &mut self.locked {
-            d.sent = false;
-        }
-        if matches!(self.reask, Reask::Armed(_)) {
-            self.reask = Reask::None;
+        if let Some(d) = &mut self.dialed {
+            d.attempt.on_ready();
+            d.streamed = true;
         }
         let t = self.t();
         let reads = self.library.status_gen();
@@ -392,8 +520,14 @@ impl Shell {
             developer: g.developer.clone().unwrap_or_default(),
             genres: g.genres.join(" \u{b7} "),
             appear: 0.0,
+            ground: self.field_up,
             flight: Spring::rest(0.0),
-            from,
+            // Under a field already up no tile is seen for the cover to leave.
+            from: if self.field_up > 0.0 {
+                Rect::default()
+            } else {
+                from
+            },
             connected: false,
             since: t,
             // The first poll goes out on the next frame.
@@ -403,6 +537,9 @@ impl Shell {
             window_wait: false,
             download: None,
             failed: None,
+            local: false,
+            gone_since: None,
+            seen: false,
         })
     }
 
@@ -417,13 +554,29 @@ impl Shell {
     }
 
     /// One frame of the launch hold: the host's own refusal ends it at once; else reveal when
-    /// the host has answered, or when it never will, and keep the poll going meanwhile.
+    /// the host has answered on a row that is not `plane: local`, or when it never will, and
+    /// keep the poll going meanwhile. A launch on this device, held or watched, and a title
+    /// playing here, tick on their own.
     pub(super) fn tick_launch(&mut self) {
         let t = self.t();
         let reads = self.library.status_gen();
         // Taken with no hold up too, so a late one never lands on the next launch.
         let refused = self.console.take_launch_refused();
+        let answer = self.console.take_local_launch();
+        if self.connect.playing_here().is_some() {
+            return self.tick_playing_here(t, reads);
+        }
+        if let Some(l) = self.connect.here() {
+            if l.failed.is_none() {
+                self.tick_local(t, reads, answer);
+            }
+            return;
+        }
         let Some(l) = self.connect.launching() else {
+            // A launch on this device with nothing waiting on it to say why it didn't start.
+            if let Some(why) = answer.and_then(|a| a.refusal()) {
+                self.show_toast_kind(why, ToastKind::Error);
+            }
             return;
         };
         if l.failed.is_some() {
@@ -450,7 +603,7 @@ impl Shell {
             return;
         }
         let state = fresh
-            .then(|| self.library.launch_state(&l.host.id))
+            .then(|| self.library.launch_state(&l.host.id, false))
             .flatten();
         let elapsed = t - l.since;
         let window_wait = matches!(&state, Some((s, true)) if s == "running");
@@ -487,27 +640,167 @@ impl Shell {
         }
     }
 
+    /// One frame of a launch on this device, held or watched, reading the title's
+    /// `plane: local` row. The host's answer stands in for the dial; then `running` or `window`
+    /// lets go of the screen, `exited` or a row gone ([`Launching::gone`]) ends the wait, and
+    /// a refusal or an outcome is said ([`Self::local_failed`]). A live download keeps it
+    /// waiting with no cap.
+    fn tick_local(&mut self, t: f64, reads: u64, answer: Option<LocalLaunch>) {
+        if let Some(answer) = answer {
+            if let Some(why) = answer.refusal() {
+                return self.local_failed(why);
+            }
+            if let Some(l) = self.connect.here_mut() {
+                l.connected = true;
+                l.since = t;
+                l.base_gen = reads;
+                l.last_poll = t - LAUNCH_POLL_STALL;
+            }
+        }
+        let Some(l) = self.connect.here() else {
+            return;
+        };
+        let fresh = reads > l.base_gen;
+        let asked = fresh && l.connected;
+        let id = &l.host.id;
+        let row = asked.then(|| self.library.launch_state(id, true)).flatten();
+        let outcome = asked.then(|| self.library.launch_outcome(id)).flatten();
+        let download = fresh.then(|| self.library.launch_download(id)).flatten();
+        let word = row.as_ref().map(|(s, _)| s.as_str());
+        let window_wait = matches!(&row, Some((s, true)) if s == "running");
+        let live = download.as_ref().is_some_and(|d| d.live());
+        let elapsed = t - l.since;
+        // The host's outcome, else a download that stopped, else a start too slow to wait out.
+        let failed = (outcome.map(|o| o.line(&l.title)))
+            .or_else(|| (download.as_ref()?.stopped(&l.title)).filter(|_| word.is_none()))
+            .or_else(|| {
+                let slow = word.filter(|w| *w == "launching" && !live);
+                slow.and_then(|w| launch_gave_up(&l.title, Some(w), elapsed))
+            });
+        if let Some(why) = failed {
+            return self.local_failed(why);
+        }
+        let listed = word.is_some() || live;
+        let gone = asked && (self.connect.here_mut()).is_some_and(|l| l.gone(t, listed));
+        match word {
+            Some("exited") => return self.back_to_shelf(),
+            None if gone => return self.back_to_shelf(),
+            Some("running") if window_wait && elapsed < LAUNCH_HOLD_MAX => {}
+            Some("launching") | None => {}
+            Some(_) => return self.play_here(),
+        }
+        self.poll_launch(t, reads);
+        if let Some(l) = self.connect.here_mut() {
+            l.window_wait = window_wait;
+            if fresh {
+                l.download = download.filter(|d| d.live());
+            }
+        }
+    }
+
+    /// A launch on this device that did not happen: the hold keeps the screen and says why;
+    /// a watch says it as a toast and ends.
+    fn local_failed(&mut self, why: String) {
+        match &mut self.connect {
+            Connect::Launching(l) => l.failed = Some(why),
+            Connect::Watching(_) => {
+                self.connect = Connect::Idle;
+                self.show_toast_kind(why, ToastKind::Error);
+            }
+            _ => {}
+        }
+    }
+
+    /// The hold or the watch becomes the title playing here: the console lets go.
+    fn play_here(&mut self) {
+        if let Connect::Launching(hold) | Connect::Watching(hold) =
+            std::mem::take(&mut self.connect)
+        {
+            self.connect = Connect::PlayingHere(PlayingHere {
+                hold,
+                left: false,
+                card: false,
+            });
+        }
+    }
+
+    /// The title on this device is gone, or never came: nothing waits on it, and the shelf
+    /// asks the host what it has up now.
+    fn back_to_shelf(&mut self) {
+        let host = match std::mem::take(&mut self.connect) {
+            Connect::Launching(l) | Connect::Watching(l) => l.host,
+            Connect::PlayingHere(p) => p.hold.host,
+            other => return self.connect = other,
+        };
+        self.bus.send(ConsoleCmd::RefreshRunning {
+            addr: host.addr,
+            mgmt: host.mgmt,
+            fp_hex: host.fp_hex,
+        });
+    }
+
+    /// While a title plays here: `exited` on its `plane: local` row, or the row gone for
+    /// [`LOCAL_GONE`], brings the console back on its shelf, saying the outcome when the host
+    /// gave one.
+    fn tick_playing_here(&mut self, t: f64, reads: u64) {
+        let Some(p) = self.connect.playing_here() else {
+            return;
+        };
+        if reads > p.hold.base_gen {
+            let id = &p.hold.host.id;
+            let word = self.library.launch_state(id, true).map(|(s, _)| s);
+            let said = (self.library.launch_outcome(id)).map(|o| o.line(&p.hold.title));
+            let gone =
+                (self.connect.playing_here_mut()).is_some_and(|p| p.hold.gone(t, word.is_some()));
+            if word.as_deref() == Some("exited") || gone {
+                if let Some(said) = said {
+                    self.show_toast_kind(said, ToastKind::Error);
+                }
+                return self.back_to_shelf();
+            }
+        }
+        self.poll_launch(t, reads);
+    }
+
     /// Ask the host again once the last answer landed, or once it is overdue.
     fn poll_launch(&mut self, t: f64, reads: u64) {
-        let Some(l) = self.connect.launching() else {
+        let Some(l) = self.connect.polling() else {
             return;
         };
         let waited = t - l.last_poll;
         if (reads != l.poll_gen && waited >= LAUNCH_POLL) || waited >= LAUNCH_POLL_STALL {
+            l.last_poll = t;
+            l.poll_gen = reads;
             let poll = ConsoleCmd::RefreshRunning {
                 addr: l.host.addr.clone(),
                 mgmt: l.host.mgmt,
                 fp_hex: l.host.fp_hex.clone(),
             };
-            if let Some(l) = self.connect.launching_mut() {
-                l.last_poll = t;
-                l.poll_gen = reads;
-            }
             self.bus.send(poll);
         }
     }
 
-    pub(crate) fn session_ended(&mut self, reason: Option<&str>) {
+    /// A title dialed before its shelf listed it gets its hold once the shelf does, while the
+    /// dial is still out. A launcher tile never does.
+    pub(super) fn hold_once_listed(&mut self) {
+        let read = self.library.generation();
+        let Connect::Connecting(Connecting {
+            unlisted: Some((host, last)),
+            ..
+        }) = &mut self.connect
+        else {
+            return;
+        };
+        if std::mem::replace(last, read) == read {
+            return;
+        }
+        let host = host.clone();
+        if let Some(hold) = self.launch_hold(host, Rect::default()) {
+            self.connect = Connect::Launching(hold);
+        }
+    }
+
+    fn session_over(&mut self, reason: Option<&str>) {
         self.connect.end_dial();
         self.in_stream = false;
         // Stack survives a stream, so nothing else refreshes the running set:
@@ -528,14 +821,15 @@ impl Shell {
     /// The host holds the dial with `Pending`: the card says "Waiting for approval", or, for a
     /// dial that carries an unlock, that the profile's desktop is starting.
     pub(crate) fn session_awaiting_approval(&mut self) {
-        let unlocking =
-            (self.locked.as_ref().filter(|d| d.sent)).map(|d| self.host_name(&d.intent));
+        let starting = (self.dialed.as_ref())
+            .filter(|d| d.attempt.on_pending() == Pending::Starting)
+            .map(|d| unlock::starting_line(&self.host_name(&d.intent)));
         let Some(c) = self.connect.card_mut() else {
             return;
         };
-        match unlock::pending(unlocking.is_some()) {
-            Pending::Starting => c.starting = unlocking.map(|host| unlock::starting_line(&host)),
-            Pending::Approval => c.request_access = true,
+        match starting {
+            Some(line) => c.starting = Some(line),
+            None => c.approval = true,
         }
     }
 
@@ -549,21 +843,36 @@ impl Shell {
         self.in_stream = false;
         self.connect.end_dial();
         self.connect.show_card(Connecting {
-            // `None` only if the shell never raised the connect (`--connect` has no console).
+            // The last connect card's title: `None` before the first, and an older connect's
+            // after a launch that took the hold, which raises no card. `--connect` has no console.
             title: self.last_connect_title.clone(),
             appear: 1.0,
-            request_access: false,
+            approval: false,
             starting: None,
+            unlisted: None,
         });
         self.show_toast(msg.to_string());
     }
 
+    /// A connect no press raised, as a start entry's or a link's: its takeover is whole on
+    /// the next frame, and the screen under it is never seen.
+    pub(crate) fn start_connect_covered(&mut self, intent: ConnectIntent) {
+        self.field_up = 1.0;
+        self.start_connect(intent);
+    }
+
     /// Every connect starts here. One that asks first waits for the box's profile list
-    /// ([`Self::tick_asking`]), under any connect card already up; the rest dial now.
+    /// ([`Self::tick_asking`]), under any connect card already up; the rest dial now. After
+    /// another takeover the ask's card is up at once. An ask starts a connect whose dial is no
+    /// retry, unless [`Self::ask_again`] says so.
     pub(crate) fn start_connect(&mut self, mut intent: ConnectIntent) {
         let Some(ask) = intent.ask.take().filter(|_| self.profiles.asks()) else {
             return self.dial_when_seated(intent);
         };
+        self.retry = false;
+        if self.field_up > 0.0 && self.connect.card().is_none() {
+            self.set_connecting(Some(intent.title.clone()));
+        }
         // An answer left from an earlier ask is not this one's.
         self.console.take_profiles(&intent.fp_hex);
         self.send_cmd(ConsoleCmd::FetchProfiles {
@@ -576,12 +885,19 @@ impl Shell {
             Connect::Connecting(c) | Connect::Asking { card: Some(c), .. } => Some(c),
             _ => None,
         };
-        let ask = Asking { intent, ask, since };
+        let ask = Box::new(Asking {
+            intent,
+            ask,
+            since,
+            relist: None,
+        });
         self.connect = Connect::Asking { ask, card };
     }
 
-    /// The asking connect, once its list lands: §10.1 through `picker_decision`. No answer
-    /// in [`PROFILES_WAIT`], or a failed one, dials with the remembered pick, if any.
+    /// The asking connect, once its list lands or [`PROFILES_WAIT`] passes. A refused pick being
+    /// retried is read against the list first ([`profiles::relist`]). Then who plays is core's
+    /// [`profiles::ask`] over the card's remembered pick: a late or failed list dials as that
+    /// pick, and the picker opens where the list leaves the choice open.
     pub(super) fn tick_asking(&mut self) {
         let t = self.t();
         let Connect::Asking { ask: a, card } = &self.connect else {
@@ -596,82 +912,93 @@ impl Shell {
             }
             return;
         }
-        let Connect::Asking {
-            ask: Asking {
-                mut intent, ask, ..
-            },
-            ..
-        } = std::mem::take(&mut self.connect)
-        else {
+        let Connect::Asking { ask: a, .. } = std::mem::take(&mut self.connect) else {
             return;
         };
+        let Asking {
+            mut intent,
+            ask,
+            relist,
+            ..
+        } = *a;
         if let Some(answer) = &answer {
             self.profiles.learn(&intent.fp_hex, answer);
         }
-        // A first ask may come back `profile-unknown` and ask again; the second may not.
-        self.reask = match self.reask {
-            Reask::Asking => Reask::None,
-            _ => Reask::Armed(ConnectIntent {
-                profile: None,
-                seat: None,
-                ask: Some(ProfileAsk {
-                    saved: None,
-                    ..ask.clone()
+        let fetched = match answer {
+            Some(ProfilesAnswer::Listed(l)) => Some(Some(l)),
+            Some(ProfilesAnswer::NoProfiles) => Some(None),
+            Some(ProfilesAnswer::Failed(_)) | None => None,
+        };
+        // Core's reading of a refused pick: dial it once more while listed, forget it once gone.
+        if let Some(line) = relist {
+            let id = intent.profile.take().unwrap_or_default();
+            match profiles::relist(&id, || fetched.clone()) {
+                Relisted::Listed(row) => {
+                    intent.profile = Some(row.id.clone());
+                    intent.seat = Some(Seated {
+                        row: *row,
+                        mgmt: ask.mgmt,
+                    });
+                    return self.dial_when_seated(intent);
+                }
+                Relisted::Gone => self.send_cmd(ConsoleCmd::SetProfile {
+                    key: ask.key.clone(),
+                    profile: None,
                 }),
-                ..intent.clone()
-            }),
-        };
-        let listed = match answer {
-            Some(ProfilesAnswer::Listed(l)) if !l.is_empty() => Some(l),
-            Some(ProfilesAnswer::Listed(_) | ProfilesAnswer::NoProfiles) => None,
-            Some(ProfilesAnswer::Failed(_)) | None => return self.dial(intent, None),
-        };
+                Relisted::Unknown => {
+                    self.retry = false;
+                    return self.show_toast_kind(line, ToastKind::Error);
+                }
+            }
+        }
         // The row as it stands now: a shelf's copy predates a pick made since it opened.
         let saved = self
             .hosts
             .iter()
             .find(|h| h.host_key() == ask.key)
             .map_or_else(|| ask.saved.clone(), |h| h.profile.clone());
-        let remembered = saved.clone().filter(|p| p.remember);
-        let d =
-            pf_client_core::profiles::picker_decision(listed.as_deref(), remembered.as_ref(), None);
-        let seat = d
-            .send
-            .as_deref()
-            .zip(listed.as_deref())
-            .and_then(|(id, l)| l.iter().find(|p| p.id == id))
-            .map(|row| Seated {
-                row: row.clone(),
-                mgmt: ask.mgmt,
-            });
-        if d.picker {
-            // An unremembered pick, else this run's last, leads the circles.
-            let lead = (saved.as_ref().map(|p| p.id.as_str()))
-                .or_else(|| self.profiles.last_pick(&intent.fp_hex))
-                .map(str::to_string);
-            let screen = crate::screens::profiles::ProfilesScreen::before(
-                intent,
-                ProfileAsk { saved, ..ask },
-                listed.unwrap_or_default(),
-                d.gone,
-                lead,
-            );
-            return self.apply_nav(Nav::Push(Box::new(Screen::Profiles(screen))));
+        // Only a remembered pick plays unasked here. An ask exists only for a paired card.
+        let record = KnownHost {
+            paired: true,
+            profile: saved.clone().filter(|p| p.remember),
+            ..KnownHost::default()
+        };
+        match profiles::ask(Some(&record), None, || fetched) {
+            // The picker writes the saved pick once the player picks.
+            (Ask::Pick { listed, gone }, _) => {
+                // An unremembered pick, else this run's last, leads the circles.
+                let lead = (saved.as_ref().map(|p| p.id.as_str()))
+                    .or_else(|| self.profiles.last_pick(&intent.fp_hex))
+                    .map(str::to_string);
+                let screen = crate::screens::profiles::ProfilesScreen::before(
+                    intent,
+                    ProfileAsk { saved, ..ask },
+                    listed,
+                    gone,
+                    lead,
+                );
+                self.apply_nav(Nav::Push(Box::new(Screen::Profiles(screen))));
+            }
+            (Ask::Dial { send, row }, after) => {
+                // The old seat's profile is the host's word for this device: it stays remembered.
+                let keep = after.map(|p| ProfilePick {
+                    remember: true,
+                    ..p
+                });
+                if keep != record.profile {
+                    self.send_cmd(ConsoleCmd::SetProfile {
+                        key: ask.key,
+                        profile: keep,
+                    });
+                }
+                intent.profile = send;
+                intent.seat = row.map(|row| Seated {
+                    row,
+                    mgmt: ask.mgmt,
+                });
+                self.dial_when_seated(intent);
+            }
         }
-        // The old seat's profile is the host's word for this device: it stays remembered.
-        let keep = d.remember.map(|p| ProfilePick {
-            remember: true,
-            ..p
-        });
-        if keep != remembered {
-            self.send_cmd(ConsoleCmd::SetProfile {
-                key: ask.key,
-                profile: keep,
-            });
-        }
-        intent.profile = d.send;
-        intent.seat = seat;
-        self.dial_when_seated(intent);
     }
 
     /// Ask `host` for its profiles on the shell's own account, so its card and its shelf can
@@ -744,6 +1071,7 @@ impl Shell {
             SeatGate::Dial => return self.dial_or_prompt(intent, Some(&row)),
             SeatGate::Refuse(line) => return self.show_toast_kind(line, ToastKind::Error),
             SeatGate::Wake => {
+                self.console.take_seat_wake();
                 self.send_cmd(ConsoleCmd::WakeProfile {
                     addr: intent.addr.clone(),
                     mgmt,
@@ -763,12 +1091,14 @@ impl Shell {
             name: row.display_name,
             detail,
             polled: self.t(),
-            appear: 0.0,
+            appear: self.field_up,
         });
     }
 
     /// While a seat comes up: read the profile list every [`SEAT_POLL`] seconds. `ready` or
-    /// `occupied` dials; `unavailable` says why and stops. A failed read waits for the next.
+    /// `occupied` dials. `unavailable`, a wake that did not start the seat, or a list without
+    /// the profile says why and stops, as core's seat watch does; the card's pick stays. A failed
+    /// read waits for the next.
     pub(super) fn tick_seat_wait(&mut self) {
         if self.connect.seat_wait().is_none() {
             return;
@@ -776,20 +1106,34 @@ impl Shell {
         let Connect::SeatWait(mut w) = std::mem::take(&mut self.connect) else {
             return;
         };
+        let wake = (self.console.take_seat_wake())
+            .filter(|(fp, id, _)| *fp == w.intent.fp_hex && *id == w.id);
+        if let Some((.., wake)) = wake {
+            let line = match wake {
+                SeatWake::Refused => pf_l10n::host::apierr_device_not_allowed_to_wake_seat().into(),
+                SeatWake::Failed(why) => pf_l10n::client::profile_wake_failed(&w.name, why),
+            };
+            return self.show_toast_kind(line, ToastKind::Error);
+        }
         let answer = self.console.take_profiles(&w.intent.fp_hex);
         if let Some(answer) = &answer {
             self.profiles.learn(&w.intent.fp_hex, answer);
         }
-        if let Some(ProfilesAnswer::Listed(listed)) = answer {
-            // A profile the box no longer lists dials as it stands: the host answers for it.
-            let row = listed.iter().find(|p| p.id == w.id);
-            match row.map(seat_gate) {
-                None | Some(SeatGate::Dial) => return self.dial_or_prompt(w.intent, row),
-                Some(SeatGate::Refuse(line)) => {
-                    return self.show_toast_kind(line, ToastKind::Error);
-                }
-                Some(SeatGate::Wait { detail }) => w.detail = detail,
-                Some(SeatGate::Wake) => {}
+        let listed = match answer {
+            Some(ProfilesAnswer::Listed(listed)) => Some(listed),
+            Some(ProfilesAnswer::NoProfiles) => Some(Vec::new()),
+            Some(ProfilesAnswer::Failed(_)) | None => None,
+        };
+        if let Some(listed) = listed {
+            let Some(row) = listed.iter().find(|p| p.id == w.id) else {
+                let line = pf_l10n::client::profile_gone(&w.name);
+                return self.show_toast_kind(line, ToastKind::Error);
+            };
+            match seat_gate(row) {
+                SeatGate::Dial => return self.dial_or_prompt(w.intent, Some(row)),
+                SeatGate::Refuse(line) => return self.show_toast_kind(line, ToastKind::Error),
+                SeatGate::Wait { detail } => w.detail = detail,
+                SeatGate::Wake => {}
             }
         }
         let now = self.t();
@@ -847,47 +1191,34 @@ impl Shell {
     }
 
     /// The `Launch`, with `unlock` held for the host to take. Only the first dial carries one.
-    /// A dial that names a profile is kept for the prompt a `ProfileLocked` close reopens.
+    /// The dial is kept as [`Dialed`], which its end is read against. This device's own host
+    /// is never dialed: its title starts there ([`Self::launch_here`]).
     pub(super) fn dial(&mut self, intent: ConnectIntent, unlock: Option<ProfileUnlock>) {
+        if intent.local {
+            return self.launch_here(intent);
+        }
         if let Some(id) = &intent.profile {
             self.profiles.note_pick(&intent.fp_hex, id);
         }
-        self.locked = (self.prompts_unlock && intent.profile.is_some()).then(|| LockedDial {
-            need: (self.listed_row(&intent)).map_or(UnlockNeed::Password, |p| p.unlock),
+        let mut attempt = ConnectAttempt::default();
+        let (profile, retry) = (intent.profile.as_deref(), std::mem::take(&mut self.retry));
+        attempt.dial(false, profile, retry, unlock.is_some());
+        self.dialed = Some(Dialed {
             intent: intent.clone(),
-            sent: unlock.is_some(),
-            refused: false,
+            attempt,
+            streamed: false,
         });
         if self.prompts_unlock {
             self.console.put_unlock(unlock);
         }
-        // A game launch comes off a shelf, which knows both the host's management
-        // port and where it just drew the tile. A picker or a prompt on top is leaving: its
-        // shelf is under it.
-        let shelf = self
-            .stack
-            .iter()
-            .rev()
-            .find(|s| !matches!(s, Screen::Profiles(_) | Screen::Unlock(_)))
-            .and_then(Screen::shelf);
-        let launch = match (&intent.launch, shelf) {
-            (Some(id), Some(lib)) => Some((
-                LaunchHost {
-                    id: id.clone(),
-                    addr: intent.addr.clone(),
-                    mgmt: lib.host_mgmt_port(),
-                    fp_hex: intent.fp_hex.clone(),
-                },
-                lib.tile_rect(id),
-            )),
-            _ => None,
-        };
-        match launch.and_then(|(host, from)| self.launch_hold(host, from)) {
+        let at = self.launch_from(&intent);
+        match (at.clone()).and_then(|(host, from)| self.launch_hold(host, from)) {
             Some(hold) => self.connect = Connect::Launching(hold),
             None => {
                 self.set_connecting(Some(intent.title.clone()));
+                let read = self.library.generation();
                 if let Some(c) = self.connect.card_mut() {
-                    c.request_access = intent.request_access;
+                    c.unlisted = at.map(|(host, _)| (host, read));
                 }
             }
         }
@@ -897,10 +1228,61 @@ impl Shell {
             fp_hex: intent.fp_hex,
             launch: intent.launch,
             title: intent.title,
-            request_access: intent.request_access,
             preset: intent.preset,
             profile: intent.profile,
         });
+    }
+
+    /// Where a title launched off a shelf is asked after, and the tile its cover leaves: the
+    /// shelf knows the host's management port and where it drew the tile. A picker or a
+    /// prompt on top is leaving: its shelf is under it.
+    fn launch_from(&self, intent: &ConnectIntent) -> Option<(LaunchHost, Rect)> {
+        let id = intent.launch.as_ref()?;
+        let lib = (self.stack.iter().rev())
+            .find(|s| !matches!(s, Screen::Profiles(_) | Screen::Unlock(_)))
+            .and_then(Screen::shelf)?;
+        let host = LaunchHost {
+            id: id.clone(),
+            addr: intent.addr.clone(),
+            mgmt: lib.host_mgmt_port(),
+            fp_hex: intent.fp_hex.clone(),
+        };
+        Some((host, lib.tile_rect(id)))
+    }
+
+    /// Ask this device's own host to start `intent`'s title, under the hold. Nothing dials. A
+    /// title off no shelf holds from where it stands; one with no title has nothing to start.
+    /// The launch replaces any watch left by an earlier one.
+    fn launch_here(&mut self, intent: ConnectIntent) {
+        let Some(app_id) = intent.launch.clone() else {
+            let line = pf_l10n::client::error_local_nothing_to_stream();
+            return self.show_toast_kind(line.into(), ToastKind::Error);
+        };
+        let (host, from) = self.launch_from(&intent).unwrap_or_else(|| {
+            let row = (self.hosts.iter()).find(|h| h.fp_hex == intent.fp_hex);
+            let host = LaunchHost {
+                id: app_id.clone(),
+                addr: intent.addr.clone(),
+                mgmt: row.map_or(pf_client_core::library::DEFAULT_MGMT_PORT, |h| h.mgmt_port),
+                fp_hex: intent.fp_hex.clone(),
+            };
+            (host, Rect::default())
+        });
+        // An answer left from an earlier launch is not this one's.
+        self.console.take_local_launch();
+        self.bus.send(ConsoleCmd::LaunchLocal {
+            mgmt: host.mgmt,
+            port: intent.port,
+            fp_hex: intent.fp_hex,
+            app_id,
+        });
+        self.connect = match self.launch_hold(host, from) {
+            Some(hold) => Connect::Launching(Launching {
+                local: true,
+                ..hold
+            }),
+            None => Connect::Idle,
+        };
     }
 }
 
@@ -910,7 +1292,7 @@ mod tests {
 
     fn asking(card: Option<Connecting>) -> Connect {
         let host = HostRow::default();
-        let ask = Asking {
+        let ask = Box::new(Asking {
             intent: ConnectIntent::to_host(&host, None),
             ask: ProfileAsk {
                 key: String::new(),
@@ -919,7 +1301,8 @@ mod tests {
                 saved: None,
             },
             since: 0.0,
-        };
+            relist: None,
+        });
         Connect::Asking { ask, card }
     }
 
@@ -930,8 +1313,9 @@ mod tests {
         let card = |title: &str| Connecting {
             title: Some(title.into()),
             appear: 0.0,
-            request_access: false,
+            approval: false,
             starting: None,
+            unlisted: None,
         };
         let mut c = asking(None);
         assert_eq!(c.takeover(), Some(Takeover::Asking));

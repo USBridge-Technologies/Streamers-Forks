@@ -1,6 +1,6 @@
 //! Host config-dir and owner-private file helpers.
 //!
-//! Leaf crate so `pf-media`, `pf-vdisplay`, and the orchestrator share these
+//! Leaf crate so `pf-vdisplay`, `pf-capture`, and the orchestrator share these
 //! without depending on `gamestream`. Std + `tracing`; on Windows, `pf-paths-win` for ACLs.
 //!
 //! [`config_dir`] is XDG / `%ProgramData%`, overridable with `PUNKTFUNK_CONFIG_DIR`.
@@ -65,9 +65,6 @@ pub fn seat_record(id: &str) -> PathBuf {
     seats_dir().join(format!("{id}.json"))
 }
 
-/// `$XDG_DATA_HOME/punktfunk`, else `~/.local/share/punktfunk`. Separate from
-/// [`config_dir`]: it holds installs (a seat's Steam, managed emulators), and the plugin
-/// runner shares nothing under the config dir.
 /// Whether this process's binary is no longer the file at its path: a package update swaps the
 /// inode, a sysext refresh swaps the mount, a deleted path is gone. NixOS never touches a store
 /// path, so there the system profile naming another build counts. Only a restart runs the new.
@@ -98,6 +95,9 @@ fn replaced_on_disk(path: &std::path::Path, running: &std::fs::Metadata) -> bool
         .is_ok_and(|now| (now.dev(), now.ino()) == (running.dev(), running.ino()))
 }
 
+/// `$XDG_DATA_HOME/punktfunk`, else `~/.local/share/punktfunk`. Separate from
+/// [`config_dir`]: it holds installs (a seat's Steam, managed emulators), and the plugin
+/// runner shares nothing under the config dir.
 #[cfg(not(target_os = "windows"))]
 pub fn data_dir() -> PathBuf {
     xdg_home("XDG_DATA_HOME", ".local/share").join("punktfunk")
@@ -195,7 +195,7 @@ pub mod env_file {
 
 /// The mode [`create_private_dir`] gives `dir`: 0700, except the door's box directory
 /// (`config`), which every seat user walks to its own entry below it. Its files are 0600 and
-/// its subdirectories 0700, so execute-only shows names and no more.
+/// its subdirectories 0700, so execute-only reaches an entry by name and lists none.
 #[cfg(unix)]
 fn private_dir_mode(door: bool, dir: &std::path::Path, config: &std::path::Path) -> u32 {
     if door && dir == config {
@@ -228,11 +228,6 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // USBridge: a dir in the user's own profile stays theirs ([`is_under_program_data`]).
-        if !is_under_program_data(dir) {
-            std::fs::create_dir_all(dir)?;
-            return reject_reparse_point(dir);
-        }
         harden_dir(dir)
     }
     #[cfg(not(any(unix, windows)))]
@@ -489,6 +484,16 @@ fn system_root() -> String {
 /// Windows PowerShell under System32, for [`system32`].
 pub const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
 
+/// A path on a local drive letter: `X:\` or `X:/`. UNC, device, verbatim and relative paths
+/// are not, so SYSTEM never opens one: opening a remote path authenticates this machine's
+/// account to whoever serves it. The rule reads only the text: a link on a local disk that leads
+/// to a share is still followed. Ungated: string work only.
+pub fn on_local_disk(path: &std::path::Path) -> bool {
+    let lossy = path.to_string_lossy();
+    let b = lossy.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
 /// Run `command` to its end, or kill it after `limit` and fail with `TimedOut`. Stdout and
 /// stderr come back when the caller piped them. A system tool can hang, and
 /// `Command::output` waits on it forever.
@@ -596,30 +601,6 @@ pub fn remove_device(instance_id: &str) -> std::io::Result<()> {
     )))
 }
 
-/// USBridge: whether `dir` is in `%ProgramData%`, the dir a SYSTEM service shares with the
-/// user, which is what [`harden_dir`] locks to SYSTEM/Administrators.
-///
-/// A launcher may instead hand the host a dir in the user's own profile with
-/// `PUNKTFUNK_CONFIG_DIR` (the USBridge agent uses `%APPDATA%\usbridge-agent\punktfunk`) and
-/// run it unelevated. That dir is already private to the user through its inherited ACL.
-/// Re-ACLing it to SYSTEM/Administrators locked the user, and so the host itself, out of it:
-/// the next write (`native-key.pem`) failed with "Access is denied" and the host exited.
-/// Unknown `%ProgramData%` keeps the hardening.
-#[cfg(windows)]
-fn is_under_program_data(dir: &std::path::Path) -> bool {
-    let Some(program_data) = std::env::var_os("ProgramData").filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let norm = |p: &std::path::Path| {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>()
-    };
-    let base = norm(std::path::Path::new(&program_data));
-    let dir = norm(dir);
-    dir.len() >= base.len() && dir[..base.len()] == base[..]
-}
-
 /// Unix: create and re-chmod 0600 so it is never group/world-readable.
 /// Windows: `OpenOptions` cannot pass `SECURITY_ATTRIBUTES` and this crate
 /// forbids `unsafe`, so the file is created empty, `icacls`'d, then written.
@@ -718,6 +699,9 @@ enum Temp<'a> {
     UsersReadable(Option<&'a str>),
 }
 
+/// The temp is always a new file: whatever holds its name, a link included, is unlinked
+/// first, and the open refuses an entry that reappears, so a write never lands through a
+/// planted link. The parent is trusted: it must be a folder only this account can write.
 /// The temp is removed on every error. A crash between write and rename leaves it behind:
 /// nothing reaps `*.tmp`, since another writer may own an in-flight one.
 fn replace(path: &std::path::Path, contents: &[u8], mode: Temp) -> std::io::Result<()> {
@@ -731,7 +715,14 @@ fn replace(path: &std::path::Path, contents: &[u8], mode: Temp) -> std::io::Resu
     let tmp = TmpFile(Some(unique_tmp_path(path)));
     if mode == Temp::Plain {
         use std::io::Write;
-        let mut f = std::fs::File::create(tmp.path())?;
+        match std::fs::remove_file(tmp.path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp.path())?;
         f.write_all(contents)?;
         f.sync_all()?;
     } else {
@@ -837,6 +828,30 @@ fn restrict_to_system_admins(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_drive_letter_path_is_on_local_disk() {
+        use super::on_local_disk;
+        use std::path::Path;
+        for local in [r"C:\Program Files\Playnite", "d:/Games", r"C:\"] {
+            assert!(on_local_disk(Path::new(local)), "{local}");
+        }
+        for elsewhere in [
+            r"\\server\share\Playnite",
+            "//server/share",
+            r"\/server\share",
+            r"\\server@80\x",
+            r"\\?\UNC\server\share",
+            r"\\?\C:\Games",
+            r"\\.\pipe\x",
+            r"\??\UNC\server\share",
+            "C:Games",
+            r"Games\Playnite",
+            "",
+        ] {
+            assert!(!on_local_disk(Path::new(elsewhere)), "{elsewhere}");
+        }
+    }
+
     /// A package manager renames a new file over the path; the kernel suffixes a
     /// deleted exe's link with ` (deleted)`. Both must read as replaced.
     #[cfg(unix)]
@@ -879,22 +894,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn only_program_data_dirs_get_the_service_dacl() {
-        let pd = std::env::var("ProgramData").expect("ProgramData is set on Windows");
-        assert!(is_under_program_data(&PathBuf::from(&pd).join("punktfunk")));
-        assert!(is_under_program_data(
-            &PathBuf::from(pd.to_uppercase()).join("punktfunk")
-        ));
-        let appdata = std::env::var("APPDATA").expect("APPDATA is set on Windows");
-        assert!(!is_under_program_data(
-            &PathBuf::from(appdata)
-                .join("usbridge-agent")
-                .join("punktfunk")
-        ));
-    }
 
     #[test]
     fn env_file_reads_host_env_as_the_service_does() {
@@ -1342,6 +1341,28 @@ mod tests {
         assert!(replace_secret_file(&blocked, b"x").is_err());
         assert_eq!(names(&dir), ["blocked.json", "store.json"]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_replace_never_writes_through_a_planted_temp() {
+        let dir = std::env::temp_dir().join(format!("pf-paths-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        // Every temp name this binary reaches; the counter stays far below 256 here.
+        for n in 0..256 {
+            let tmp = format!("store.json.{}.{n}.tmp", std::process::id());
+            std::os::unix::fs::symlink(&victim, dir.join(tmp)).unwrap();
+        }
+        let store = dir.join("store.json");
+        replace_file(&store, b"x").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&store).unwrap(), b"x");
+        let planted = names(&dir).iter().filter(|n| n.ends_with(".tmp")).count();
+        assert_eq!(planted, 255, "the write took one planted name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

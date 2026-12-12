@@ -34,6 +34,7 @@ struct LaunchHoldView: View {
     var artOverride: (any LibraryArtSource)?
     let onShow: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loader: (any LibraryArtSource)?
     /// The cover has left its tile (spring), and the backdrop has closed over the shelf (fade).
     @State private var landed = false
@@ -61,18 +62,19 @@ struct LaunchHoldView: View {
     }
 
     /// The cover's flight: a spring, so it arrives with a little weight rather than easing to
-    /// a stop, and loose enough that the turn is readable on the way.
-    private let flight = Animation.spring(response: 0.75, dampingFraction: 0.72)
+    /// a stop, and loose enough that the turn is readable on the way. Reduce Motion swaps it
+    /// for a fade in place.
+    private var flight: Animation {
+        reduceMotion ? .easeOut(duration: 0.3) : .spring(response: 0.75, dampingFraction: 0.72)
+    }
 
     var body: some View {
         GeometryReader { geo in
             let layout = Layout(size: geo.size)
-            let from = startRect(layout.cover, geo)
-            // The pair is laid out, not positioned. Every attempt to place the card by offset
-            // or `position` was undone by the turn: a geometry effect re-anchors what it
-            // transforms to its parent's origin, so anything carrying one lands in the corner.
-            // A real stack cannot be argued with, and the flight rides on top of it as a delta
-            // that is zero once the card is home.
+            // Reduce Motion starts the cover at its own place: no flight and no turn, a fade.
+            let from = reduceMotion ? layout.cover : startRect(layout.cover, geo)
+            // The pair is laid out by the stack; the flight rides on it as a delta that is zero
+            // once the card is home.
             ZStack {
                 backdrop(geo.size)
                     .opacity(landed ? 1 : 0)
@@ -82,17 +84,18 @@ struct LaunchHoldView: View {
                         .frame(width: layout.cover.width, height: layout.cover.height)
                         // Flattened first: the poster inside is a flexible view, and a
                         // projection applied over one resolves its anchor against the whole
-                        // window instead of the card, which is what kept parking it in the
-                        // corner. A compositing group gives the turn a definite thing to turn.
+                        // window instead of the card. A compositing group gives the turn a
+                        // definite thing to turn.
                         .compositingGroup()
                         // One full turn on the way over, around the card's own vertical axis.
                         .rotation3DEffect(
-                            .degrees(landed ? 360 : 0), axis: (x: 0, y: 1, z: 0),
+                            .degrees(landed && !reduceMotion ? 360 : 0), axis: (x: 0, y: 1, z: 0),
                             perspective: 0.45)
                         .scaleEffect(landed ? 1 : from.width / max(layout.cover.width, 1))
                         .offset(
                             x: landed ? 0 : from.midX - layout.cover.midX,
                             y: landed ? 0 : from.midY - layout.cover.midY)
+                        .opacity(reduceMotion && !landed ? 0 : 1)
                         .animation(flight, value: landed)
                     details
                         .frame(width: layout.details.width, alignment: .leading)
@@ -115,11 +118,10 @@ struct LaunchHoldView: View {
             if loader == nil {
                 loader = Self.hostLoader(host)
             }
-            // Armed a frame later, deliberately. This view is INSERTED — by the session's
-            // overlay, and by the preview harness — and a state change made while that
-            // insertion is still being committed rides the same transaction, which SwiftUI
-            // is free to apply without animating. Opacity survived that; the geometry did
-            // not, so the flight came out as a plain fade. One frame's wait separates them.
+            // Armed 40 ms later, deliberately. This view is INSERTED — by the session's
+            // overlay, and by the shot harness — and a state change made while that insertion
+            // is still being committed rides the same transaction, which SwiftUI is free to
+            // apply without animating: opacity survives that, the geometry does not.
             try? await Task.sleep(nanoseconds: 40_000_000)
             landed = true
         }
@@ -264,17 +266,17 @@ struct LaunchHoldView: View {
             if let developer = entry.developer, !developer.isEmpty {
                 Text(developer)
                     .font(.geist(14, .regular, relativeTo: .subheadline))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.white.opacity(0.6))
                     .padding(.top, 4)
             }
             if let genres = entry.genres, !genres.isEmpty {
                 Text(genres.joined(separator: " \u{b7} "))
                     .font(.geist(14, .regular, relativeTo: .subheadline))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.white.opacity(0.6))
                     .padding(.top, 4)
             }
             if let download {
-                // The wait has a length now: a bar where the spinner was. No Show stream — there
+                // The wait has a length: a bar in place of the spinner. No Show stream — there
                 // is no stream until the files are in.
                 Group {
                     if let fraction = download.fraction {
@@ -297,7 +299,7 @@ struct LaunchHoldView: View {
                     .padding(.top, 10)
                 Text(L10n.libHoldLeaving)
                     .font(.geist(12, .regular, relativeTo: .caption))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.6))
                     .padding(.top, 4)
             } else {
                 HStack(spacing: 9) {

@@ -92,6 +92,16 @@ final class ConsoleABITests: XCTestCase {
             "Skia wraps a \(consoleDrawable.rawValue) drawable")
     }
 
+    /// A console that is not idle wants every frame, and an empty command bus hands over nothing.
+    func testABusyConsoleWantsFramesAndAnEmptyBusDrainsNothing() throws {
+        let texture = try offscreen(width: 320, height: 180)
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 320, 180), "nothing drawn yet")
+        draw(texture, frames: 1)
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 320, 180), "idle only after a minute without input")
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 640, 360), "a new size draws")
+        XCTAssertNil(punktfunk_console_drain_cmds(console))
+    }
+
     private func offscreen(
         width: Int, height: Int, format: MTLPixelFormat = .bgra8Unorm
     ) throws -> MTLTexture {
@@ -112,8 +122,9 @@ final class ConsoleABITests: XCTestCase {
         }
     }
 
-    /// A pad's Back on a card climbs to its tab, where the press is the system's: an Apple app
-    /// cannot close itself, so the console raises no Quit and `at_root` hands Menu to tvOS.
+    /// A pad's Back on a card climbs to its tab, and Back there raises no Quit: where the app
+    /// can quit the console asks first, and where it cannot the press is the system's
+    /// (`at_root` hands Menu to tvOS).
     func testBackClimbsToTheTabAndRaisesNoQuit() {
         XCTAssertTrue(punktfunk_console_menu(console, 5, 1), "Back on a card is the console's")
         XCTAssertTrue(punktfunk_console_at_root(console), "and lands on the tab")

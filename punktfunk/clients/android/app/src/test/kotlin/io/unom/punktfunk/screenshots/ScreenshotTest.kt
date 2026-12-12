@@ -1,6 +1,7 @@
 package io.unom.punktfunk.screenshots
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
@@ -64,8 +65,7 @@ class ScreenshotTest {
     ) {
         compose.mainClock.autoAdvance = false
         compose.setContent { ShotTheme { if (statusBar) ShotStatusFrame(content) else content() } }
-        // 1.6 s, not 0.8: a ModalBottomSheet's entrance spring is still mid-rise at 0.8 s and the
-        // add-host sheet's Connect button was captured half below the frame.
+        // 1.6 s, not 0.8: a ModalBottomSheet's entrance spring is still mid-rise at 0.8 s.
         compose.mainClock.advanceTimeBy(1600)
         captureScreenRoboImage("$out/phone-$name.png")
     }
@@ -118,7 +118,8 @@ class ScreenshotTest {
     @Config(sdk = [36], qualifiers = "w800dp-h360dp-xxhdpi")
     fun streamBannerTouch() = shootRoot("stream-banner-touch", statusBar = false) { StreamBannerScene(pad = false) }
 
-    // The companion panel at an Ayn Thor lower screen's size (1240×1080 at about 420 dpi).
+    // The companion panel at an Ayn Thor lower screen's dp size (1240×1080 at about 420 dpi),
+    // drawn at xxhdpi.
     @Test
     @Config(sdk = [36], qualifiers = "w472dp-h411dp-xxhdpi")
     fun companionStats() = shootRoot("companion-stats", statusBar = false) {
@@ -151,7 +152,8 @@ class ScreenshotTest {
         CompanionScene(io.unom.punktfunk.CompanionPage.ACTIONS)
     }
 
-    // The keyboard page: five rows on the Thor's panel, the function row above them on the add-on's.
+    // The keyboard page: the phone-style letters on the Thor's panel, the desktop rows under the
+    // function row on the add-on's.
     @Test
     @Config(sdk = [36], qualifiers = "w472dp-h411dp-xxhdpi")
     fun companionKeyboard() = shootRoot("companion-keyboard", statusBar = false) {
@@ -287,5 +289,19 @@ class ScreenshotTest {
     @Config(sdk = [36], qualifiers = "w1280dp-h800dp-xhdpi")
     fun tablet10Stream() = shootRoot("stream", statusBar = false, device = "tablet10") {
         StreamScene(io.unom.punktfunk.StatsVerbosity.DETAILED)
+    }
+
+    // A Meta Quest panel at the Quest build's default window: 1280×720 dp at xhdpi is Meta's
+    // 2560×1440 screenshot slot. A panel has no status bar. Meta allows no text over a screenshot.
+    @Test
+    @Config(sdk = [36], qualifiers = "w1280dp-h720dp-xhdpi")
+    fun questStreamRing() = shootRoot("stream-ring", statusBar = false, device = "quest") { StreamRingScene(highlight = 3) }
+
+    // The desktop a stream shows: `PUNKTFUNK_SHOT_DESKTOP` names the frame. The ring opens over
+    // the wallpaper, clear of the windows.
+    @Test
+    @Config(sdk = [36], qualifiers = "w1280dp-h720dp-xhdpi")
+    fun questDesktop() = shootRoot("desktop", statusBar = false, device = "quest") {
+        StreamRingScene(frame = System.getenv("PUNKTFUNK_SHOT_DESKTOP"), at = Offset(0.8f, 0.7f))
     }
 }

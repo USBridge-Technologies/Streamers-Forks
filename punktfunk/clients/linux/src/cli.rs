@@ -1,8 +1,9 @@
-//! Command-line entry paths: argv helpers, the headless flows (pair/wake/library), the
-//! exec handoff to `punktfunk-session` for `--connect`/`--browse`.
+//! Command-line entry paths: argv helpers, the headless flows (library, host store, version
+//! and updates), the exec handoff to `punktfunk-session` for `--connect`/`--browse`.
 
 use crate::trust::{KnownHost, KnownHosts};
 use gtk::glib;
+use pf_client_core::host_text::shown;
 use relm4::prelude::*;
 
 /// The value following `flag` in argv, if present (`--flag value`).
@@ -39,8 +40,8 @@ pub fn couch_launch() -> bool {
         && crate::shots::shot_scene().is_none()
 }
 
-/// Split `host[:port]`: no colon defaults the port to 9777; a colon with an unparsable
-/// port yields `None` for it (callers decide whether to default or bail).
+/// Split `host[:port]`: no colon defaults the port to `deeplink::DEFAULT_PORT`; a colon with
+/// an unparsable port yields `None` for it (callers decide whether to default or bail).
 ///
 /// IPv6 goes through the shared parser — a plain `rsplit_once(':')` reads `::1` as host
 /// `:` port `1`.
@@ -61,15 +62,29 @@ fn parse_host_port(target: &str) -> (String, Option<u16>) {
 /// `--connect` / `--browse`: streams and the console library live in the
 /// `punktfunk-session` Vulkan binary — replace this process with it, forwarding the
 /// relevant argv verbatim. With neither flag (a [`couch_launch`]) it opens the console home.
-/// This keeps the Decky wrapper (which launches the SHELL with these flags) working unchanged
-/// until it's repointed at the session binary.
+/// The Decky wrapper launches the SHELL with `--browse` (`clients/decky/bin/punktfunkrun.sh`).
 pub fn exec_session() -> glib::ExitCode {
     use std::os::unix::process::CommandExt as _;
+    let mut cmd = crate::app::spawn::session_process();
+    cmd.args(session_flags(std::env::args().skip(1)));
+    if !arg_flag("--browse") && arg_value("--connect").is_none() {
+        cmd.arg("--browse");
+    }
+    let err = cmd.exec(); // only returns on failure
+    eprintln!("exec punktfunk-session: {err}");
+    glib::ExitCode::FAILURE
+}
+
+/// The flags in `args` that `punktfunk-session` reads, in order, each with the value after it
+/// when one follows. Everything else stays with the shell.
+fn session_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let forward = [
         "--connect",
         "--browse",
         "--fp",
         "--launch",
+        // The profile to play as, an id or a name.
+        "--as",
         "--mgmt",
         "--connect-timeout",
         // A one-off preset pick, same grammar the session documents (`--preset ""` forces the
@@ -78,26 +93,16 @@ pub fn exec_session() -> glib::ExitCode {
         "--preset",
         "--profile",
     ];
-    let mut cmd = crate::app::spawn::session_process();
-    let mut args = std::env::args().skip(1).peekable();
+    let (mut out, mut args) = (Vec::new(), args.into_iter().peekable());
     while let Some(a) = args.next() {
         if a == "--fullscreen" || a == "--stats" || a == "--all-screens" {
-            cmd.arg(a);
+            out.push(a);
         } else if forward.contains(&a.as_str()) {
-            cmd.arg(&a);
-            if let Some(v) = args.peek() {
-                if !v.starts_with("--") {
-                    cmd.arg(args.next().unwrap());
-                }
-            }
+            out.push(a);
+            out.extend(args.next_if(|v| !v.starts_with("--")));
         }
     }
-    if !arg_flag("--browse") && arg_value("--connect").is_none() {
-        cmd.arg("--browse");
-    }
-    let err = cmd.exec(); // only returns on failure
-    eprintln!("exec punktfunk-session: {err}");
-    glib::ExitCode::FAILURE
+    out
 }
 
 /// The saved record `--library` takes its pin and management port from: the one pinned to
@@ -121,7 +126,8 @@ fn library_record<'a>(
 /// `--library host[:mgmt_port]` — fetch and print the host's game library over the real
 /// mTLS + pinned-fingerprint client, no GTK window. The pin comes from `--fp HEX` when given,
 /// else the saved record for that address. Without one this refuses: an absent pin is not a
-/// weaker check, it is no check — the verifier accepts any certificate.
+/// weaker check, it is no check — the verifier accepts any certificate. Host text prints
+/// without control characters ([`shown`]).
 pub fn headless_library(target: &str) -> glib::ExitCode {
     // `parse_addr_port` defaults a bare host to the STREAM port, but here a bare host means
     // "ask the saved record" — so a port counts only when the target spelled one out. A bare
@@ -140,8 +146,7 @@ pub fn headless_library(target: &str) -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
-    // `fetch_games` reads a `None` pin as "accept any certificate", so a host we cannot pin
-    // is refused rather than fetched unpinned.
+    // No pin, no fetch: core refuses the call too, as not paired. Here it says how to get one.
     let known = KnownHosts::load();
     let fp = arg_value("--fp");
     let saved = library_record(&known, fp.as_deref(), &addr);
@@ -170,12 +175,13 @@ pub fn headless_library(target: &str) -> glib::ExitCode {
         profile,
     ) {
         Ok((games, _)) => {
-            // A fourth column, appended: `game` or `launcher` (design D4). Appended rather than
-            // folded into an existing field so anything reading the first three columns is
-            // untouched.
+            // A fourth column, appended: `game` or `launcher` (library-scanner-plugins.md D4).
+            // Appended rather than folded into an existing field, so anything reading the
+            // first three columns is untouched.
             for g in &games {
                 let role = if g.is_launcher() { "launcher" } else { "game" };
-                println!("{}\t{}\t{}\t{}", g.id, g.store, g.title, role);
+                let (id, store, title) = (shown(&g.id), shown(&g.store), shown(&g.title));
+                println!("{id}\t{store}\t{title}\t{role}");
             }
             let launchers = games.iter().filter(|g| g.is_launcher()).count();
             match launchers {
@@ -185,7 +191,7 @@ pub fn headless_library(target: &str) -> glib::ExitCode {
             glib::ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("library: {e}");
+            eprintln!("library: {}", shown(&e.to_string()));
             glib::ExitCode::FAILURE
         }
     }
@@ -223,8 +229,9 @@ impl Selector {
     }
 
     /// The refusal for an address that names two or more pinned hosts: both OS installs of a
-    /// dual-boot box answer at one lease, so the address picks neither. `None` for a
-    /// fingerprint, or an address naming one pinned host and any placeholders.
+    /// dual-boot box answer at one lease, so the address picks neither; it lists each by
+    /// fingerprint and [`shown`] name. `None` for a fingerprint, or an address naming one
+    /// pinned host and any placeholders.
     fn shared_address(&self, known: &KnownHosts, verb: &str) -> Option<String> {
         let Selector::Addr(addr, port) = self else {
             return None;
@@ -243,7 +250,7 @@ impl Selector {
             pinned.len()
         );
         for h in pinned {
-            why.push_str(&format!("\n  {}  {}", h.fp_hex, h.name));
+            why.push_str(&format!("\n  {}  {}", h.fp_hex, shown(&h.name)));
         }
         Some(why)
     }
@@ -288,8 +295,8 @@ fn headless_omarchy_menu(verb: &str) -> glib::ExitCode {
 /// `--set-host <fp|host[:port]> [--host-label NAME] [--addr ADDR] [--port PORT] [--mac LIST]` —
 /// edit a saved host: rename it, re-point its address (remembering the one it leaves), or set
 /// its Wake-on-LAN MACs (`--mac ""` clears them). Identified by fingerprint (survives IP
-/// changes) or current address. Prints `updated <name>`; fails if nothing matched, a value
-/// doesn't parse, or the address names two pinned hosts ([`Selector::shared_address`]).
+/// changes) or current address. Prints `updated <name>` ([`shown`]); fails if nothing matched,
+/// a value doesn't parse, or the address names two pinned hosts ([`Selector::shared_address`]).
 pub fn headless_set_host(selector: &str) -> glib::ExitCode {
     let fail = |msg: String| {
         eprintln!("set-host: {msg}");
@@ -328,7 +335,7 @@ pub fn headless_set_host(selector: &str) -> glib::ExitCode {
     });
     match saved {
         Ok(Some(label)) => {
-            println!("updated {label}");
+            println!("updated {}", shown(&label));
             glib::ExitCode::SUCCESS
         }
         Ok(None) => fail(format!("no saved host matches {selector:?}")),
@@ -372,8 +379,8 @@ pub fn version_string() -> &'static str {
     env!("PUNKTFUNK_VERSION")
 }
 
-/// `--version` — one line, so a packaging script's run-the-binary gate and the Decky plugin
-/// can both ask "what is installed here?" without a display or a config dir.
+/// `--version` — one line, so a script can ask "what is installed here?" without a display
+/// or a config dir.
 fn headless_version() -> glib::ExitCode {
     println!("punktfunk-client {}", version_string());
     glib::ExitCode::SUCCESS
@@ -426,7 +433,7 @@ fn headless_check_update() -> glib::ExitCode {
             println!("update     no");
         }
         if let Some(hint) = &status.opt_in_hint {
-            println!("opt-in     {hint}");
+            println!("opt-in     {hint}   # one-tap updates after the next login");
         }
     }
     if status.error.is_some() {
@@ -483,7 +490,7 @@ fn headless_apply_update() -> glib::ExitCode {
 
 /// Dispatch the headless host-store modes (returns `None` when argv names none of them, so the
 /// caller proceeds to launch the GTK app). Kept in one place so `arg_flag` stays private and the
-/// dispatch in `app.rs` is a single line.
+/// dispatch in `app::run` is a single line.
 pub fn headless_host_command() -> Option<glib::ExitCode> {
     if let Some(v) = arg_value("--omarchy-menu") {
         return Some(headless_omarchy_menu(&v));
@@ -569,5 +576,17 @@ mod tests {
         assert_eq!(refusal(&known, &linux), None);
         known.hosts[1].fp_hex.clear();
         assert_eq!(refusal(&known, "192.168.1.9:9777"), None);
+    }
+
+    /// A command-line connect hands the session the flags it reads, with their values, and
+    /// keeps the rest: `--preset` with no value forces the defaults.
+    #[test]
+    fn a_connect_hands_the_session_its_flags() {
+        let args = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let line = "--connect 10.0.0.2 --fp ab --launch steam:570 --as kid --preset --fullscreen";
+        assert_eq!(
+            session_flags(args(&format!("{line} --verbose"))),
+            args(line)
+        );
     }
 }

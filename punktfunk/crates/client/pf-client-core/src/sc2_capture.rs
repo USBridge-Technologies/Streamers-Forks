@@ -21,7 +21,7 @@ use std::time::Duration;
 const READ_TIMEOUT_MS: i32 = 4;
 
 /// `SETTING_ENABLE_RAW_JOYSTICK` off: a pad left in raw mode reports ADC stick values that
-/// read as a few percent of travel. Steam sends the same at init; SDL does not.
+/// read as a few percent of travel. SDL does not send it.
 const NORMALIZE_JOYSTICKS: [u8; 64] = {
     let mut r = [0u8; 64];
     r[0] = 0x01; // feature report id
@@ -85,13 +85,14 @@ pub(crate) fn raw_model(pref: GamepadPref, declared: GamepadPref, pid: u16) -> O
 const CLASSIC_HOST_COMMANDS: [u8; 6] = [0x87, 0x8F, 0x9F, 0xB6, 0xC1, 0xCE];
 
 /// Feature commands the host never sends a Triton: lizard mode off and on, and the factory
-/// settings. Mirrors `pf_driver_proto::triton::forwards_to_pad`. The repo names no other
-/// command that rewrites the pad, so nothing else is held back.
+/// settings. Mirrors `pf_driver_proto::triton::forwards_to_pad`; every other command reaches
+/// the pad.
 const TRITON_HELD_BACK: [u8; 3] = [0x81, 0x85, 0x8E];
 
-/// Why a report from the host must not reach the pad, or `None` to write it. A host that
-/// follows the rules above never sends what this refuses. The Apple and Android captures refuse
-/// the same (`clients/shared/pad-write-vectors.json`).
+/// Why a report from the host must not reach the pad, or `None` to write it. A Steam Controller 2
+/// takes output reports with an id from `0x80` to `0x89` and feature frames except the held-back
+/// commands. The Apple and Android captures refuse the same
+/// (`clients/shared/pad-write-vectors.json`).
 fn refused(model: Model, kind: u8, data: &[u8]) -> Option<&'static str> {
     match (model, kind) {
         (Model::Triton { .. }, HID_RAW_FEATURE) => {
@@ -105,6 +106,10 @@ fn refused(model: Model, kind: u8, data: &[u8]) -> Option<&'static str> {
                 .contains(cmd)
                 .then_some("lizard mode and factory settings stay on the host")
         }
+        (Model::Triton { .. }, HID_RAW_OUTPUT) => match data {
+            [0x80..=0x89, ..] => None,
+            _ => Some("not an output report the pad declares"),
+        },
         (Model::Triton { .. }, _) => None,
         (Model::Classic | Model::ClassicBle, HID_RAW_FEATURE) => match data {
             [0, cmd, ..] if CLASSIC_HOST_COMMANDS.contains(cmd) => None,
@@ -215,7 +220,8 @@ const DECK_IMU_ON: [u8; 65] = {
 };
 
 /// Turn a Deck's motion sensors on, through a second handle on the SDL slot's node. SDL's Deck
-/// driver never writes this setting. False when the node will not open or refuses the write.
+/// driver never writes this setting (checked on SDL 3.4.18). False when the node will not open
+/// or refuses the write.
 pub(crate) fn deck_imu_on(path: &str) -> bool {
     Dev::open(path).is_some_and(|dev| dev.send_feature(&DECK_IMU_ON) >= 0)
 }

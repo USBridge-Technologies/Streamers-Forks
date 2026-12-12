@@ -1,8 +1,9 @@
 //! Physical-monitor enumeration: heads the compositor already has.
 //!
-//! Read-only. Everything else in this crate creates and owns virtual outputs;
-//! this module only reports existing heads so an operator can pin capture
-//! (`PUNKTFUNK_CAPTURE_MONITOR`) and the console can render a picker.
+//! [`list`] and [`resolve`] only report existing heads, so an operator can pin capture
+//! (`PUNKTFUNK_CAPTURE_MONITOR`) and the console can render a picker. The `exclusive`
+//! topology's darken and relight (`disable_for_exclusive`, `dpms_others`, `relight`) live
+//! here too; each backend supplies the per-head call.
 //! See `design/per-monitor-portal-capture.md`.
 //!
 //! Lives here because enumeration is per-compositor and this crate already
@@ -19,6 +20,10 @@ use anyhow::Result;
 // unconditional import is an unused one under `-D warnings`.
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
+
+/// The macOS main display's connector: a session's own screen there.
+#[cfg(target_os = "macos")]
+pub use crate::macos::main_display;
 
 /// One head as the compositor currently reports it.
 ///
@@ -47,9 +52,13 @@ pub struct PhysicalMonitor {
     pub primary: bool,
     /// Enabled (driven). A disabled head is still listed, so "why can't I pick it?" has an answer.
     pub enabled: bool,
-    /// Best-effort: we created this output. Only KWin names them distinctly;
-    /// other backends leave this `false` rather than guess. Grey out, never filter.
+    /// Best-effort: this host created the output, judged from its connector name (on Windows,
+    /// the IddCx device path). The gamescope listing leaves it `false`. Grey out, never filter.
     pub managed: bool,
+    /// The head's size in the units of `x`/`y`, after scale and rotation, rounded as the
+    /// compositor rounds it. `None` where the backend does not know it; [`Self::desktop_size`]
+    /// then works it out from the mode.
+    pub extent: Option<(i32, i32)>,
 }
 
 /// Picker label from make/model, else the connector.
@@ -89,6 +98,15 @@ impl PhysicalMonitor {
         )
     }
 
+    /// The head's size in the units of `x`/`y`: [`Self::extent`], else the mode at `scale`
+    /// rounded down ([`crate::layout::desktop_extent`]).
+    pub fn desktop_size(&self) -> (i32, i32) {
+        self.extent.unwrap_or_else(|| {
+            let side = |px: u32| crate::layout::desktop_extent(px.into(), self.scale);
+            (side(self.width), side(self.height))
+        })
+    }
+
     /// `1920x1080@60` — for logs and pickers.
     pub fn mode_label(&self) -> String {
         if self.refresh_mhz == 0 {
@@ -104,7 +122,7 @@ impl PhysicalMonitor {
     }
 }
 
-/// Every head `compositor` reports, in compositor order.
+/// Every head `compositor` reports, sorted by `(x, y, connector)`; gamescope sorts by connector.
 ///
 /// Backend unreachable is an error; `Ok(vec![])` means reached it, no heads.
 /// A picker can treat both as empty; a pin resolver must not (see [`resolve`]).
@@ -124,6 +142,8 @@ pub fn list(compositor: Compositor) -> Result<Vec<PhysicalMonitor>> {
         Compositor::Niri => crate::niri::list_monitors(),
         #[cfg(target_os = "linux")]
         Compositor::Umbriel => crate::umbriel::list_monitors(),
+        #[cfg(target_os = "linux")]
+        Compositor::Mango => crate::mango::list_monitors(),
         // Game Mode gamescope is DRM master and has a real connector; nested
         // ones this crate spawns are headless. Empty list, not an error, for those.
         #[cfg(target_os = "linux")]
@@ -132,6 +152,9 @@ pub fn list(compositor: Compositor) -> Result<Vec<PhysicalMonitor>> {
         Compositor::Windows => {
             anyhow::bail!("physical-monitor enumeration needs a Linux backend")
         }
+        // CoreGraphics' online displays, sorted as the Linux lists are.
+        #[cfg(target_os = "macos")]
+        Compositor::MacOs => crate::macos::list_monitors(),
         #[cfg(not(target_os = "linux"))]
         _ => bail!("physical-monitor enumeration is implemented for the Linux backends only"),
     }
@@ -184,6 +207,7 @@ pub(crate) fn from_inventory(
                 primary: t.primary,
                 enabled: t.active,
                 // IddCx monitors carry our EDID manufacturer id in the device path.
+                extent: None,
                 managed: t.ours,
             }
         })
@@ -213,9 +237,9 @@ pub fn resolve<'a>(monitors: &'a [PhysicalMonitor], want: &str) -> Result<&'a Ph
 }
 
 /// Does `exclusive` turn this head off? Enabled, not ours, not a managed sibling's
-/// output, and not on the operator's `keep_monitors` list (§5.5). The list matches
-/// case-insensitively: it arrives from the console, a config file and the compositor,
-/// and `DP-1` / `dp-1` are the same screen to the person who typed it.
+/// output, and not on the operator's `keep_monitors` list (`design/web-console-overhaul.md`
+/// §5.5). The list matches case-insensitively: it arrives from the console, a config file
+/// and the compositor, and `DP-1` / `dp-1` are the same screen to the person who typed it.
 pub(crate) fn darkens(
     name: &str,
     enabled: bool,
@@ -247,6 +271,18 @@ pub(crate) fn heads_to_darken(
         .collect()
 }
 
+/// The heads of `asleep` to put back to sleep after a stream: the ones listed and enabled
+/// again. `None` while a managed output is enabled: a stream still has the desk, and its
+/// screens stay as they are. A managed output that is turned off is a parked one, which mango
+/// keeps listed, and holds no desk.
+pub(crate) fn heads_to_sleep(asleep: &[String], listed: &[PhysicalMonitor]) -> Option<Vec<String>> {
+    if listed.iter().any(|m| m.managed && m.enabled) {
+        return None;
+    }
+    let back = |name: &&String| listed.iter().any(|m| m.connector == **name && m.enabled);
+    Some(asleep.iter().filter(back).cloned().collect())
+}
+
 /// How long a head's disable, or the call that undoes it, has to show in the compositor's
 /// listing. A miss is reported, never assumed.
 pub(crate) const DISABLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
@@ -256,7 +292,8 @@ pub(crate) const DISABLE_BUDGET: std::time::Duration = std::time::Duration::from
 /// the session down. `tag` prefixes the log lines.
 ///
 /// `journal(plan)` runs before the first head goes dark, with every head about to: the
-/// write-ahead record of what to re-enable. `refocus(ours)` runs once anything went dark: the
+/// write-ahead record of what to re-enable. `tag` is the backend's name, whose wake watch
+/// ends here. `refocus(ours)` runs once anything went dark: the
 /// compositor re-homes workspaces and picks a new focus, and launches must still land on the
 /// stream.
 pub(crate) fn disable_for_exclusive(
@@ -288,6 +325,9 @@ pub(crate) fn disable_for_exclusive(
         return Vec::new();
     }
     journal(&targets);
+    // The plan above records a head asleep under a wake watch as asleep, so the watch can go.
+    #[cfg(target_os = "linux")]
+    crate::wake_watch::cancel(tag);
     let disabled: Vec<String> = targets
         .into_iter()
         .filter(|name| match disable(name) {
@@ -309,6 +349,37 @@ pub(crate) fn disable_for_exclusive(
         refocus(ours);
     }
     disabled
+}
+
+/// Power `names` on or off through `set` and read each back through `powered` within
+/// [`DISABLE_BUDGET`]: the heads a wake watch ([`crate::wake_watch`]) sleeps and wakes. Every
+/// head is tried; the error names the ones that did not take it.
+pub(crate) fn power_heads(
+    names: &[String],
+    on: bool,
+    set: impl Fn(&str, bool) -> Result<bool>,
+    powered: impl Fn(&str) -> Option<bool>,
+) -> Result<()> {
+    let mut wrong = Vec::new();
+    for name in names {
+        if let Err(e) = set(name, on) {
+            wrong.push(format!("{name} ({e:#})"));
+            continue;
+        }
+        let deadline = std::time::Instant::now() + DISABLE_BUDGET;
+        while powered(name) != Some(on) {
+            if std::time::Instant::now() >= deadline {
+                wrong.push(format!("{name} (reads {:?})", powered(name)));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let state = if on { "on" } else { "off" };
+    anyhow::bail!("not powered {state}: {}", wrong.join(", "))
 }
 
 /// Blank every head but a managed sibling's for a gamescope `exclusive` stream
@@ -369,8 +440,8 @@ pub struct MonitorNotFound {
     pub available: Vec<String>,
 }
 
-/// The operator line. The session pipeline matches its `no monitor named` prefix to
-/// refuse a retry, so the opening is a contract, not a wording choice.
+/// The operator line. `is_permanent_build_error` looks for `no monitor named` in the error
+/// chain to refuse a retry, so the opening is a contract, not a wording choice.
 impl std::fmt::Display for MonitorNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let want = &self.want;
@@ -464,6 +535,7 @@ mod tests {
             scale: 1.0,
             primary: false,
             enabled: true,
+            extent: None,
             managed: false,
         }
     }
@@ -493,6 +565,29 @@ mod tests {
             heads_to_darken(&heads, "PF-1-1", &["hdmi-a-1".into()]),
             ["DP-1"]
         );
+    }
+
+    /// A head asleep before the stream is slept again once it is enabled, and never while a
+    /// managed output is enabled. A parked managed output does not hold the desk.
+    #[test]
+    fn only_a_head_that_is_back_on_a_free_desk_is_put_to_sleep() {
+        let asleep = ["DP-1".to_string(), "DP-3".to_string(), "DP-9".to_string()];
+        let mut off = mon("DP-3");
+        off.enabled = false;
+        let desk = [mon("DP-1"), mon("HDMI-A-1"), off];
+        assert_eq!(heads_to_sleep(&asleep, &desk), Some(vec!["DP-1".into()]));
+        let mut sibling = mon("PF-1-2");
+        sibling.managed = true;
+        assert_eq!(
+            heads_to_sleep(&asleep, &[mon("DP-1"), sibling.clone()]),
+            None
+        );
+        sibling.enabled = false;
+        assert_eq!(
+            heads_to_sleep(&asleep, &[mon("DP-1"), sibling]),
+            Some(vec!["DP-1".into()])
+        );
+        assert_eq!(heads_to_sleep(&[], &desk), Some(Vec::new()));
     }
 
     /// Only heads the primitive accepted come back; the whole plan is journaled before the

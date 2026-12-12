@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build PunktfunkCore.xcframework for the Apple clients — run ON A MAC with Xcode + rustup.
 #
-#   rustup target add aarch64-apple-darwin x86_64-apple-darwin   # + aarch64-apple-ios for iOS
+#   rustup target add aarch64-apple-darwin x86_64-apple-darwin # + aarch64-apple-ios{,-sim} for iOS
 #   bash scripts/build-xcframework.sh
 #
 # Output: clients/apple/PunktfunkCore.xcframework (consumed by clients/apple/Package.swift).
@@ -16,10 +16,10 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 # The macOS library is universal: Apple silicon and Intel. Simulators stay arm64-only.
 TARGETS_MAC=(aarch64-apple-darwin x86_64-apple-darwin)
 BUILD_IOS="${BUILD_IOS:-0}" # BUILD_IOS=1 adds iOS device + simulator slices (rustup targets aarch64-apple-ios{,-sim})
-BUILD_TVOS="${BUILD_TVOS:-0}" # BUILD_TVOS=1 adds tvOS slices — TIER-3 Rust targets, built with $NIGHTLY
-BUILD_VISIONOS="${BUILD_VISIONOS:-0}" # BUILD_VISIONOS=1 adds visionOS slices — TIER-3 too, same $NIGHTLY
+BUILD_TVOS="${BUILD_TVOS:-0}" # BUILD_TVOS=1 adds tvOS slices, std built from rust-src with $NIGHTLY
+BUILD_VISIONOS="${BUILD_VISIONOS:-0}" # BUILD_VISIONOS=1 adds visionOS slices, same $NIGHTLY
 
-# The one place the tier-3 toolchain is named — .gitea/workflows/apple.yml reads this line, so keep
+# The one place the nightly toolchain is named — .gitea/workflows/apple.yml reads this line, so keep
 # the shape. Pinned: a floating `nightly` swaps the compiler under a TestFlight build with no
 # commit. Install with: rustup toolchain install $NIGHTLY --profile minimal --component rust-src
 NIGHTLY=nightly-2026-08-11
@@ -62,7 +62,8 @@ fi
 # Proc-macros are dylibs the running OS loads. With chained fixups — on at any deployment
 # target >= 12, which the mac slices set — Xcode 27's ld writes one macOS 27 refuses
 # ("mis-aligned LINKEDIT string pool", reported by cargo as E0463), so host links go without.
-# The linker file lives in the target dir and changes only on edit: cargo rebuilds when it does.
+# The linker file lives in the target dir. Cargo fingerprints its path, not its contents, so an
+# edit to HOST_LINKER_SH needs a fresh target dir.
 HOST_LINKER="$(mkdir -p "$TARGET_DIR" && cd "$TARGET_DIR" && pwd)/proc-macro-linker"
 HOST_LINKER_SH='#!/bin/sh
 exec cc -Wl,-no_fixup_chains "$@"'
@@ -70,7 +71,7 @@ if [[ "$(cat "$HOST_LINKER" 2>/dev/null)" != "$HOST_LINKER_SH" ]]; then
     printf '%s\n' "$HOST_LINKER_SH" > "$HOST_LINKER"
     chmod +x "$HOST_LINKER"
 fi
-# Both host triples. On the same-triple slice it also links the cdylib, which is not shipped.
+# Both host triples, so an Apple-silicon or an Intel runner links its host artifacts through it.
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$HOST_LINKER"
 export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$HOST_LINKER"
 
@@ -79,19 +80,19 @@ export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$HOST_LINKER"
 # hours without failing. So it only ever reads files verified here against these digests.
 # The tvOS and visionOS archives are ours (scripts/skia-apple/), the rest rust-skia's; re-derive
 # all eight on every skia-safe bump. A SKIA_BINARIES_URL from the caller skips the check.
-SKIA_TAG=0.153.3
-SKIA_HASH=b7f043e0b1e2a850e702
+SKIA_TAG=0.158.0
+SKIA_HASH=92f4495fa0fd94959e3b
 SKIA_FEATURES=ganesh-jpegd-jpege-metal-pdf-textlayout
 skia_sha256() {
     case "$1" in
-    aarch64-apple-darwin) echo 04b8e665ed7d5ff2de4e40579a361b3cb81cd196fea8b32064ab155371214512 ;;
-    x86_64-apple-darwin) echo 32058a758999e81a924d0bec4d69fd10a8576969e11658053801993051b887b9 ;;
-    aarch64-apple-ios) echo 1b78ad184fb7b40e39feda07181b9cce68b44082704462bee5f0a21a23b7292a ;;
-    aarch64-apple-ios-sim) echo e31ff85415b55781922d105aa944211828d5eb7dc42ddae5190cc65d672647e7 ;;
-    aarch64-apple-tvos) echo 3d1d23719ffde658d3dc25f3ca52f9cf2f0de104c3ed7f6f7bf860832b558dd3 ;;
-    aarch64-apple-tvos-sim) echo ace50a9f8ccc21de357768132a0a6935ccab3d6afea3a3f1efbbd06e14ff8076 ;;
-    aarch64-apple-visionos) echo 1821c7a6ac699e3c0265774ae5759333fadbd6bcef4cdaf51217171e51c06836 ;;
-    aarch64-apple-visionos-sim) echo 58684503632cc5b86c0e81aae52addb5a371fb1b89c4c61507f881647595bf76 ;;
+    aarch64-apple-darwin) echo e0bb17c7fbdf1d87d4d249b7c6ac75a180bde439bd02bceaaca92eac24704a06 ;;
+    x86_64-apple-darwin) echo 786dbaf5b3f797576c09ce0e033007d38aa21df4971778f3ce3ba2e66237bcd2 ;;
+    aarch64-apple-ios) echo d67a60c050746392f349560a498216656a2ae8ef156748ba550473e3cafab0b0 ;;
+    aarch64-apple-ios-sim) echo 6ee4785cd77ffe61cd4d0d20c4d918f2d190554a7a7aeab5c428f88fc567cc3e ;;
+    aarch64-apple-tvos) echo b07aaafc4bcb56758144a7f48b54f3368fff79e621645445dfb0fdbe82368d37 ;;
+    aarch64-apple-tvos-sim) echo fc9818c0f013f902ea3c4acacd6f5030047cb5e80baef0d78d394c00da540798 ;;
+    aarch64-apple-visionos) echo a6e2639edbebe2823deccaf4f29422eb78dd8f866cbdcd30d05b80906be7e354 ;;
+    aarch64-apple-visionos-sim) echo 275900723e1900b5a4ead74d5ef77ef15c7b7f512582df8097bdd7fcaca38569 ;;
     esac
 }
 SKIA_DIR="$(cd "$TARGET_DIR" && pwd)/skia-binaries"
@@ -135,7 +136,6 @@ if [[ "$BUILD_IOS" == "1" ]]; then
 fi
 if [[ "$BUILD_TVOS" == "1" ]]; then
     skia_fetch aarch64-apple-tvos aarch64-apple-tvos-sim
-    # Tier-3 targets: no prebuilt std — $NIGHTLY + -Zbuild-std compiles it from rust-src.
     TVOS_DEPLOYMENT_TARGET=17.0 cargo "+$NIGHTLY" build --release -p punktfunk-client-apple \
         -Z build-std=std,panic_abort --target aarch64-apple-tvos
     TVOS_DEPLOYMENT_TARGET=17.0 cargo "+$NIGHTLY" build --release -p punktfunk-client-apple \

@@ -1,15 +1,19 @@
 //! Client → host input events, plus the GameStream decoded-frame vocabulary injectors share.
 //!
-//! Input rides the same datagram plane as video, tagged [`INPUT_MAGIC`] so a session
-//! demultiplexes by the first byte. Every native event is a fixed [`INPUT_WIRE_LEN`]-byte
-//! little-endian [`InputEvent`] (`#[repr(C)]` as `PunktfunkInputEvent`). Variant field
-//! packing lives on [`InputKind`]. Capability-gated tags (`GamepadState`/`Remove`/`Arrival`,
-//! `TextInput`) are ignored by hosts that never advertised the matching `HOST_CAP_*`.
+//! Each event rides one QUIC datagram of v2 kind `InputState` ([`crate::quic::v2::dgram`]),
+//! led by [`INPUT_MAGIC`]. Toward a host advertising
+//! [`HOST_CAP2_INPUT_EDGES`](crate::quic::HOST_CAP2_INPUT_EDGES), key, mouse-button and text
+//! edges ride the control stream instead. Every native event is a fixed [`INPUT_WIRE_LEN`]-byte
+//! little-endian [`InputEvent`] (`#[repr(C)]` as `PunktfunkInputEvent`), plus one screen byte
+//! past the first screen ([`InputEvent::wire`]). Variant field packing lives on [`InputKind`].
+//! Capability-gated tags (`GamepadState`/`Remove`/`Arrival`, `TextInput`, `Scroll`) are ignored
+//! by hosts that never advertised the matching `HOST_CAP_*` / `HOST_CAP2_*` bit.
 //!
 //! Motion units and the rest-pose accel are pinned by `pf-inject`'s `motion_contract` test
 //! against [`gamepad::MOTION_GYRO_LSB_PER_DEG_S`] / [`gamepad::MOTION_NEUTRAL_ACCEL`].
 
-/// Wire tag: input datagram vs video packet.
+/// Wire tag of an [`InputEvent`] datagram; an `InputState` datagram led by
+/// [`RICH_INPUT_MAGIC`](crate::quic::RICH_INPUT_MAGIC) carries rich input instead.
 pub const INPUT_MAGIC: u8 = 0xC8;
 
 /// Serialized [`InputEvent`] size (tag + fields). The C struct is larger (`_pad`).
@@ -107,10 +111,29 @@ pub fn decode_gamepad_remove(flags: u32) -> (u8, u8) {
 pub const SCROLL_FLAG_PRECISE: u32 = 1;
 
 /// Pixels one detent of a [`SCROLL_FLAG_PRECISE`] delta is worth — the inverse of the
-/// 0.1-units-per-point factor SDL and the Apple clients use to put measured pixels INTO
-/// 120-space. Undoing it exactly is what makes the content travel as far as the finger; any
-/// other value re-introduces a scale factor.
+/// 0.1-units-per-point factor SDL 3.4 uses on macOS and Wayland, and [`scroll::ScrollOutput`]
+/// applies toward an older host, to put measured pixels INTO 120-space. Undoing it exactly is
+/// what makes the content travel as far as the finger; any other value re-introduces a scale
+/// factor.
 pub const PRECISE_PX_PER_DETENT: f64 = 10.0;
+
+/// [`InputKind::MouseMove`] `flags` bit: `x`/`y` are a mouse's own counts, and the low 16
+/// bits their capture time in 100 µs units, wrapping
+/// ([`ScanClock`](crate::quic::ScanClock)). A host with a mouse device of its own reports them
+/// there, under the host's pointer speed and acceleration. Without the bit a move is a
+/// finished pointer distance, as a touch or a controller makes one. A host that predates the
+/// bit ignores `flags`, so nothing needs negotiating.
+pub const MOUSE_MOVE_COUNTS: u32 = 0x8000_0000;
+
+/// With [`MOUSE_MOVE_COUNTS`], embedder to client only: the low 16 bits already hold the
+/// capture time. Without it the client stamps the move as it is sent.
+pub const MOUSE_MOVE_TIMED: u32 = 0x4000_0000;
+
+/// `flags` of a [`InputKind::MouseMove`] that carries a mouse's own counts, captured at
+/// `time_us` on any monotonic clock the embedder keeps to.
+pub fn mouse_counts_flags(time_us: u64) -> u32 {
+    MOUSE_MOVE_COUNTS | MOUSE_MOVE_TIMED | u32::from(crate::quic::touchpad_scan_time(time_us))
+}
 
 /// [`InputKind::GamepadArrival`] `flags` bit 8: this pad renders haptics
 /// ([`PAD_AUDIO_KIND_HAPTICS`](crate::quic::PAD_AUDIO_KIND_HAPTICS)). Sent only toward
@@ -362,12 +385,18 @@ pub mod gamepad {
     /// Back grip L5 — SDL `LeftPaddle2` / GameStream `PADDLE4`.
     pub const BTN_PADDLE4: u32 = 0x0008_0000;
     /// DualSense touchpad click. Moonlight `buttonFlags2 << 16` so GameStream clients
-    /// land on the same bit. Only the DualSense backend has this button.
+    /// land on the same bit. The DualSense and DualShock 4 backends click their touchpad, the
+    /// Steam Deck and Steam Controller 2 backends their right pad; the others drop it.
     pub const BTN_TOUCHPAD: u32 = 0x10_0000;
     /// Misc / capture — Deck `…`/quick-access, Share/Capture / GameStream `MISC`.
     pub const BTN_MISC1: u32 = 0x0020_0000;
     /// SDL `Misc2`: the Switch 2 pads' C button. GameStream has no such bit.
     pub const BTN_MISC2: u32 = 0x0040_0000;
+    /// A thumb on the left stick: the Steam Deck and Steam Controller 2 capacitive sticks.
+    /// GameStream has no such bit; backends without stick touch ignore it.
+    pub const BTN_LS_TOUCH: u32 = 0x0080_0000;
+    /// A thumb on the right stick, as [`BTN_LS_TOUCH`].
+    pub const BTN_RS_TOUCH: u32 = 0x0100_0000;
 
     /// What a synthetic Quick Access tap presses, in order. A pad with the button
     /// ([`GamepadPref::has_quick_access`](crate::config::GamepadPref::has_quick_access)) takes
@@ -392,7 +421,7 @@ pub mod gamepad {
     /// Saturates at `i16::MAX / 20` ≈ ±1638 °/s (a real DualSense is ±2000). Every
     /// capture path scales *into* these units and every host backend *from* them;
     /// `pf-inject`'s `motion_contract` pins the calibration blobs against this number.
-    /// Lifting the clip is a wire-v2 change, not a quiet re-tune.
+    /// Lifting the clip is a wire change, not a quiet re-tune.
     pub const MOTION_GYRO_LSB_PER_DEG_S: i32 = 20;
     /// Accel scale: DualSense raw `i16` LSBs per g. Saturates at ±3.28 g (device ±4 g).
     /// Same pin as [`MOTION_GYRO_LSB_PER_DEG_S`].
@@ -613,8 +642,27 @@ impl InputEvent {
         }
     }
 
-    /// The screen an absolute pointer, touch or pen event lands on, `0` the first. It rides
-    /// `_pad[0]`, which an embedder showing one screen leaves zero.
+    /// The capture time of a move that carries a mouse's own counts ([`MOUSE_MOVE_COUNTS`]).
+    pub fn mouse_counts_time(&self) -> Option<u16> {
+        (self.kind == InputKind::MouseMove && self.flags & MOUSE_MOVE_COUNTS != 0)
+            .then_some(self.flags as u16)
+    }
+
+    /// A move of a mouse's own counts as it goes on the wire: the bit and a capture time, the
+    /// embedder's ([`MOUSE_MOVE_TIMED`]) or `now_us`. Any other event is unchanged.
+    pub fn with_counts_time(mut self, now_us: u64) -> InputEvent {
+        if self.mouse_counts_time().is_some() {
+            self.flags = if self.flags & MOUSE_MOVE_TIMED != 0 {
+                MOUSE_MOVE_COUNTS | (self.flags & 0xffff)
+            } else {
+                mouse_counts_flags(now_us) & !MOUSE_MOVE_TIMED
+            };
+        }
+        self
+    }
+
+    /// The screen an absolute pointer or touch event lands on, `0` the first. It rides
+    /// `_pad[0]`, which an embedder showing one screen leaves zero. Pen batches carry no screen.
     pub fn screen(&self) -> u8 {
         self._pad[0]
     }
@@ -640,7 +688,8 @@ impl InputEvent {
     /// [`Self::encode`], then the screen as one more byte when it is not the first. A host that
     /// reads only the fixed length lands the event on screen 0.
     pub fn wire(&self) -> Vec<u8> {
-        let mut b = self.encode().to_vec();
+        let mut b = Vec::with_capacity(INPUT_WIRE_LEN + 1);
+        b.extend_from_slice(&self.encode());
         if self.screen() != 0 {
             b.push(self.screen());
         }
@@ -728,6 +777,31 @@ mod tests {
         assert_eq!(on_second.wire().len(), INPUT_WIRE_LEN + 1);
         assert_eq!(InputEvent::decode(&on_second.wire()), Some(on_second));
         assert_eq!(InputEvent::decode(&on_second.encode()).unwrap().screen(), 0);
+    }
+
+    /// A mouse's counts leave with the bit and one capture time: the embedder's when it
+    /// gave one, the send's when not. A finished distance leaves as it came.
+    #[test]
+    fn a_mouse_counts_move_is_stamped_once() {
+        let mv = |flags| InputEvent {
+            kind: InputKind::MouseMove,
+            _pad: [0; 3],
+            code: 0,
+            x: 3,
+            y: -1,
+            flags,
+        };
+        let sent = mv(MOUSE_MOVE_COUNTS).with_counts_time(1_234_500);
+        assert_eq!(sent.flags, MOUSE_MOVE_COUNTS | 12_345);
+        assert_eq!(sent.mouse_counts_time(), Some(12_345));
+        let own = mv(mouse_counts_flags(700)).with_counts_time(1_234_500);
+        assert_eq!(own.flags, MOUSE_MOVE_COUNTS | 7);
+        assert_eq!(mv(0).with_counts_time(5).flags, 0);
+        assert_eq!(mv(0).mouse_counts_time(), None);
+        // The time wraps; the bit stays clear of it.
+        let wrapped = mv(MOUSE_MOVE_COUNTS).with_counts_time(6_553_600 + 300);
+        assert_eq!(wrapped.mouse_counts_time(), Some(3));
+        assert_eq!(InputEvent::decode(&sent.encode()), Some(sent));
     }
 
     #[test]
@@ -975,7 +1049,7 @@ mod tests {
         );
     }
 
-    /// Inverse of host `inject::vk_to_evdev`. Generic-modifier VKs collapse onto the
+    /// Inverse of host `pf_inject::vk_to_evdev`. Generic-modifier VKs collapse onto the
     /// left-hand evdev codes and are omitted here.
     #[test]
     fn roundtrips_through_the_host_table() {
@@ -1088,6 +1162,8 @@ mod tests {
             ("TOUCHPAD", BTN_TOUCHPAD),
             ("MISC1", BTN_MISC1),
             ("MISC2", BTN_MISC2),
+            ("LS_TOUCH", BTN_LS_TOUCH),
+            ("RS_TOUCH", BTN_RS_TOUCH),
         ];
         let raw = include_str!("../testdata/gamepad-button-vectors.json");
         let file: serde_json::Value = serde_json::from_str(raw).expect("vector file parses");

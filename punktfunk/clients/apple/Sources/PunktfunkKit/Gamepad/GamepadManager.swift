@@ -12,7 +12,7 @@
 // one, else the most recently connected extended gamepad) that the Settings / launcher / menu
 // UI reads. GCController has no stable hardware serial, so the pin is a fingerprint of
 // vendorName|productCategory (+ a connect-order suffix for twins); identical twin controllers
-// may swap a pin across reconnects, which the Settings footer documents.
+// may swap a pin across reconnects.
 //
 // A singleton (not a SwiftUI environment object) because macOS shows Settings in its own
 // `Settings{}` scene — there is no common ancestor view to inject from.
@@ -39,9 +39,8 @@ public final class GamepadManager: ObservableObject {
         public let productCategory: String
         /// The full extended profile exists — only these are forwardable.
         public let isExtended: Bool
-        /// The virtual-pad type a physical match resolves to under `.auto`: DualSense →
-        /// `.dualSense`, DualShock 4 → `.dualShock4`, an Xbox pad → `.xboxOne`, anything
-        /// else → `.xbox360`. (`.auto` is never stored here.)
+        /// The virtual-pad type a physical match resolves to under `.auto` (`padKind` decides).
+        /// `.auto` is never stored here.
         public let kind: PunktfunkConnection.GamepadType
         public let hasLight: Bool
         public let hasHaptics: Bool
@@ -51,12 +50,11 @@ public final class GamepadManager: ObservableObject {
         /// `hasRotationRate`, which is GameController's own answer to the question we mean.
         public let hasMotion: Bool
         public let hasAdaptiveTriggers: Bool
-        /// Specifically a DualSense (incl. the Edge — same feedback surface) — gates the
-        /// DualSense-only feedback (adaptive triggers, player LEDs) and the PlayStation glyph
-        /// in Settings.
+        /// Specifically a DualSense (incl. the Edge — same feedback surface); the controller
+        /// tester draws the PlayStation glyph off it.
         public var isDualSense: Bool { kind == .dualSense || kind == .dualSenseEdge }
-        /// A PlayStation pad with a touchpad + motion (DualSense family OR DualShock 4) — gates
-        /// rich-input CAPTURE (touchpad contacts + gyro/accel on plane 0xCC).
+        /// A PlayStation pad with a touchpad + motion (DualSense family OR DualShock 4); the
+        /// Settings controller row draws the PlayStation glyph off it.
         public var hasTouchpadAndMotion: Bool {
             kind == .dualSense || kind == .dualSenseEdge || kind == .dualShock4
         }
@@ -91,9 +89,9 @@ public final class GamepadManager: ObservableObject {
     /// `lowest_free_index`). Recomputed by `assignPadIndices` whenever `forwarded` changes.
     private var padIndexByController: [ObjectIdentifier: UInt8] = [:]
 
-    /// Wire pad indices reserved by EXTERNAL (non-GameController) captures — today the Steam
-    /// Controller 2 BLE passthrough (`Sc2Capture`), whose device GameController never surfaces
-    /// and so can never appear in the identity-keyed table above. Sharing ONE allocator
+    /// Wire pad indices reserved by EXTERNAL (non-GameController) captures — the Steam
+    /// Controller 2 passthrough (`Sc2Capture`) and the on-screen pad (`VirtualPad`), which have
+    /// no GCController to key the table above. Sharing ONE allocator
     /// (`takenIndices` feeds both `assignPadIndices` and `reserveExternalPadIndex`) is what
     /// makes a GC pad and an external capture unable to collide on an index.
     private var externalIndices: Set<UInt8> = []
@@ -108,7 +106,7 @@ public final class GamepadManager: ObservableObject {
     /// already observe this object for `active`.
     @Published public private(set) var lastKnownKind: PunktfunkConnection.GamepadType
 
-    /// A Steam Controller 2 is delivering state reports to `Sc2MenuPad` — iOS and visionOS only,
+    /// A Steam Controller 2 is delivering state reports to `Sc2MenuPad` — iOS, visionOS and tvOS,
     /// where GameController surfaces no such device and `active` therefore stays nil with the pad
     /// in the user's hands. Published because it is half of `uiPadConnected`; the pad's BUTTONS are
     /// deliberately not published (`sc2MenuState` is polled instead — a 66 Hz @Published would
@@ -162,7 +160,7 @@ public final class GamepadManager: ObservableObject {
         })
         for c in GCController.controllers() { connectOrder.append(ObjectIdentifier(c)) }
         rebuild()
-        #if os(iOS) || os(visionOS)
+        #if !os(macOS)
         // Both switches behind the menu pad live in UserDefaults and only this app writes them,
         // so one notification covers a Settings toggle of either without a call site to forget.
         observers.append(NotificationCenter.default.addObserver(
@@ -397,29 +395,48 @@ public final class GamepadManager: ObservableObject {
 
     // MARK: - Steam Controller 2 (menu)
 
-    #if os(iOS) || os(visionOS)
-    /// The app-lifetime SC2 reader — see `Sc2MenuPad`. Nil whenever the switches below say
-    /// nothing could use it, so the radio and its permission prompt cost nothing by default.
+    /// The SC2 reader — see `Sc2MenuPad`. On iOS, visionOS and tvOS it lives as long as the
+    /// switches below say something could use it; on macOS only while the input test is up. Nil
+    /// otherwise, so the radio and its permission prompt cost nothing by default.
     private var sc2Menu: Sc2MenuPad?
     /// A streaming `Sc2Capture` holds the physical pad (`holdSc2Hardware`).
     private var sc2HardwareHeld = false
+    #if os(macOS)
+    /// The console's input test is up (`readSc2ForTest`).
+    private var sc2TestWanted = false
     #endif
 
-    /// The live SC2 menu state for `GamepadMenuInput`'s poll — nil off iOS and visionOS, and
-    /// whenever no pad is delivering. Polled rather than published: see `sc2MenuAttached`.
-    var sc2MenuState: Sc2Device.State? {
-        #if os(iOS) || os(visionOS)
-        return sc2Menu?.snapshot
-        #else
-        return nil
+    /// The live SC2 state for `GamepadMenuInput`'s poll and the input test — nil whenever no
+    /// pad is delivering. Polled rather than published: see `sc2MenuAttached`.
+    var sc2MenuState: Sc2Device.State? { sc2Menu?.snapshot }
+
+    /// Whether the active controller is GameController's twin of an SC2, which carries no grips
+    /// or trackpads. The input test then prefers `sc2MenuState`. Never true on iOS.
+    public var activeIsSteamController2: Bool {
+        active.map { Self.isSteamController2($0.controller) } ?? false
+    }
+
+    /// The console's input test is up (`true`) or gone. On macOS that is the reader's whole life,
+    /// and only with the SC2 passthrough switch on, the opt-in that pays for its prompts. iOS,
+    /// visionOS and tvOS already run theirs for the menus.
+    public func readSc2ForTest(_ on: Bool) {
+        #if os(macOS)
+        sc2TestWanted = on
+        syncSc2Menu()
         #endif
     }
 
-    /// The menu pad's kind for the console's Controllers card — a 2015 pad or an SC2 — nil off
-    /// iOS and visionOS, and while no pad delivers. GameController never lists this device, so
-    /// the card and the legend's glyph family come from here alone.
+    /// The delivering reader's kind — a 2015 pad or an SC2 — which the input test draws.
+    var sc2ReaderKind: PunktfunkConnection.GamepadType? {
+        guard let pad = sc2Menu, pad.snapshot != nil else { return nil }
+        return pad.isClassic ? .steamController : .steamController2
+    }
+
+    /// The menu pad's kind for the console's Controllers card — a 2015 pad or an SC2 — nil on
+    /// macOS, and while no pad delivers. GameController never lists this device, so the card and
+    /// the legend's glyph family come from here alone.
     public var sc2MenuKind: PunktfunkConnection.GamepadType? {
-        #if os(iOS) || os(visionOS)
+        #if !os(macOS)
         guard sc2MenuAttached, let pad = sc2Menu else { return nil }
         return pad.isClassic ? .steamController : .steamController2
         #else
@@ -427,27 +444,28 @@ public final class GamepadManager: ObservableObject {
         #endif
     }
 
-    /// A streaming `Sc2Capture` is taking the pad (`true`) or handing it back. Two centrals
-    /// subscribed to one peripheral would double-feed it, so the menu pad stands down for the
-    /// stream and re-acquires after it. Only iOS and visionOS have a menu pad to move.
+    /// A streaming `Sc2Capture` is taking the pad (`true`) or handing it back. Two readers of
+    /// one pad would double-feed it, so the reader stands down for the stream and re-acquires
+    /// after it.
     func holdSc2Hardware(_ held: Bool) {
-        #if os(iOS) || os(visionOS)
         guard held != sc2HardwareHeld else { return }
         sc2HardwareHeld = held
         syncSc2Menu()
-        #endif
     }
 
-    #if os(iOS) || os(visionOS)
-    /// Start or stop the menu pad from the two switches that decide whether anything could use
-    /// it — the SC2 passthrough opt-in, which is what pays for the Bluetooth prompt, and the
-    /// gamepad UI switch — plus `holdSc2Hardware`. Runs on every defaults write, so it stays an
-    /// idempotent compare.
+    /// Start or stop the reader from what decides whether anything could use it: the SC2
+    /// passthrough opt-in, which is what pays for its prompts, then the gamepad UI switch (iOS,
+    /// visionOS, tvOS) or the input test (macOS), and `holdSc2Hardware`. Runs on every defaults
+    /// write, so it stays an idempotent compare.
     private func syncSc2Menu() {
         let defaults = UserDefaults.standard
+        #if os(macOS)
+        let user = sc2TestWanted
+        #else
         // `gamepadUIEnabled` defaults to ON, which `bool(forKey:)` alone cannot express.
-        let uiEnabled = (defaults.object(forKey: DefaultsKey.gamepadUIEnabled) as? Bool) ?? true
-        let wanted = defaults.bool(forKey: DefaultsKey.sc2Capture) && uiEnabled && !sc2HardwareHeld
+        let user = (defaults.object(forKey: DefaultsKey.gamepadUIEnabled) as? Bool) ?? true
+        #endif
+        let wanted = defaults.bool(forKey: DefaultsKey.sc2Capture) && user && !sc2HardwareHeld
         guard wanted != (sc2Menu != nil) else { return }
         guard wanted else {
             sc2Menu?.stop()
@@ -456,11 +474,13 @@ public final class GamepadManager: ObservableObject {
             return
         }
         let pad = Sc2MenuPad()
+        // A test reader is not a menu pad: it drives no menu.
+        #if !os(macOS)
         pad.onAttachChange = { [weak self] attached in self?.sc2MenuAttached = attached }
+        #endif
         pad.start()
         sc2Menu = pad
     }
-    #endif
 
     /// The lowest wire pad index not already taken, or nil when all `GamepadWire.maxPads` are in
     /// use (pf-client-core's `lowest_free_index`).
@@ -512,7 +532,7 @@ public final class GamepadManager: ObservableObject {
     /// DualShock 4, any Xbox pad, then Nintendo Switch pads by category (GameController has no
     /// dedicated subclass for them). A non-extended / absent profile falls back to `.xbox360`
     /// (it's never forwarded anyway).
-    private static func padKind(
+    nonisolated static func padKind(
         _ extended: GCExtendedGamepad?,
         productCategory: String
     ) -> PunktfunkConnection.GamepadType {

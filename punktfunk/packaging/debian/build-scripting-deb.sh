@@ -8,8 +8,8 @@
 # bundle: we `bun build` the runner CLI into ONE self-contained JS (effect + the SDK inlined; the
 # dynamic plugin import stays a runtime import), so there is no node_modules to ship. The host's
 # punktfunk-host .deb Recommends this so a default `apt install punktfunk-host` pulls the runner too;
-# its systemd --user unit is installed but NOT auto-enabled (the runner is inert until you add
-# scripts/plugins — enable it with `systemctl --user enable --now punktfunk-scripting`).
+# its systemd --user unit is enabled for every user on the first install (the postinst below), and
+# `systemctl --user mask punktfunk-scripting` opts a user out.
 #
 # Usage: VERSION=0.0.1~ci42.gdeadbee [DEB_ARCH=amd64] bash packaging/debian/build-scripting-deb.sh
 # Output: dist/punktfunk-scripting_<version>_<arch>.deb
@@ -32,7 +32,7 @@ DOCDIR="$STAGE/usr/share/doc/$PKG"
 # One self-contained JS: `bun build --target=bun` inlines effect + the @punktfunk/host SDK; the
 # runner's dynamic `import()` of the operator's plugin files is left as a runtime import (bun keeps
 # unresolvable dynamic specifiers external). `--ignore-scripts` on install: nothing needs a
-# postinstall, and we skip the `prepare` codegen (it wants ../api/openapi.json — not needed here).
+# postinstall, and `prepare` only regenerates bun.nix (bun2nix), which this build has no use for.
 mkdir -p "$SHAREDIR"
 (
   cd sdk
@@ -59,6 +59,12 @@ install -Dm0644 scripts/punktfunk-scripting-seat@.service \
 install -Dm0644 packaging/linux/apparmor/punktfunk-scripting "$STAGE/etc/apparmor.d/punktfunk-scripting"
 install -Dm0755 packaging/linux/punktfunk-scripting-apparmor.generator \
   "$STAGE/usr/lib/systemd/user-generators/punktfunk-scripting-apparmor"
+# The generator starts each runner through one of these. A profile attaches by path, so each
+# profile has a file of its own.
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  "$STAGE/usr/lib/punktfunk-scripting/apparmor-confined"
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  "$STAGE/usr/lib/punktfunk-scripting/apparmor-confined-seat"
 install -Dm0644 LICENSE-MIT    "$DOCDIR/LICENSE-MIT"
 install -Dm0644 LICENSE-APACHE "$DOCDIR/LICENSE-APACHE"
 install -Dm0644 sdk/README.md  "$DOCDIR/README.md"
@@ -89,7 +95,7 @@ Maintainer: unom <packages@unom.io>
 Installed-Size: $INSTALLED_KB
 Section: net
 Priority: optional
-Depends: bubblewrap, punktfunk-bun (= $VERSION)
+Depends: bubblewrap, passt, util-linux, punktfunk-bun (= $VERSION)
 Homepage: https://git.unom.io/unom/punktfunk
 Description: punktfunk plugin/script runner (Effect SDK on bun)
  Runs a punktfunk host's automation: loose scripts in ~/.config/punktfunk/scripts and installed

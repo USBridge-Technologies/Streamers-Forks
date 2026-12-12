@@ -40,8 +40,9 @@ object HostRecords {
     fun togglePin(store: KnownHostStore, kh: KnownHost, presetId: String) =
         setPin(store, kh, presetId, pin = presetId !in kh.pinnedPresetIds)
 
-    /** Keep the record, drop its pin, so the next connect pairs again. */
-    fun unpair(store: KnownHostStore, kh: KnownHost) = store.save(kh.copy(fpHex = "", paired = false))
+    /** Keep the record, drop both pins, so the next connect pairs again. */
+    fun unpair(store: KnownHostStore, kh: KnownHost) =
+        store.save(kh.copy(fpHex = "", paired = false, pqPin = "", pqConfirmed = false))
 
     /**
      * Bind [presetId] as [kh]'s default ([KnownHost.presetId]), or with [game] one title's
@@ -61,6 +62,10 @@ object HostRecords {
     /** The per-host clipboard trust toggle. */
     fun setClipboard(store: KnownHostStore, kh: KnownHost, on: Boolean) =
         store.save(kh.copy(clipboardSync = on))
+
+    /** The per-host switch that pins the saved address ([KnownHost.keepAddress]). */
+    fun setKeepAddress(store: KnownHostStore, kh: KnownHost, on: Boolean) =
+        store.save(kh.copy(keepAddress = on))
 
     /** Save [pick] as [kh]'s profile (or clear it); a no-op when the record is gone. */
     fun savePick(store: KnownHostStore, kh: KnownHost, pick: ProfilePick?) {

@@ -4,7 +4,7 @@
 //! PowerShell 5.1 reads a `.ps1` *file* in the machine ANSI codepage; a non-ASCII byte on a
 //! non-English locale aborts as "unterminated string". A compiled subcommand has no such
 //! surface: `certutil`/`pnputil`/`nefconc`/`schtasks`/`netsh`/`icacls` are string literals.
-//! Same pattern as `service install` in `service.rs`.
+//! Same pattern as `service install` in `service/setup.rs`.
 //!
 //! Best-effort: a hiccup warns but returns `Ok`, since a non-zero exit aborts the installer
 //! mid-plan. `driver check`, the plan's last step, is what fails an install whose pf-vdisplay
@@ -450,6 +450,7 @@ fn uninstall_gamepad() -> Result<()> {
         "pf_dualshock4",
         "pf_xusb",
         "pf_mouse",
+        "pf_touchpad",
     ]);
     Ok(())
 }
@@ -618,7 +619,7 @@ fn inf_class(inf: &Path) -> (String, String) {
 
 // Install-time provisioning only: login password, firewall, and delete of the legacy
 // `PunktfunkWeb` scheduled task (a live one races the service's console child for :47992).
-// The service supervises bun; see `service.rs` and design/windows-web-console-lifecycle.md.
+// The service supervises bun; see `service/web.rs` and design/windows-web-console-lifecycle.md.
 
 /// Retired scheduled-task name; referenced only to delete it from older installs.
 const WEB_TASK: &str = "PunktfunkWeb";
@@ -763,8 +764,9 @@ fn web_setup(args: &[String]) -> Result<()> {
 /// an upgrade keeping the existing file keeps the hash.
 fn set_web_password(pw_path: &Path, pw_file: Option<&str>) {
     // Non-admin owner means planted under `%ProgramData%` CREATOR OWNER before this install.
-    // `FileExists` would treat it as an upgrade and keep the attacker's password. Rename aside;
-    // `!planted` still rotates if the rename failed. An Administrators-owned file is kept.
+    // An existence check alone would treat it as an upgrade and keep the attacker's password.
+    // Rename aside; `!planted` still rotates if the rename failed. An Administrators-owned file
+    // is kept.
     let planted = pf_paths_win::planted_by_non_admin(pw_path);
     if planted {
         let _ = pf_paths_win::rename_aside(pw_path);
@@ -781,7 +783,7 @@ fn set_web_password(pw_path: &Path, pw_file: Option<&str>) {
                 println!("keeping existing web console password");
                 None
             } else {
-                Some(random_password())
+                Some(crate::mgmt_token::random_password())
             }
         });
     if let Some(pw) = password {
@@ -795,20 +797,6 @@ fn set_web_password(pw_path: &Path, pw_file: Option<&str>) {
             eprintln!("warning: {} not written: {e}", pw_path.display());
         }
     }
-}
-
-/// 20 chars, URL/shell-safe (no `/ + =`).
-fn random_password() -> String {
-    use base64::Engine;
-    use rand::Rng;
-    let mut b = [0u8; 24];
-    rand::rng().fill_bytes(&mut b);
-    base64::engine::general_purpose::STANDARD
-        .encode(b)
-        .chars()
-        .filter(|c| !matches!(c, '/' | '+' | '='))
-        .take(20)
-        .collect()
 }
 
 fn first_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {

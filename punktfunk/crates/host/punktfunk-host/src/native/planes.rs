@@ -8,21 +8,21 @@ use super::{emit_connected, send_hdr_baseline, send_test_feedback};
 #[cfg(target_os = "linux")]
 use super::{plays_seat_mode, seat_id, session_isolation, SeatClaim};
 use super::{Admitted, Agreed, SessionHost, SessionScope, Welcome, Wired};
+use crate::inject::InputSender;
 use anyhow::{Context, Result};
-use punktfunk_core::input::InputEvent;
 use std::sync::Arc;
 
 /// This session's input and mic planes. An isolated gamescope session
 /// (`compositor_route::session_is_isolated`) gets its own; everyone else shares the
 /// host-lifetime ones. Dropping it closes the pinned EIS connection and the isolated mic.
 pub(super) struct SessionPlanes {
-    /// Linux only. Identity is the device-fingerprint prefix, so keep-alive hands a kept spawn
-    /// back to the same client.
+    /// Linux only. Its id is the profile's (`seat_id`), so keep-alive hands a kept spawn back
+    /// to the same profile.
     pub(super) isolation: Option<crate::vdisplay::SessionIsolation>,
     /// Pointer and keyboard: the pinned injector, else the host-lifetime one. Swappable.
     pub(super) input_route: input::InputRoute,
     #[cfg(target_os = "linux")]
-    pub(super) inj_session_tx: Option<std::sync::mpsc::Sender<InputEvent>>,
+    pub(super) inj_session_tx: Option<InputSender>,
     /// The 0xCB uplink: this session's `punktfunk-mic-{id}` pump, else the shared one.
     mic_tx: std::sync::mpsc::SyncSender<crate::audio::MicFrame>,
     #[cfg(target_os = "linux")]
@@ -45,7 +45,7 @@ impl SessionPlanes {
         compositor: Option<crate::vdisplay::Compositor>,
         route: Option<&crate::vdisplay::GamescopeRoute>,
         profile: &crate::profiles::Resolved,
-        inj_tx: &std::sync::mpsc::Sender<InputEvent>,
+        inj_tx: &InputSender,
         mic_tx: std::sync::mpsc::SyncSender<crate::audio::MicFrame>,
     ) -> SessionPlanes {
         #[cfg(target_os = "linux")]
@@ -115,7 +115,9 @@ impl SessionPlanes {
 /// The input thread, and the datagram reader that feeds it client input, mic frames and the
 /// client's feedback. Grants, pad slots and the pad feed come from the session's `controls`;
 /// the pointer route, seat devices and mic from the scope's planes; the rumble lease and the
-/// Steam pad fold from its `knobs`. The scope joins the thread.
+/// Steam pad fold from its `knobs`. The touchpad and pen it builds are the ones offered:
+/// `touchpad_on` is the session's `FEATURE_TOUCHPAD`, the pen the Welcome's `HOST_CAP_PEN`.
+/// The scope joins the thread.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_input_plane(
     scope: &mut SessionScope,
@@ -130,6 +132,7 @@ pub(super) fn spawn_input_plane(
     pad_id: crate::inject::pad_pool::PadIdentity,
     pad_tx: tokio::sync::mpsc::UnboundedSender<input::PadToClient>,
     pad_writes: bool,
+    touchpad_on: bool,
     feedback_tx: tokio::sync::mpsc::Sender<punktfunk_core::quic::v2::dgram::Feedback>,
     knobs: SessionKnobs,
 ) -> Result<()> {
@@ -141,8 +144,10 @@ pub(super) fn spawn_input_plane(
         let gamepad = welcome.gamepad;
         // Read HOST_CAP_PAD_AUDIO back off Welcome so the input thread cannot disagree.
         let pad_audio_on = welcome.host_caps & punktfunk_core::quic::HOST_CAP_PAD_AUDIO != 0;
+        let pen_on = welcome.host_caps & punktfunk_core::quic::HOST_CAP_PEN != 0;
         let grants = controls.grants.clone();
         let pad_slots = controls.pad_slots.clone();
+        let shared = controls.shared_pad_slot.clone();
         let frame_map = frame_map.clone();
         let pad_feed = controls.pads.clone();
         let counters = counters.clone();
@@ -157,8 +162,11 @@ pub(super) fn spawn_input_plane(
                     pad_audio_on,
                     pad_id,
                     pad_slots,
+                    shared,
                     Some(pad_tx),
                     pad_writes,
+                    touchpad_on,
+                    pen_on,
                     grants,
                     frame_map,
                     pad_feed,
@@ -183,8 +191,9 @@ pub(super) fn spawn_input_plane(
 /// The audio thread, except for the two frame-arithmetic sources: their clients want nothing
 /// else on the wire, and the rig's budget carries the audio reservation without a capture
 /// behind it. A joiner (`joined`) taps the owner's sink; `published` is where this session's
-/// thread names the sink it captures. Best-effort: a failed spawn is logged and the session
-/// streams without audio, because the other threads are already up.
+/// thread names the sink it captures. `pcm_parts` is the session's `FEATURE_PCM_PARTS`.
+/// Best-effort: a failed spawn is logged and the session streams without audio, because the
+/// other threads are already up.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_audio_plane(
     scope: &mut SessionScope,
@@ -198,6 +207,7 @@ pub(super) fn spawn_audio_plane(
     audio_epochs: Option<
         tokio::sync::mpsc::UnboundedSender<punktfunk_core::quic::v2::msg::AudioConfig>,
     >,
+    pcm_parts: bool,
 ) {
     if matches!(
         source,
@@ -241,6 +251,7 @@ pub(super) fn spawn_audio_plane(
             muted,
             counters,
             audio_epochs,
+            pcm_parts,
         })
     });
     if let Err(e) = spawned {
@@ -273,15 +284,15 @@ pub(super) fn spawn_planes(
     ends: PlaneEnds,
 ) -> Result<()> {
     let (conn, n) = (scope.conn().clone(), &agreed.n);
-    let (hello, welcome) = (&n.hello, &n.welcome);
-    let joined = n.joined.as_ref().map(|(d, _)| d);
+    let (hello, welcome) = (&n.terms.hello, &n.welcome);
+    let joined = n.terms.joined.as_ref();
     // Claiming the default mic is a PipeWire round trip under a 5 s timeout, and this runtime
     // has two workers: off them, as the launch prep.
     scope.set_planes(tokio::task::block_in_place(|| {
         SessionPlanes::mint(
             joined,
-            n.compositor,
-            n.gamescope_route.as_ref(),
+            n.terms.compositor,
+            n.terms.gamescope_route.as_ref(),
             &n.resolved,
             &host.inj_tx,
             host.mic_tx.clone(),
@@ -306,6 +317,8 @@ pub(super) fn spawn_planes(
         pad_id,
         pad_tx,
         pad_writes,
+        n.features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_TOUCHPAD),
         feedback_tx,
         who.knobs,
     )?;
@@ -341,10 +354,14 @@ pub(super) fn spawn_planes(
         controls,
         counters,
         audio_epochs,
+        n.features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_PCM_PARTS),
     );
     // Also for a stream that starts SDR on a display lit in HDR: a decoder rebuilt when its
-    // content turns HDR is configured before the capture's own metadata arrives.
-    if n.display_hdr {
+    // content turns HDR is configured before the capture's own metadata arrives. A joiner's
+    // stream never turns, so only its own range counts.
+    let turns_hdr = n.terms.verdict.display_hdr && !n.terms.tenure.join_live();
+    if n.terms.verdict.hdr || turns_hdr {
         send_hdr_baseline(&conn, hello.display_hdr);
     }
     if source == Punktfunk1Source::Synthetic && who.knobs.test_feedback {
@@ -356,7 +373,7 @@ pub(super) fn spawn_planes(
             width: hello.mode.width,
             height: hello.mode.height,
             refresh_hz: hello.mode.refresh_hz,
-            hdr: n.display_hdr,
+            hdr: n.terms.verdict.display_hdr,
             client: wired.client_name.clone().unwrap_or_default(),
             fingerprint: who.fp_hex.clone(),
             launch: hello.launch.clone(),
@@ -373,7 +390,8 @@ pub(super) fn spawn_planes(
 
 /// Mode-conflict admission: the handshake's reservation goes live at the Welcome's mode. Later
 /// clients see this identity, mode and stop (and may `steal`), and a joiner finds the display,
-/// its route and colour, the planes and the sink `audio_sink` names.
+/// its route, what it is lit in, the range its capture streams, the planes and the sink
+/// `audio_sink` names.
 fn register_live(
     scope: &SessionScope,
     n: &super::handshake::Negotiated,
@@ -394,16 +412,17 @@ fn register_live(
         (mode.width, mode.height, mode.refresh_hz),
         label,
         crate::vdisplay::admission::LiveDisplay {
-            compositor: n.compositor,
-            route: n.gamescope_route.clone(),
+            compositor: n.terms.compositor,
+            route: n.terms.gamescope_route.clone(),
             isolation: scope.planes().isolation.clone(),
             audio_sink: audio_sink.clone(),
-            hdr: n.welcome.color.is_hdr(),
-            format: crate::vdisplay::admission::shares_capture(n.compositor).then_some(
+            hdr: n.terms.verdict.display_hdr,
+            format: crate::vdisplay::admission::shares_capture(n.terms.compositor).then_some(
                 crate::vdisplay::admission::SampleFormat {
                     bit_depth: n.welcome.bit_depth,
                     chroma_444: n.welcome.chroma_format == punktfunk_core::quic::CHROMA_IDC_444,
                     full_range: n.welcome.color.full_range != 0,
+                    hdr: n.welcome.color.is_hdr(),
                 },
             ),
         },

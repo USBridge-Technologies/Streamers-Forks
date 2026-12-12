@@ -50,6 +50,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import io.unom.punktfunk.ConsoleHaptics
+import io.unom.punktfunk.OverlayConfig
+import io.unom.punktfunk.RingOverlay
+import io.unom.punktfunk.RingState
+import io.unom.punktfunk.fakeRingActions
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -108,11 +119,11 @@ internal fun ShotTheme(content: @Composable () -> Unit) {
 }
 
 /**
- * Robolectric has no system UI, so every capture was missing the status bar and the content sat
- * where the bar belongs — on the Pixel render the app title collided with the camera punch-hole.
- * This frame draws a plausible bar (time left, radios right, the CENTRE left empty for the hole)
- * and pushes the scene below it, the same geometry real insets produce. The height mirrors a
- * Pixel's tall bar as measured off a real 1344×2992 capture (~145 px ≈ 40 dp).
+ * Robolectric has no system UI: with no status bar the content sits where the bar belongs and the
+ * app title collides with a camera punch-hole. This frame draws a plausible bar (time left,
+ * radios right, the CENTRE left empty for the hole) and pushes the scene below it, the same
+ * geometry real insets produce. The height approximates a Pixel's tall bar (151 px on a
+ * 1344×2992 Pixel 8 Pro, 50 dp at its default 480 dpi).
  */
 @Composable
 internal fun ShotStatusFrame(content: @Composable () -> Unit) {
@@ -242,7 +253,7 @@ internal fun SpeedTestScene() {
 /**
  * Creating a preset. Small, but it is the first thing a user meets when they reach for this
  * feature — and dialogs only get a shot each because a layout slip inside one is invisible from
- * every other scene (this one shipped with the field and its caption touching).
+ * every other scene.
  */
 @Composable
 internal fun NewPresetScene() {
@@ -279,7 +290,7 @@ internal fun TrustDialog() {
         title = { Text("Trust this host?") },
         text = {
             Column {
-                Text("First connection to 192.168.1.61:9777.")
+                Text("This device hasn't connected to 192.168.1.61:9777 before.")
                 Text("Fingerprint 9f8e7d6c5b4a3928…")
                 Text(
                     "This host allows trust-on-first-use, but that can't tell an impostor " +
@@ -331,13 +342,17 @@ internal fun PairDialog() {
 }
 
 /**
- * The live stats HUD (the real StatsOverlay) at the given [verbosity] tier, over a real captured
- * frame when `PUNKTFUNK_SHOT_HERO` names a PNG, else a synthetic gradient. The mode line is this
+ * The live stats HUD (the real StatsOverlay) at the given [verbosity] tier, over the PNG [frame]
+ * names (`PUNKTFUNK_SHOT_HERO` by default), else a synthetic gradient. The mode line is this
  * canvas's own pixel size and refresh rate, as a stream sized to the display would report.
  * [loss] false zeroes the lost, skipped and FEC counters, so a store shot has no counter line.
  */
 @Composable
-internal fun StreamScene(verbosity: StatsVerbosity = StatsVerbosity.DETAILED, loss: Boolean = true) {
+internal fun StreamScene(
+    verbosity: StatsVerbosity = StatsVerbosity.DETAILED,
+    loss: Boolean = true,
+    frame: String? = System.getenv("PUNKTFUNK_SHOT_HERO"),
+) {
     val config = LocalConfiguration.current
     val density = LocalDensity.current.density
     val w = (config.screenWidthDp * density).roundToInt()
@@ -348,7 +363,7 @@ internal fun StreamScene(verbosity: StatsVerbosity = StatsVerbosity.DETAILED, lo
     val fps = hz * 238.0 / 240.0
     val (lost, skipped, fec) = if (loss) Triple(2.0, 1.0, 5.0) else Triple(0.0, 0.0, 0.0)
     val hero = remember {
-        System.getenv("PUNKTFUNK_SHOT_HERO")?.takeIf { it.isNotEmpty() }
+        frame?.takeIf { it.isNotEmpty() }
             ?.let {
                 BitmapFactory.decodeFile(
                     it,
@@ -423,12 +438,6 @@ internal fun WakingScene() =
 internal fun WakeTimedOutScene() =
     ConnectModal(ConnectPhase.WakeTimedOut("Living Room PC"), onCancel = {}, onRetry = {})
 
-/**
- * The real console settings screen — the section tab strip, the glass rows, the focused row's
- * unfolded detail, and the living (calmed) backdrop behind them. The touch [SettingsScene] can't
- * stand in for it: this is a different screen with different navigation, and the strip is the part
- * a layout regression would eat first.
- */
 /**
  * The start-of-stream banner over the same synthetic "streamed frame" — the real
  * [StreamStartBanner] at full opacity, since the caller owns the 6 s timer and a shot must not race
@@ -519,12 +528,10 @@ internal fun AddHostScene() {
 }
 
 
-// The Compose console's scenes (home carousel, settings, coverflow, connect takeover) are gone
-// with the screens themselves: the console is the Skia shell now
-// (design/android-skia-console-port.md), which renders over native GL and cannot compose under
-// Roborazzi. Its store shots come from the desktop screenshot dump (the same pixels) or from a
-// device capture. The scenes that remain are the touch UI and the two Compose platform screens
-// the console still opens (Controllers, Licences).
+// The console is the Skia shell (design/android-skia-console-port.md), which renders over native
+// GL and cannot compose under Roborazzi. Its store shots come from the desktop screenshot dump
+// (the same pixels) or from a device capture. The scenes here are the touch UI's, Controllers
+// screen included.
 
 /** The two pads the store listing names: DualSense (adaptive triggers, LEDs, rumble) and Xbox. */
 internal fun shotPads() = listOf(
@@ -811,5 +818,30 @@ private fun drawEmber(canvas: Canvas) {
         val y = rng.range(180f, 620f)
         val r = rng.range(2.5f, 6f)
         glowDot(canvas, x, y, r, shotAlpha(0xFFB067, rng.range(0.35f, 0.9f)))
+    }
+}
+
+/**
+ * The quick-actions ring (the real RingOverlay) open over the stream where a twist left it: [at],
+ * in fractions of the canvas. [highlight] is the slot whose name shows under the ring.
+ */
+@Composable
+internal fun StreamRingScene(
+    highlight: Int? = null,
+    frame: String? = System.getenv("PUNKTFUNK_SHOT_HERO"),
+    at: Offset = Offset(0.5f, 0.5f),
+) {
+    val ring = remember { RingState().also { it.highlight = highlight } }
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    Box(
+        Modifier.fillMaxSize().onSizeChanged {
+            size = it
+            ring.openAt(Offset(it.width * at.x, it.height * at.y))
+        },
+    ) {
+        StreamScene(StatsVerbosity.OFF, loss = false, frame = frame)
+        if (size != IntSize.Zero) {
+            RingOverlay(ring, OverlayConfig.platformDefault(), fakeRingActions(), size, remember { ConsoleHaptics(null) })
+        }
     }
 }

@@ -9,7 +9,7 @@ pub(super) const SEAT_P: &str = "a1b2c3d4e5f6";
 /// A profile that shares the owner's desktop.
 pub(super) const SHARER: &str = "0a0b0c0d0e0f";
 /// [`SEAT_P`]'s row in the seats ledger.
-const SEAT: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const SEAT: &str = "0123456789abcdef0123456789abcdef";
 
 /// The owner, [`SEAT_P`] and [`SHARER`].
 pub(super) fn profiles() -> serde_json::Value {
@@ -197,7 +197,7 @@ async fn with_no_profile_in_view_the_box_reads_as_today() {
     assert!(crate::library::resolve_launch(&crate::library::View::here(), "steam:70").is_some());
 }
 
-/// A box with no seats writes its custom entries where it always did, under its 12-hex ids, and
+/// A box with no seats writes its custom entries to `library.json`, under 12-hex ids, and
 /// a profile's published titles never reach its own view or the owner's.
 #[tokio::test]
 async fn the_box_s_own_library_reads_and_writes_as_today() {
@@ -360,7 +360,7 @@ async fn a_profile_s_layer_adds_and_narrows_never_widens() {
 
 /// On every read that takes `as` and the cert lane reaches, a device that may not open a locked
 /// profile hears what an unknown id gets, and a device on its list reads it. The operator reads
-/// every profile, as before.
+/// every profile.
 #[tokio::test]
 async fn a_device_reads_only_a_profile_it_may_open() {
     use axum::http::Method;
@@ -417,6 +417,52 @@ async fn a_device_reads_only_a_profile_it_may_open() {
         let (status, body) = send(&app, get_req(&at(SEAT_P))).await;
         assert_ne!(body["code"], "profile_unknown", "{path}: {status}");
     }
+}
+
+/// On every read that takes `as` and the plugin lane reaches, naming a profile, a PIN-locked
+/// one too, gets what an unknown id gets. The same read with no `as` answers.
+#[tokio::test]
+async fn the_plugin_lane_reads_no_profile_s_view() {
+    use axum::http::Method;
+    let tmp = ConfigDirOverride::new();
+    write_fixture(tmp.path());
+    let state = profiles_state(tmp.path(), profiles());
+    let store = state.profiles.get().unwrap().clone();
+    let pin = pf_seats::profile_locks::PinHash::new("2468");
+    store.locks().edit(SHARER, |l, _| l.pin = pin).unwrap();
+    let app = test_app(state, None);
+    let plugin = |req| with_bearer(req, "plugin-secret");
+    let doc: serde_json::Value = serde_json::from_str(&crate::mgmt::openapi_json()).unwrap();
+    let mut reads = Vec::new();
+    for (path, ops) in doc["paths"].as_object().unwrap() {
+        let Some(op) = ops.get("get") else {
+            continue;
+        };
+        let takes_as = op["parameters"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "as" && p["in"] == "query"));
+        if takes_as && auth::plugin_may_access(&Method::GET, path) {
+            reads.push(path.clone());
+        }
+    }
+    assert!(reads.contains(&"/api/v1/library".to_string()), "{reads:?}");
+    for path in &reads {
+        // A route's own arguments name a title and an art kind the fixture has.
+        let concrete = path.replace("{kind}", "portrait").replace("{id}", "s1");
+        for id in [SEAT_P, SHARER] {
+            let at = format!("{concrete}?as={id}");
+            let (status, body) = send(&app, plugin(get_req(&at))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path} as {id}: {body}");
+            assert_eq!(body["code"], "profile_unknown", "{path} as {id}");
+            let head = axum::http::Request::head(&at).body(Body::empty()).unwrap();
+            let (status, _) = send(&app, plugin(head)).await;
+            assert!(!status.is_success(), "{path} as {id}: HEAD {status}");
+        }
+        let (status, body) = send(&app, plugin(get_req(&concrete))).await;
+        assert_ne!(body["code"], "profile_unknown", "{path}: {status}");
+    }
+    let (status, _) = send(&app, plugin(get_req("/api/v1/library"))).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// A profile that shares the owner's desktop lists what the owner lists, less what it hides;
@@ -742,13 +788,18 @@ async fn a_seat_host_lists_what_the_box_lists_as_its_profile() {
     let own = pf_paths::seat::own_account();
     assert_eq!(
         crate::library::Reach::here(),
-        crate::library::Reach::seat(own)
+        crate::library::Reach::seat(own, SEAT)
     );
     let app = test_app_on(test_state(), None, true);
+    // A page's `event_seq` is a place on its own host's bus, which each process starts afresh.
+    let listed = |mut json: serde_json::Value| {
+        json.as_object_mut().map(|o| o.remove("event_seq"));
+        json
+    };
     for path in SEAT_ROUTES {
         let (s, json) = send(&app, get_req(path)).await;
         assert_eq!(s, StatusCode::OK, "{path}: {json}");
-        assert_eq!(json, answers[path], "{path}");
+        assert_eq!(listed(json), listed(answers[path].clone()), "{path}");
     }
     let (_, state) = send(&app, get_req("/api/v1/session/settings")).await;
     for key in ["settings", "configured"] {
@@ -798,7 +849,7 @@ async fn a_seat_host_lists_what_the_box_lists_as_its_profile() {
 async fn the_box_refuses_a_title_it_does_not_list_by_its_library() {
     let tmp = ConfigDirOverride::new();
     write_fixture(tmp.path());
-    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false));
+    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false, SEAT));
     for id in ["steam:70", "steam:570", "lutris:4", "custom:r1"] {
         assert!(crate::library::held_back(&view, id), "{id}");
     }
@@ -809,6 +860,36 @@ async fn the_box_refuses_a_title_it_does_not_list_by_its_library() {
         let why = crate::library::launch_refusal(&view, id).0;
         assert_eq!(why, "launch_title_not_in_library", "{id}");
     }
+}
+
+/// A seat lists the owner's Steam shortcut only once the seat service put it into that seat's
+/// Steam, as its `library-seat-shortcuts.json` names it. The box's own view lists every one.
+#[tokio::test]
+async fn a_seat_lists_only_the_shortcuts_its_steam_has() {
+    let tmp = ConfigDirOverride::new();
+    let shortcut = |appid: u32| {
+        let id = (u64::from(appid) << 32) | 0x0200_0000;
+        serde_json::json!({"id": appid.to_string(), "title": "Shortcut", "provider": "steam",
+            "store": "steam", "external_id": appid.to_string(),
+            "launch": {"kind": "steam_appid", "value": id.to_string()}})
+    };
+    let library =
+        serde_json::json!({"entries": [shortcut(2_803_639_124), shortcut(2_975_785_097)]});
+    std::fs::write(tmp.path().join("library.json"), library.to_string()).unwrap();
+    let seat = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false, SEAT));
+    let listed = |view: &crate::library::View| {
+        let games = crate::library::all_games_for(view);
+        ["steam:2803639124", "steam:2975785097"].map(|id| games.iter().any(|g| g.id == id))
+    };
+    assert_eq!(listed(&seat), [false, false]);
+    let rows = serde_json::json!({SEAT: [2_803_639_124u32], "ffffffffffffffffffffffffffffffff": [2_975_785_097u32]});
+    std::fs::write(
+        tmp.path().join(pf_seats::steam::shortcuts::SEAT_FILE),
+        rows.to_string(),
+    )
+    .unwrap();
+    assert_eq!(listed(&seat), [true, false]);
+    assert_eq!(listed(&crate::library::View::default()), [true, true]);
 }
 
 /// The box's answers for [`SEAT_P`], then the seat's half of the test in a child.
@@ -1003,7 +1084,7 @@ async fn run_own_titles() {
     assert!(doom.get("launch").is_none(), "{doom}");
     let art = doom["art"]["hero"].as_str().unwrap_or_default();
     assert!(art.ends_with(&format!("&as={SEAT_P}")), "{art}");
-    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false));
+    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false, SEAT));
     assert!(crate::library::resolve_launch(&view, &id).is_none());
     let why = crate::library::launch_refusal(&view, &id).0;
     assert_eq!(why, "launch_title_not_on_desktop");

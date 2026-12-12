@@ -1,12 +1,18 @@
 //! Who may open a seat on a person's own account: the devices that proved the person is there,
-//! and the proofs they give. Pure: the caller passes the time.
+//! and what counts as proof. Pure: the caller passes the time.
 //!
-//! A password or key proof makes its device present: while it is connected, until [`GRACE_SECS`]
-//! after the door reports it left, and never past [`CAP_SECS`] from the unlock. Every presence
-//! ends with the session. `stay` lets a device rejoin a running session with no proof; a device
-//! with a `key` is admitted only while present, so a copy of its pairing key alone never reaches
-//! the seat. A key proof signs [`message`], over a challenge [`Challenges`] hands out once. The
-//! Linux backend keeps the list in `seats/<id>/devices.json`.
+//! A device proves it with the account's password or with a key it enrolled. After that the
+//! device is present: while it stays connected, for [`GRACE_SECS`] after the door reports that it
+//! left, and never longer than [`CAP_SECS`] after the unlock. When the session ends, every
+//! device's presence ends.
+//!
+//! - `stay` lets a device rejoin a running session without a new proof.
+//! - A device with a `key` is let on only while it is present. So a copy of its pairing key
+//!   alone never reaches the seat.
+//! - A key proof is a signature over [`message`], which includes a challenge that
+//!   [`Challenges`] hands out once.
+//!
+//! The Linux backend keeps each seat's device list in `seats/<id>/devices.json`.
 
 use crate::ipc::{Device, DeviceEntry, DeviceKind, KeyAlg, Needs, UnlockKey};
 use crate::model::SeatId;
@@ -32,7 +38,7 @@ pub const CHALLENGE_LIFE: Duration = Duration::from_secs(120);
 const MAX_NAME_CHARS: usize = 64;
 const MAX_RSA_KEY_BYTES: usize = 600;
 const MAX_SIGNATURE_BYTES: usize = 1024;
-/// What a key proof signs first (CONTRACT §3).
+/// What a key proof signs first; the multi-seat contract page lists the whole message.
 const CONTEXT: &[u8; 24] = b"punktfunk-seat-unlock-v1";
 
 /// A person's row's devices, as `devices.json` holds them.
@@ -147,7 +153,7 @@ impl DeviceList {
     }
 
     /// The key `fingerprint` enrolled for profile `id` on a profile lock, else its key from
-    /// before keys named their profile, which the first proof claims ([`crate::locks::Lock::proved`]).
+    /// before keys named their profile, which the first proof claims ([`crate::profile_locks::Lock::proved`]).
     pub fn key_for(&self, fingerprint: &str, id: &str) -> Option<&UnlockKey> {
         let entry = self.get(fingerprint)?;
         entry.keys.get(id).or(entry.key.as_ref())
@@ -458,7 +464,8 @@ mod tests {
         }
     }
 
-    /// The vector of CONTRACT §3: every implementation of the message carries it.
+    /// The vector in `clients/shared/profile-unlock-vectors.json`, which every implementation
+    /// of the message replays.
     #[test]
     fn the_signed_message_matches_the_contract_vector() {
         let challenge: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);

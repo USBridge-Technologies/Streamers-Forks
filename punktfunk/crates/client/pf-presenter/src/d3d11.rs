@@ -72,8 +72,8 @@ pub struct ImportSupport {
 }
 
 /// Planar slots on this vendor? A planar D3D11 import loses the Vulkan device on NVIDIA
-/// and on Intel however it is consumed, so both stay on the RGB ring. `knob`, when set,
-/// overrides it both ways.
+/// however it is consumed, and on Intel at the first frame, so both stay on the RGB ring.
+/// `knob`, when set, overrides it both ways.
 pub fn planar_allowed(vendor_id: u32, knob: Option<bool>) -> bool {
     knob.unwrap_or(!matches!(vendor_id, 0x10DE | 0x8086))
 }
@@ -289,8 +289,14 @@ impl ImportCache {
 
     /// Destroy every import of a generation other than `generation`; `true` if any slot went.
     /// Call only after the in-flight fence: a ring rebuild retires its slots and fences while
-    /// the last frame of the old generation may still be on the GPU.
+    /// the last frame of the old generation may still be on the GPU. With every import
+    /// current, which is every frame but a rebuild's, it returns at once.
     pub fn retire_stale(&mut self, device: &ash::Device, generation: u32) -> bool {
+        if self.entries.iter().all(|e| e.generation == generation)
+            && self.fences.iter().all(|e| e.generation == generation)
+        {
+            return false;
+        }
         let (keep, stale): (Vec<_>, Vec<_>) = self
             .entries
             .drain(..)

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the profile's home), the command the display runs for it, then reprieve, claim, prep and
 /// the launch hold. A title refused in the profile's view runs none of its prep. A title whose
 /// files never arrived is dropped and the client told why on `outcome`; the returned
-/// [`Prepared`](crate::session_launch::Prepared) has `declined` taken. `hdr`: the stream's.
+/// [`Prepared`](crate::session_launch::Prepared) has `declined` taken. `hdr`: the session's
+/// display is lit in HDR.
 pub(super) async fn prepare_launch(
     hello: &Hello,
     hdr: bool,
@@ -193,8 +194,15 @@ pub(super) async fn launch_session(
         plane: conn.plane(),
         preset: n.preset.clone(),
         profile: Some(who.profile_ref.clone()),
-        pad: n.welcome.gamepad,
-        pad_slots: Some(controls.pad_slots.clone()),
+        pads: crate::session_launch::Pads::Session {
+            kind: n.welcome.gamepad,
+            roster: Some(controls.pads.clone()),
+            device: controls.fingerprint.clone(),
+        },
+        screen: Some(hermir::Size {
+            width: n.welcome.mode.width,
+            height: n.welcome.mode.height,
+        }),
     };
     #[cfg(test)]
     super::tests::fail_at_launch(&conn, scope.life())?;
@@ -212,8 +220,8 @@ pub(super) async fn launch_session(
             ..
         },
     ) = prepare_launch(
-        &n.hello,
-        n.display_hdr,
+        &n.terms.hello,
+        n.terms.verdict.display_hdr,
         &n.resolved,
         &owner,
         outcome,
@@ -227,7 +235,7 @@ pub(super) async fn launch_session(
     scope.hold(
         target
             .as_ref()
-            .and(n.hello.launch.as_deref())
+            .and(n.terms.hello.launch.as_deref())
             .and_then(crate::library::audio_sessions_for)
             .map(|policy| crate::session_status::apply_audio_policy(policy, &client_label)),
     );

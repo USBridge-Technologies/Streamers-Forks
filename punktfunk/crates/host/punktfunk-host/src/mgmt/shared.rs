@@ -33,11 +33,17 @@ pub(crate) struct ApiError {
     pub(crate) params: Option<BTreeMap<String, String>>,
 }
 
+/// The code of a sentence for a person, carried to the place that answers with it: the host
+/// message `apierr_<code>`. A literal code is written here, so that a test finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Code(pub(crate) &'static str);
+
 impl ApiError {
-    /// A sentence for a person: `text` is the English of the message `apierr_<code>`.
-    pub(crate) fn coded(code: &str, text: impl Into<String>) -> Self {
+    /// A sentence for a person, named by its code alone: `error` is the English of the message
+    /// `apierr_<code>`, the code itself where a host has no such message.
+    pub(crate) fn coded(code: &str) -> Self {
         Self {
-            error: text.into(),
+            error: english(code, &BTreeMap::new()).unwrap_or_else(|| code.to_string()),
             code: Some(code.to_string()),
             params: None,
         }
@@ -52,11 +58,13 @@ impl ApiError {
         }
     }
 
-    /// Fills the placeholder `name`.
+    /// Fills the placeholder `name`, in `error` too.
     pub(crate) fn param(mut self, name: &str, value: impl ToString) -> Self {
-        self.params
-            .get_or_insert_with(BTreeMap::new)
-            .insert(name.to_string(), value.to_string());
+        let params = self.params.get_or_insert_with(BTreeMap::new);
+        params.insert(name.to_string(), value.to_string());
+        if let Some(said) = self.code.as_deref().and_then(|c| english(c, params)) {
+            self.error = said;
+        }
         self
     }
 
@@ -65,25 +73,37 @@ impl ApiError {
     }
 }
 
+/// The English of the host message `apierr_<code>` filled with `params`, whatever language the
+/// host runs in. `None` for a code with no message. A `count` param picks the plural form.
+pub(crate) fn english(code: &str, params: &BTreeMap<String, String>) -> Option<String> {
+    pf_l10n::with_language("en", || {
+        let message = pf_l10n::get(&format!("apierr_{code}"))?;
+        let args: Vec<(&str, &dyn std::fmt::Display)> = params
+            .iter()
+            .map(|(name, value)| (name.as_str(), value as &dyn std::fmt::Display))
+            .collect();
+        let count = params.get("count").and_then(|n| n.parse::<u64>().ok());
+        Some(match count {
+            Some(n) => message.format_count(n, &args),
+            None => message.format(&args),
+        })
+    })
+}
+
 /// A sentence for a person whose cause is an error chain: the chain goes to the log.
 pub(crate) fn api_error_logged(
     status: StatusCode,
     code: &str,
-    text: &str,
     e: &dyn std::fmt::Display,
 ) -> Response {
     tracing::warn!(code, error = %e, "management request failed");
-    api_error_coded(status, code, text)
+    api_error_coded(status, code)
 }
 
 /// The generic 500 for a failure whose only text is an error chain: the chain goes to the log.
 pub(crate) fn host_error(what: &str, e: &dyn std::fmt::Display) -> Response {
     tracing::warn!(error = %e, "{what}");
-    api_error_coded(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "host_error",
-        "The host hit an error",
-    )
+    api_error_coded(StatusCode::INTERNAL_SERVER_ERROR, "host_error")
 }
 
 /// Bulk-unpair result, shared by `/clients` and `/native/clients`.
@@ -101,9 +121,9 @@ pub(crate) fn api_error(status: StatusCode, message: &str) -> Response {
     ApiError::plain(message).respond(status)
 }
 
-/// A sentence for a person, with no placeholders: `text` is the English of `apierr_<code>`.
-pub(crate) fn api_error_coded(status: StatusCode, code: &str, text: &str) -> Response {
-    ApiError::coded(code, text).respond(status)
+/// A sentence for a person, with no placeholders: the message `apierr_<code>`.
+pub(crate) fn api_error_coded(status: StatusCode, code: &str) -> Response {
+    ApiError::coded(code).respond(status)
 }
 
 /// Runs `f` off the async worker. A worker that never finishes is logged and answers 500
@@ -119,29 +139,14 @@ where
     })
 }
 
-/// The 500 for the management worker `worker` that never finished.
+/// The 500 for the management worker `worker` that never finished. A worker with no message
+/// answers the generic 500.
 pub(super) fn worker_stopped(worker: &str) -> Response {
-    let text = match worker {
-        "action_check" => "The action check stopped responding.",
-        "emulator_manager" => "The emulator manager stopped responding.",
-        "install" => "The install stopped responding.",
-        "monitor_list" => "The monitor list stopped responding.",
-        "monitor_switch" => "The monitor switch stopped responding.",
-        "plugin_access" => "The plugin access worker stopped responding.",
-        "plugin_store" => "The plugin store stopped responding.",
-        "power_check" => "The power check stopped responding.",
-        "profile_store" => "The profile store stopped responding.",
-        "seat" => "The seat stopped responding.",
-        "seat_check" => "The seat check stopped responding.",
-        "seat_ledger" => "The seat ledger stopped responding.",
-        "seat_supervisor" => "The seat supervisor stopped responding.",
-        "seats" => "The seats stopped responding.",
-        "switch" => "The switch stopped responding.",
-        "windows_accounts" => "The Windows accounts stopped responding.",
-        _ => return host_error("management worker has no sentence", &worker),
-    };
     let code = format!("worker_{worker}_stopped");
-    api_error_coded(StatusCode::INTERNAL_SERVER_ERROR, &code, text)
+    if english(&code, &BTreeMap::new()).is_none() {
+        return host_error("management worker has no message", &worker);
+    }
+    api_error_coded(StatusCode::INTERNAL_SERVER_ERROR, &code)
 }
 
 /// `axum::Json` that rewraps rejections (400/422/415) in [`ApiError`].

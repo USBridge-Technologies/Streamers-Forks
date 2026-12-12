@@ -6,15 +6,19 @@
 
 use super::*;
 use crate::native::bitrate::EncoderCeiling;
+use crate::native::geometry::{Intent, Picture, Tenure, TenureCell};
 
-/// The mode and video format epoch `epoch` delivers, from the stream thread. `corrects`: the mode
-/// is not what the client was last told, so a client without `StreamConfig` gets a second
-/// `Reconfigured`.
+/// What epoch `epoch` delivers, from the stream thread's geometry, and its video format.
+/// `corrects`: the mode is not what the client was last told, so a client without
+/// `StreamConfig` gets a second `Reconfigured`.
 pub(crate) struct Delivered {
+    /// What the epoch runs: the client's ask, or the mode the source delivered.
+    pub(crate) intent: Intent,
     /// The display's mode, as captured: what the client asked for, not what is encoded.
-    pub(crate) mode: punktfunk_core::Mode,
-    /// The size the encoder takes the picture to: a view, a mirror's fit, or `mode`'s own.
-    pub(crate) encoded: (u32, u32),
+    pub(crate) delivered: punktfunk_core::Mode,
+    /// The size the encoder takes the picture to, at the rate delivered: a view, a mirror's fit,
+    /// or the captured size.
+    pub(crate) picture: Picture,
     pub(crate) format: punktfunk_core::quic::VideoFormat,
     pub(crate) epoch: u8,
     pub(crate) corrects: bool,
@@ -23,9 +27,6 @@ pub(crate) struct Delivered {
 /// The stream thread's answer to a codec ask: the codec it now encodes, or `None` when the
 /// rebuild failed and the old pipeline streams on.
 pub(crate) type FormatOutcome = Option<crate::encode::Codec>;
-
-/// An accepted mode ask: the display's mode and the view it is encoded at (`None` = the mode).
-pub(crate) type ModeAsk = (punktfunk_core::Mode, Option<(u32, u32)>);
 
 /// What the screens past the first tell the client, on the control stream.
 pub(crate) enum ScreenTell {
@@ -73,7 +74,7 @@ pub(crate) struct SessionShared {
     /// The encoder-applied rate, not the request. With [`Self::encoder_ceiling`] and
     /// [`Self::cadence_degraded`], the encoder truth a `SetBitrate` resolves against.
     pub(crate) live_bitrate: Arc<AtomicU32>,
-    /// A ceiling the encoder taught and re-tests (`0` = none). The data plane learns it; the
+    /// A ceiling the encoder taught and re-tests. The data plane learns it; the
     /// control task is the one place it decides an ask.
     pub(crate) encoder_ceiling: Arc<std::sync::Mutex<EncoderCeiling>>,
     /// While set, climbs are refused: more bits are not the fix.
@@ -109,6 +110,8 @@ pub(crate) struct SessionShared {
     /// A report window showed loss. The stream loop takes it and holds the encoder on
     /// confirmed references until ten seconds past the last.
     pub(crate) lossy_window: Arc<AtomicBool>,
+    /// No wave heals the client's decoder (`Feedback::no_wave`): the encoder starts none.
+    pub(crate) no_wave: Arc<AtomicBool>,
     /// The bring-up ramp's window: probe requests are served on the bound data plane without
     /// the control task's spacing until the send thread takes the session (`stream::ramp`).
     /// Open from the handshake, because the client asks as soon as its session starts.
@@ -124,35 +127,13 @@ pub(crate) struct SessionShared {
     pub(crate) offload_switch: Arc<AtomicBool>,
     /// Screens past the first: their keyframe asks and the first screen's share of the video.
     pub(crate) screens: Arc<ScreenWire>,
-    /// The display this session joined ([`joined_display`]): the control task refuses a
-    /// switch while [`joined_held`]. The stream loop writes it with each capture it adopts.
-    pub(crate) joined_display: Arc<AtomicU64>,
+    /// The display the stream last adopted: the control task refuses a switch while it is
+    /// held. A joiner's is held until its stream knows the display it joined.
+    pub(crate) tenure: Arc<TenureCell>,
 }
 
 /// [`SessionShared::acked`] before the client confirmed a frame.
 pub(crate) const NONE_ACKED: u64 = u64::MAX;
-
-/// [`SessionShared::joined_display`] of a joiner whose display generation is not known yet.
-pub(crate) const JOINED_UNSEEN: u64 = u64::MAX;
-
-/// [`SessionShared::joined_display`] of a session on display `generation`: `0` when it streams
-/// its own, which a mode switch may change.
-pub(crate) fn joined_display(joined: bool, generation: Option<u64>) -> u64 {
-    if joined {
-        generation.unwrap_or(JOINED_UNSEEN)
-    } else {
-        0
-    }
-}
-
-/// A display this session joined is not its to change: another session holds it, its
-/// generation is not known, or the host is not Linux, where alone a joiner builds its own.
-pub(crate) fn joined_held(joined: u64) -> bool {
-    joined != 0
-        && (joined == JOINED_UNSEEN
-            || !cfg!(target_os = "linux")
-            || crate::vdisplay::registry::shared(joined))
-}
 
 /// `ShardPayloadAck`s held for the wire-MTU watcher: one change is in flight at a time, and
 /// only a grow drains them, so more are a client's noise and drop.
@@ -164,13 +145,39 @@ pub(crate) type ResendFn = Box<dyn Fn(u32, Vec<u16>) -> bool + Send>;
 /// [`SessionShared::arrival_poke`]: the running capturer's poke, `None` without one.
 pub(crate) type ArrivalPoke = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
+/// What a mode ask says of the size its picture has on the client's glass and of the whole
+/// monitor it is on, each in millimetres. `None` keeps the size the session holds;
+/// `Some(None)` is glass of no known size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SizesOnGlass {
+    pub(crate) picture: Option<Option<(u16, u16)>>,
+    pub(crate) monitor: Option<Option<(u16, u16)>>,
+}
+
+impl SizesOnGlass {
+    /// The sizes `params` holds once every `ask`, oldest first, is taken into them.
+    pub(crate) fn settle(
+        asks: impl Iterator<Item = SizesOnGlass>,
+        params: &mut crate::vdisplay::SessionParams,
+    ) {
+        for ask in asks {
+            params.display_mm = ask.picture.unwrap_or(params.display_mm);
+            params.monitor_mm = ask.monitor.unwrap_or(params.monitor_mm);
+        }
+    }
+}
+
 /// The control task's halves.
 pub(crate) struct ControlEnds {
-    pub(crate) reconfig_tx: std::sync::mpsc::Sender<ModeAsk>,
+    pub(crate) reconfig_tx: std::sync::mpsc::Sender<Intent>,
+    /// What an accepted mode ask says of the glass its picture is on. Sent before the ask on
+    /// `reconfig_tx`, and only for an ask that states a size.
+    pub(crate) glass_tx: std::sync::mpsc::Sender<SizesOnGlass>,
     /// A codec ask the control task vetted; [`FormatOutcome`] comes back on `format_result_rx`.
     pub(crate) format_tx: std::sync::mpsc::Sender<crate::encode::Codec>,
     pub(crate) format_result_rx: tokio::sync::mpsc::UnboundedReceiver<FormatOutcome>,
-    pub(crate) keyframe_tx: std::sync::mpsc::Sender<()>,
+    /// A keyframe ask, with the anchor it names as failed when it names one.
+    pub(crate) keyframe_tx: std::sync::mpsc::Sender<Option<u32>>,
     /// LTR-RFI: the encode loop prefers `invalidate_ref_frames` over a full IDR when it can.
     pub(crate) rfi_tx: std::sync::mpsc::Sender<(u32, u32)>,
     pub(crate) bitrate_tx: std::sync::mpsc::Sender<u32>,
@@ -192,10 +199,12 @@ pub(crate) struct ControlEnds {
 
 /// The stream thread's halves.
 pub(crate) struct StreamEnds {
-    pub(crate) reconfig: std::sync::mpsc::Receiver<ModeAsk>,
+    pub(crate) reconfig: std::sync::mpsc::Receiver<Intent>,
+    /// [`ControlEnds::glass_tx`]: what the asks on `reconfig` said, oldest first.
+    pub(crate) glass: std::sync::mpsc::Receiver<SizesOnGlass>,
     pub(crate) format_rx: std::sync::mpsc::Receiver<crate::encode::Codec>,
     pub(crate) format_result_tx: tokio::sync::mpsc::UnboundedSender<FormatOutcome>,
-    pub(crate) keyframe: std::sync::mpsc::Receiver<()>,
+    pub(crate) keyframe: std::sync::mpsc::Receiver<Option<u32>>,
     /// Lost-frame range `(first, last)`.
     pub(crate) rfi: std::sync::mpsc::Receiver<(u32, u32)>,
     pub(crate) bitrate_rx: std::sync::mpsc::Receiver<u32>,
@@ -235,15 +244,17 @@ pub(crate) struct SessionWiring {
 }
 
 impl SessionWiring {
-    /// Seeded from what Welcome promised. Synthetic-abr aliases `fec_requested` to
-    /// `fec_target`: it re-derives frame bytes from FEC every frame and has no retarget to
-    /// coordinate.
+    /// Seeded from what Welcome promised and the session's `tenure`. Synthetic-abr aliases
+    /// `fec_requested` to `fec_target`: it re-derives frame bytes from FEC every frame and has no
+    /// retarget to coordinate.
     pub(crate) fn new(
         welcome: &Welcome,
+        tenure: &Tenure,
         source: Punktfunk1Source,
         ports: crate::send_pacing::Ports,
     ) -> SessionWiring {
         let (reconfig_tx, reconfig) = std::sync::mpsc::channel();
+        let (glass_tx, glass) = std::sync::mpsc::channel();
         let (format_tx, format_rx) = std::sync::mpsc::channel();
         let (format_result_tx, format_result_rx) = tokio::sync::mpsc::unbounded_channel();
         let (keyframe_tx, keyframe) = std::sync::mpsc::channel();
@@ -268,6 +279,7 @@ impl SessionWiring {
         SessionWiring {
             control: ControlEnds {
                 reconfig_tx,
+                glass_tx,
                 format_tx,
                 format_result_rx,
                 keyframe_tx,
@@ -286,6 +298,7 @@ impl SessionWiring {
             },
             stream: StreamEnds {
                 reconfig,
+                glass,
                 format_rx,
                 format_result_tx,
                 keyframe,
@@ -323,12 +336,13 @@ impl SessionWiring {
                 resend: Arc::default(),
                 acked: Arc::new(AtomicU64::new(NONE_ACKED)),
                 lossy_window: Arc::default(),
+                no_wave: Arc::default(),
                 ramp_open: Arc::new(AtomicBool::new(
                     welcome.host_caps2 & punktfunk_core::quic::HOST_CAP2_RAMP != 0,
                 )),
                 cursor_client_draws: Arc::new(AtomicBool::new(true)),
                 screens: Arc::new(ScreenWire::new()),
-                joined_display: Arc::new(AtomicU64::new(0)),
+                tenure: Arc::new(TenureCell::new(tenure)),
             },
         }
     }

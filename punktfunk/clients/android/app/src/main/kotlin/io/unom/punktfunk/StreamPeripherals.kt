@@ -17,7 +17,7 @@ import io.unom.punktfunk.kit.NativeBridge
 import io.unom.punktfunk.kit.PadSensors
 import io.unom.punktfunk.kit.Sc2Capture
 import io.unom.punktfunk.kit.SessionAccess
-import io.unom.punktfunk.kit.SessionEndReason
+import io.unom.punktfunk.kit.SessionEndClass
 import io.unom.punktfunk.kit.Shortcuts
 import io.unom.punktfunk.models.ActiveSession
 import io.unom.punktfunk.kit.deviceBodyVibrator
@@ -43,7 +43,7 @@ internal class StreamPeripherals(
     private val videoView: () -> SurfaceView?,
     private val containerSize: () -> IntSize,
     private val video: () -> VideoFrame,
-    private val onSessionEnded: (SessionEndReason) -> Unit,
+    private val onSessionEnded: (SessionEndClass) -> Unit,
 ) {
     private val handle = session.handle
     private val settings = session.settings
@@ -64,8 +64,12 @@ internal class StreamPeripherals(
     /** A pad or the keyboard fired a shortcut the router does not act on itself ([fireShortcut]). */
     var onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Unit)? = null
 
+    /** The key row's modifiers ([KeyRow]), which the system keyboard's keys go under too. */
+    val keyLatch = KeyLatch { vk, down -> NativeBridge.nativeSendKey(handle, vk, down, 0) }
+
     fun start() {
         activity?.streamHandle = handle // route hardware keys to this session
+        activity?.keyLatch = keyLatch
         // Multi-controller router: a stable wire pad index per connected controller, per-device axis
         // state, Arrival/Remove on hot-plug, and feedback routed back by pad index. Forwards every
         // controller (Automatic). Built here, released on dispose.
@@ -81,9 +85,9 @@ internal class StreamPeripherals(
         ui.padPresent = Gamepad.pads().isNotEmpty()
         // End stream from a pad (by default the exit chord held 1 s) is a deliberate quit: signal
         // it so the host skips the keep-alive linger, unlike a host-ended / backgrounded drop.
-        activity?.requestStreamExit = { NativeBridge.nativeDisconnectQuit(handle); onSessionEnded(SessionEndReason.LOCAL) }
+        activity?.requestStreamExit = { NativeBridge.nativeDisconnectQuit(handle); onSessionEnded(SessionEndClass.LOCAL) }
         router.onExitChord = { activity?.requestStreamExit?.invoke() }
-        // "Hold to quit…" while an End stream hold counts down. Runs on the main thread.
+        // "Keep holding to leave…" while an End stream hold counts down. Runs on the main thread.
         router.onExitArmed = { armed -> ui.exitArming = armed }
         // A captured Sony pad whose motion this session cannot carry. Fires once per pad, at the
         // moment it is claimed, on the main thread.
@@ -143,6 +147,8 @@ internal class StreamPeripherals(
                     intArrayOf(map.x(cx), map.y(cy), map.width, map.height, if (onPicture) 1 else 0)
                 }
             },
+            touchpad = { ui.touchpad },
+            takenBack = activity?.takenBack ?: TakenBack(),
         )
         mouse.onRequestCapture = {
             // The grab needs the (focusable) capture view: focus it, then ask. Posted so a
@@ -150,7 +156,7 @@ internal class StreamPeripherals(
             keyCapture()?.let { v ->
                 v.post {
                     v.requestFocus()
-                    v.requestPointerCapture()
+                    mouse.grab(v)
                 }
             }
         }
@@ -238,9 +244,9 @@ internal class StreamPeripherals(
         }
         // A Bluetooth controller's OWN gyro, through the platform sensor framework (API 31+):
         // a BT DualSense / DS4 / Switch Pro / 8BitDo is an ordinary InputDevice, so none of the
-        // capture links below ever sees it and its motion used to go nowhere at all. No separate
-        // setting — this is the pad's own IMU doing what the pad is for, and unlike the USB
-        // captures it claims nothing; forwarding being off is the only thing that silences it.
+        // capture links below ever sees it. No separate setting — this is the pad's own IMU doing
+        // what the pad is for, and unlike the USB captures it claims nothing; forwarding being
+        // off is the only thing that silences it.
         padSensors = if (settings.gamepadForwarding) {
             PadSensors(router).also { it.start() }
         } else {
@@ -298,8 +304,8 @@ internal class StreamPeripherals(
         }
         // Sony pad capture (DualSense / Edge / DualShock 4, opt-out): claim a USB-connected
         // pad's HID interface and drive it directly — rumble without a kernel force-feedback
-        // driver, plus adaptive triggers, lightbar, player LEDs and gyro/touchpad, none of which
-        // the InputDevice path can render (no platform API for any of them). Uncaptured (toggle
+        // driver, plus adaptive triggers (no platform API), the touchpad, and lightbar, player
+        // LEDs (platform path: API 33+) and gyro (API 31+). Uncaptured (toggle
         // off / permission denied / Bluetooth) the pad stays on the ordinary InputDevice path —
         // the automatic fallback. Host feedback routes back through feedback.sink; the claim
         // frees the pad's InputDevice slot itself (see DsCapture.startUsb), so the wire index
@@ -338,9 +344,9 @@ internal class StreamPeripherals(
                     override fun stop(pad: Int) = NativeBridge.nativeStopPadAudio(handle, pad)
                 }
             }
-            // Its OWN action, not the Controllers screen's [DS_USB_PERMISSION_ACTION] — that one is
-            // registered by MainActivity and the console shell too, and a stream must not answer
-            // their grants. requestCode 2: 0/1 are the SC2 stream/menu grants.
+            // Its OWN action, not [DS_USB_PERMISSION_ACTION] — the Controllers screen, MainActivity
+            // and the console shell request their grants with that one, and a stream must not
+            // answer them. requestCode 2: 0/1 are the SC2 stream/menu grants.
             ds.findUsbDevice()?.let { usbDev ->
                 dsUsbReceiver = requestUsbCapture(
                     context, usbDev, "io.unom.punktfunk.DS_USB_PERMISSION", 2, "Sony pad", ds::startUsb,
@@ -384,10 +390,10 @@ internal class StreamPeripherals(
             if (!pointerOk) m.release()
         }
         activity?.remotePointer?.setGranted(pointerOk)
-        // Mic revoked mid-session: stop the capture — the host detaches its end regardless, and
-        // an open mic (with the platform's recording indicator lit) feeding a plane the host
-        // drops would be the worst kind of lie. Not restarted on a re-grant: the host attaches
-        // the mic service at session setup only, so a fresh session is the honest offer.
+        // Mic revoked mid-session: stop the capture. The host drops mic frames against the live
+        // grant, and an open mic (with the platform's recording indicator lit) feeding a plane
+        // the host drops would be the worst kind of lie. Not restarted here on a re-grant, though
+        // the host would forward again.
         if (grants and SessionAccess.MIC == 0 && ui.micRunning) stopMic()
     }
 
@@ -417,6 +423,8 @@ internal class StreamPeripherals(
         activity?.ringKeys = null // a session torn down with the ring up must not keep the keys
         activity?.keyShortcuts = null
         activity?.fireShortcut = null
+        keyLatch.release()
+        activity?.keyLatch = null
         router.onMotionUnreachable = null // same: no notice raised by a slot closing at teardown
         router.release() // flush every slot (nothing sticks host-side) + drop the hot-plug listener
         activity?.gamepadRouter = null

@@ -81,7 +81,8 @@ const LITERAL: &[Rule] = &[
 /// shrinks, and an entry that no longer draws fails the test.
 const LITERAL_DEBT: &[(&str, &str)] = &[];
 
-/// Messages that overflow under the pseudo-language today, by key. Waits for the wording pass.
+/// Messages that overflow under the pseudo-language, by key. Each entry is a gap to close; an
+/// entry that fits again fails the test.
 const OVERFLOW_DEBT: &[(&str, &str)] = &[];
 
 const UNITS: &[&str] = &[
@@ -422,17 +423,7 @@ fn game(i: usize, title: &str) -> crate::library::LibraryGame {
         id: format!("steam:{i}"),
         title: title.to_owned(),
         store: "steam".into(),
-        launcher: false,
-        icon: String::new(),
-        platform: None,
-        developer: None,
-        year: None,
-        genres: Vec::new(),
-        stats: None,
-        running: false,
-        endable: false,
-        install: None,
-        overrides: None,
+        ..Default::default()
     }
 }
 
@@ -506,7 +497,9 @@ fn home(g: &mut Gate) {
     s.set_connecting(Some("Elden Ring".into()));
     g.look(&mut s, "connecting", true);
     s.set_connecting(None);
-    s.session_failed("Connection timed out");
+    s.session_ended(pf_client_core::connect::ConnectOutcome::ConnectFailed(
+        "Connection timed out".into(),
+    ));
     g.look(&mut s, "toast", true);
 
     use crate::model::{SpeedPhase, SpeedStatus};
@@ -590,7 +583,11 @@ fn forms(g: &mut Gate) {
     let steambox = hosts()[2].clone();
     let (mut s, _console, _library) = g.shell(vec![
         Screen::Home(HomeScreen::new()),
-        Screen::Pair(crate::screens::pair::PairScreen::new(&steambox, "deck")),
+        Screen::Pair(crate::screens::pair::PairScreen::new(
+            &steambox,
+            "deck",
+            crate::screens::pair::Offer::Any,
+        )),
     ]);
     g.look(&mut s, "pair", true);
     press(&mut s, &[MenuEvent::Confirm]);
@@ -805,7 +802,7 @@ fn pushed(g: &mut Gate) {
             Screen::BindPreset(crate::screens::bind_preset::BindPresetScreen::new(
                 "aa11".into(),
                 "Living Room PC".into(),
-                vec![("p1".into(), "Gaming rig".into())],
+                vec![crate::store::PresetEntry::named("p1", "Gaming rig")],
             )),
         ),
         (
@@ -834,8 +831,8 @@ fn pushed(g: &mut Gate) {
             )),
         ),
         (
-            "shortcut editor",
-            Screen::ShortcutEditor(crate::screens::shortcut_editor::ShortcutEditorScreen::new(
+            "key combination editor",
+            Screen::KeyComboEditor(crate::screens::key_combo_editor::KeyComboEditorScreen::new(
                 &ctx,
                 None,
                 Default::default(),

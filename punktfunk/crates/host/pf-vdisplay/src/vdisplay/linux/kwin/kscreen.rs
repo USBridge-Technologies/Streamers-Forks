@@ -16,7 +16,7 @@ use crate::layout::Rect;
 use std::time::Duration;
 
 /// Re-enable outputs `exclusive` disabled, via `kscreen-doctor` — fallback when
-/// [`crate::kwin::mgmt::reenable_outputs`] reports the compositor did not answer.
+/// [`crate::kwin::mgmt::reenable_outputs`] declines.
 /// The registry runs this when the group's last member drops, before reclaiming that
 /// member's output, so KWin never sees zero enabled outputs.
 ///
@@ -228,7 +228,7 @@ fn output_active_size(o: &serde_json::Value) -> Option<(u32, u32)> {
 
 /// Parse `kscreen-doctor -j` into the shared monitor type. Split from the process
 /// call so the mapping can be tested against captured JSON. Mirrors the in-process
-/// contract: disabled outputs report zeroed geometry, `primary` accepts `priority: 1`
+/// contract: a disabled output reports a zero mode, `primary` accepts `priority: 1`
 /// or `primary: true`, list sorted by desktop position.
 fn monitors_from_kscreen_json(doc: &serde_json::Value) -> Vec<crate::monitors::PhysicalMonitor> {
     let Some(outputs) = doc.get("outputs").and_then(|o| o.as_array()) else {
@@ -245,7 +245,17 @@ fn monitors_from_kscreen_json(doc: &serde_json::Value) -> Vec<crate::monitors::P
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0) as i32
             };
+            let scale = o
+                .get("scale")
+                .and_then(|v| v.as_f64())
+                .filter(|s| *s > 0.0)
+                .unwrap_or(1.0);
+            // KScreen's rotation 2 is left and 8 is right: a quarter turn either way.
+            let turned = matches!(o.get("rotation").and_then(|r| r.as_u64()), Some(2 | 8));
             Some(crate::monitors::PhysicalMonitor {
+                extent: mode
+                    .filter(|_| turned)
+                    .map(|m| super::mgmt::turned((m.0, m.1), scale)),
                 managed: connector.starts_with(MANAGED_PREFIX),
                 description: crate::monitors::describe(
                     o.get("vendor").and_then(|v| v.as_str()).unwrap_or(""),
@@ -257,11 +267,7 @@ fn monitors_from_kscreen_json(doc: &serde_json::Value) -> Vec<crate::monitors::P
                 refresh_mhz: mode.map(|m| m.2).unwrap_or(0),
                 x: coord("x"),
                 y: coord("y"),
-                scale: o
-                    .get("scale")
-                    .and_then(|v| v.as_f64())
-                    .filter(|s| *s > 0.0)
-                    .unwrap_or(1.0),
+                scale,
                 primary: o.get("primary").and_then(|p| p.as_bool()).unwrap_or(false)
                     || o.get("priority").and_then(|p| p.as_u64()) == Some(1),
                 enabled: o.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false),

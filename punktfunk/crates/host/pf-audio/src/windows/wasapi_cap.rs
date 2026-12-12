@@ -19,7 +19,6 @@
 use super::capture_policy::{CaptureStats, FightDamper, FIGHT_BACKOFF};
 use super::{audio_control, voice_route, wiring_plan, AudioCapturer, SAMPLE_RATE};
 use anyhow::{anyhow, Context, Result};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -250,8 +249,8 @@ fn capture_thread(
         let _ = ready.send(Err(e));
         return Ok(());
     }
-    // Must wake on the engine event every ~10 ms or the loopback buffer wraps. Same MMCSS +
-    // `THREAD_PRIORITY_HIGHEST` boost as the paced sender; a no-op if refused.
+    // Must wake on the engine event every ~10 ms or the loopback buffer wraps. MMCSS +
+    // `THREAD_PRIORITY_HIGHEST`, the capture/encode tier; a no-op if refused.
     pf_frame::thread_qos::boost_thread_priority(true);
     let mut live = LiveCapture::new();
     // Each pass is one plan, open and loop. First open gets [`FIRST_OPEN_ATTEMPTS`] tries
@@ -428,7 +427,7 @@ fn silent_loopback(name: &str, id: &str) -> bool {
 
 /// Current default render endpoint (`None` on enumeration failure — a miss must not kill capture).
 fn default_render(en: &DeviceEnumerator) -> Option<(Device, String)> {
-    let d = en.get_default_device(&Direction::Render).ok()?;
+    let d = en.get_default_device(Direction::Render).ok()?;
     let id = d.get_id().ok()?;
     Some((d, id))
 }
@@ -569,7 +568,9 @@ impl DefaultWatch {
             return None;
         }
         if keep_default {
-            tracing::info!("default render device changed (PUNKTFUNK_KEEP_DEFAULT) — following it");
+            tracing::info!(
+                "default render device changed while the host default is kept — following it"
+            );
             return Some(Next::Reopen(TargetMode::Follow));
         }
         match judge_default(wiring, &nid) {
@@ -650,8 +651,8 @@ fn prepare_plan(mode: TargetMode) -> OpenPlan {
             }
         }
     }
-    // Last resort belongs to the plan's pick: a capture that follows the default never lands on
-    // Steam Speakers, because `judge_default` calls them `excluded_from_loopback`.
+    // Last resort belongs to the plan's pick. The watchdog follows a default only when
+    // `judge_default` passes it, which Steam Speakers never do; `keep_default` follows any.
     let last_resort = bind_plan && wired.wiring.loopback_last_resort;
     OpenPlan {
         wired,
@@ -750,7 +751,7 @@ fn open_loopback(
     let desired = WaveFormat::new(
         32,
         32,
-        &SampleType::Float,
+        SampleType::Float,
         open_hz as usize,
         channels as usize,
         Some(mask),
@@ -765,7 +766,7 @@ fn open_loopback(
     };
     let used_period = default_period;
     audio_client
-        .initialize_client(&desired, &Direction::Capture, &stream_mode)
+        .initialize_client(&desired, Direction::Capture, stream_mode, None)
         .context("initialize loopback client")?;
     let h_event = audio_client.set_get_eventhandle().context("event handle")?;
     let capture_client = audio_client
@@ -827,8 +828,9 @@ fn host_output(
         NOTED.call_once(|| {
             tracing::warn!(
                 "voice chat on the host is set, but this capture parked no host output to pin \
-                 voice apps to (PUNKTFUNK_KEEP_DEFAULT, a seat, or the default already was the \
-                 sink) — voice apps stay on the default and reach the stream"
+                 voice apps to (follow_default mode, a session's keep-host-audio ask, a seat, \
+                 or the default already was the sink) — voice apps stay on the default and \
+                 reach the stream"
             )
         });
     }
@@ -871,12 +873,14 @@ fn converge_default(
     }
 }
 
-/// Reads every ready packet into `bytes`, zeroing SILENT ones, and scores holes and empty
-/// reads. `true` when any packet was ready. `scratch` is the reused packet buffer: a release
-/// failure on a lost device comes back as `Err`, where the deque read panics.
+/// Appends every ready packet to `samples` as `f32`, silence for a SILENT one, and scores
+/// holes and empty reads. `true` when any packet was ready. `scratch` is the reused packet
+/// buffer, read with `read_from_device`: a release failure on a lost device comes back as
+/// `Err`, where `read_from_device_to_deque` panics. A packet holds whole frames, so `samples`
+/// does too.
 fn read_packets(
     capture: &wasapi::AudioCaptureClient,
-    bytes: &mut VecDeque<u8>,
+    samples: &mut Vec<f32>,
     scratch: &mut Vec<u8>,
     block_align: usize,
     gaps: &mut LoopbackGaps,
@@ -888,15 +892,12 @@ fn read_packets(
             Ok(Some(0)) | Ok(None) => return Ok(saw),
             Ok(Some(n)) => {
                 saw = true;
-                let before = bytes.len();
                 scratch.resize(n as usize * block_align, 0);
                 let (read, info) = capture.read_from_device(scratch).context("read loopback")?;
-                bytes.extend(&scratch[..read as usize * block_align]);
+                let packet = &scratch[..read as usize * block_align];
                 // WASAPI: a SILENT packet's data is not defined; it is silence.
-                if info.flags.silent {
-                    bytes.range_mut(before..).for_each(|b| *b = 0);
-                }
-                let frames = ((bytes.len() - before) / block_align) as u64;
+                append_f32(samples, packet, info.flags.silent);
+                let frames = (packet.len() / block_align) as u64;
                 if frames == 0 {
                     // Packet-ready then zero frames: a spinning tap looks like a quiet desktop.
                     stats.missed_dequeues += 1;
@@ -912,6 +913,19 @@ fn read_packets(
             }
             Err(e) => return Err(anyhow!("get_next_packet_size: {e}")),
         }
+    }
+}
+
+/// `packet`'s little-endian `f32` samples onto `out`, or as many zeros when it is `silent`.
+pub(super) fn append_f32(out: &mut Vec<f32>, packet: &[u8], silent: bool) {
+    if silent {
+        out.resize(out.len() + packet.len() / 4, 0.0);
+    } else {
+        out.extend(
+            packet
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
     }
 }
 
@@ -939,7 +953,7 @@ fn run_loop(
 
     // 4 bytes per f32 sample, interleaved.
     let block_align = channels as usize * 4;
-    let mut bytes: VecDeque<u8> = VecDeque::new();
+    let mut samples: Vec<f32> = Vec::new();
     let mut scratch: Vec<u8> = Vec::new();
     let mut last_fp_check = Instant::now();
     // 30 s with zero packets: a broken loopback looks like a quiet desktop. Info, not warn —
@@ -967,7 +981,7 @@ fn run_loop(
         voice.tick();
         saw_packets |= read_packets(
             &opened.capture,
-            &mut bytes,
+            &mut samples,
             &mut scratch,
             block_align,
             &mut gaps,
@@ -977,7 +991,7 @@ fn run_loop(
             silence_noted = true;
             if open.last_resort {
                 tracing::warn!(device = %opened.dev_name,
-                    "no audio captured in the first 30 s from the LAST-RESORT loopback — the \
+                    "no audio captured in the first 30 s from the last-resort loopback — the \
                      Steam Streaming Speakers' loopback is known-silent, so desktop audio is \
                      most likely not reaching the client; attach any output device to give the \
                      plan a working endpoint (it re-plans on the change)");
@@ -985,16 +999,11 @@ fn run_loop(
                 tracing::info!(device = %opened.dev_name,
                     "no audio captured in the first 30 s — fine if the host is quiet; if it \
                      should be playing audio, this endpoint's loopback may be broken (set \
-                     PUNKTFUNK_HOST_AUDIO=1 to prefer real hardware)");
+                     audio_output_mode = host_and_client to prefer real hardware)");
             }
         }
-        let whole = (bytes.len() / block_align) * block_align;
-        if whole > 0 {
-            let raw: Vec<u8> = bytes.drain(..whole).collect();
-            let mut samples = Vec::with_capacity(whole / 4);
-            for c in raw.chunks_exact(4) {
-                samples.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-            }
+        if !samples.is_empty() {
+            let samples = std::mem::take(&mut samples);
             stats.observe(&samples, channels);
             if let Some(p) = playthrough.as_mut() {
                 p.write(&samples);
@@ -1071,7 +1080,7 @@ impl Playthrough {
         let desired = WaveFormat::new(
             32,
             32,
-            &SampleType::Float,
+            SampleType::Float,
             rate_hz as usize,
             channels as usize,
             Some(mask),
@@ -1083,13 +1092,13 @@ impl Playthrough {
             buffer_duration_hns: default_period * 3,
         };
         client
-            .initialize_client(&desired, &Direction::Render, &mode)
+            .initialize_client(&desired, Direction::Render, mode, None)
             .context("initialize playthrough render client")?;
         let render = client
             .get_audiorenderclient()
             .context("IAudioRenderClient")?;
         let frames = client.get_buffer_size().context("buffer size")? as usize;
-        let _ = render.write_to_device(frames, &vec![0u8; frames * channels as usize * 4], None);
+        let _ = render.write_to_device(&vec![0u8; frames * channels as usize * 4], None);
         client.start_stream().context("start playthrough stream")?;
         Ok((
             Playthrough {
@@ -1114,7 +1123,7 @@ impl Playthrough {
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
-        if let Err(e) = self.render.write_to_device(n, &bytes, None) {
+        if let Err(e) = self.render.write_to_device(&bytes, None) {
             tracing::debug!(error = %e, "playthrough write");
         }
     }
@@ -1139,9 +1148,8 @@ enum DefaultKind {
     Unknown,
 }
 
-/// Resolve via [`super::pad_endpoint::open_wasapi_device`], not `DeviceEnumerator::get_device`:
-/// that handed `GetDevice` a freed string through 0.23, and a miss here silently downgrades a
-/// capturable default to `Unknown`. Keep one resolution path — see the helper.
+/// Resolve via [`super::pad_endpoint::open_wasapi_device`], the one resolution path: a miss
+/// here silently downgrades a capturable default to `Unknown`.
 fn judge_default(wiring: &wiring_plan::Wiring, id: &str) -> DefaultKind {
     let Ok(dev) = super::pad_endpoint::open_wasapi_device(id) else {
         return DefaultKind::Unknown;
@@ -1168,7 +1176,7 @@ fn judge_default(wiring: &wiring_plan::Wiring, id: &str) -> DefaultKind {
 mod tests {
     use super::*;
 
-    /// The seat rule may only add plan binding. Every console verdict is what it always was.
+    /// The seat rule may only add plan binding. Off a seat, both are `Assert && !keep_default`.
     #[test]
     fn a_seat_binds_the_plan_and_still_parks_nothing() {
         for keep in [false, true] {

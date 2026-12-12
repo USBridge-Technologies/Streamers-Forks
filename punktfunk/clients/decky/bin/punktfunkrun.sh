@@ -7,7 +7,7 @@
 # which only attaches to reaper's descendants — see gamescope#484). So the Decky plugin
 # launches THIS script through SteamClient.Apps.RunGame; the script then runs the client,
 # which inherits the shortcut's AppID and is focused. Launching the client directly from the
-# (root) Decky backend produces an unfocused, invisible window.
+# Decky backend produces an unfocused, invisible window.
 #
 # Per-session parameters arrive as environment variables, set as the shortcut's Steam launch
 # options by the plugin (SteamClient.Apps.SetAppLaunchOptions), so ONE generic shortcut serves
@@ -23,6 +23,9 @@
 #   PF_CLIENT_BIN  absolute path of a NATIVE client  (optional; set by the plugin when it
 #                  resolved a non-flatpak install — then the client is run directly and
 #                  PF_APPID/PF_FLATPAK are unused)
+#   PF_LOCAL   non-empty = a title of this device's own library: exec `$PF_HOST_BIN play`,
+#              which asks the host what to run from Steam's SteamGameId
+#   PF_HOST_BIN    absolute path of this device's punktfunk-host  (required with PF_LOCAL)
 #
 # A REFERENCE, NEVER A VALUE. Host refs and preset ids are the only things that ride this
 # channel; no resolution, bitrate or codec ever does. The client resolves both against its own
@@ -33,15 +36,23 @@
 # WAYLAND_DISPLAY / XDG_RUNTIME_DIR are already correct for gamescope.
 #
 # NO EXEC BIT REQUIRED: the Steam shortcut's exe is `/bin/sh` and this script rides behind
-# `%command%` as an argument (see src/steam.ts). Decky extracts plugin zips without preserving
-# permission bits and ~/homebrew/plugins is root-owned (the unprivileged plugin backend can't
-# chmod), so the launch path must never depend on +x. Keep this script POSIX-sh clean.
+# `%command%` as an argument (see src/steam/shortcuts.ts). Decky extracts plugin zips without
+# preserving permission bits and ~/homebrew/plugins is root-owned (the unprivileged plugin
+# backend can't chmod), so the launch path must never depend on +x. Keep this script POSIX-sh
+# clean.
 set -u
+
+# The game `play` starts needs Steam's library path and preload, which the cleanup below takes
+# from the host binary. `play` puts these back for its child; an unset one stays unset.
+if [ -n "${PF_LOCAL:-}" ]; then
+    [ -n "${LD_LIBRARY_PATH+x}" ] && export PF_STEAM_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+    [ -n "${LD_PRELOAD+x}" ] && export PF_STEAM_LD_PRELOAD="$LD_PRELOAD"
+fi
 
 APPID="${PF_APPID:-io.unom.punktfunk}"
 FLATPAK="${PF_FLATPAK:-flatpak}"
 # A Deck still on the CamelCase id runs that until its next client update rebases it.
-if [ -z "${PF_APPID:-}" ] && [ -z "${PF_CLIENT_BIN:-}" ] \
+if [ -z "${PF_LOCAL:-}" ] && [ -z "${PF_APPID:-}" ] && [ -z "${PF_CLIENT_BIN:-}" ] \
     && ! "$FLATPAK" info "$APPID" >/dev/null 2>&1 \
     && "$FLATPAK" info io.unom.Punktfunk >/dev/null 2>&1; then
     APPID=io.unom.Punktfunk
@@ -54,6 +65,15 @@ if [ -n "${SYSTEM_LD_LIBRARY_PATH+x}" ]; then
     export LD_LIBRARY_PATH="$SYSTEM_LD_LIBRARY_PATH"
 fi
 unset LD_PRELOAD
+
+if [ -n "${PF_LOCAL:-}" ]; then
+    if [ -z "${PF_HOST_BIN:-}" ]; then
+        echo "punktfunkrun: PF_HOST_BIN is not set (the plugin sets it with PF_LOCAL)" >&2
+        exit 2
+    fi
+    echo "punktfunkrun: play on this device, $PF_HOST_BIN" >&2
+    exec "$PF_HOST_BIN" play
+fi
 
 # The flatpak manifest binds gamescope's socket as `gamescope-0`. Where Steam's gamescope is a
 # later one (Armada starts a splash gamescope first), the vendored WSI layer reaches nobody:
@@ -95,8 +115,8 @@ run_session() {
 CLIENT_LABEL="${PF_CLIENT_BIN:-$APPID}"
 
 # The console home: the client's own gamepad UI (host picker, pairing, add-host by address, the
-# library browser and the full settings screen). UNCHANGED from before this rework — the shell
-# binary already execs the session for `--browse`, so there is nothing to repoint here.
+# library browser and the full settings screen). The shell binary execs the session for
+# `--browse`.
 if [ -n "${PF_BROWSE:-}" ]; then
     echo "punktfunkrun: gamepad UI $CLIENT_LABEL --browse (console home)" >&2
     run_session --browse --fullscreen

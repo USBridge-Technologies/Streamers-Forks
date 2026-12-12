@@ -42,7 +42,9 @@ public enum Resolutions {
         Aspect(
             label: "3:2", shape: 3 / 2,
             sizes: [(2160, 1440), (2256, 1504), (2880, 1920), (3000, 2000)]),
-        Aspect(label: "4:3", shape: 4 / 3, sizes: [(1024, 768), (1600, 1200), (2048, 1536)]),
+        Aspect(
+            label: "4:3", shape: 4 / 3,
+            sizes: [(640, 480), (800, 600), (1024, 768), (1600, 1200), (2048, 1536)]),
     ]
 
     /// Shape tolerance for `aspectOf`. "21:9" panels are really 2.37–2.40, so 4 % keeps them in
@@ -57,7 +59,7 @@ public enum Resolutions {
         return aspects.firstIndex { abs(shape / $0.shape - 1) < tolerance }
     }
 
-    /// Smallest stream mode the host accepts, per side.
+    /// Smallest mode a client asks for, per side.
     public static let minWidth = 320
     public static let minHeight = 200
 

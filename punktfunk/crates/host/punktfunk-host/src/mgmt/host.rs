@@ -1,7 +1,7 @@
 //! Host-tagged `/api/v1` routes: identity, liveness, compositor list, live status,
-//! and the loopback tray summary. Split out of the `mgmt` facade.
+//! and the loopback tray summary.
 
-use super::auth::{AuthLane, PairedDevice};
+use super::auth::{AuthLane, Loopback, PairedDevice};
 use super::shared::*;
 use crate::encode::Codec;
 use crate::gamestream::APP_VERSION;
@@ -24,7 +24,7 @@ pub(crate) struct Health {
     abi_version: u32,
 }
 
-/// Host identity and capabilities. Static for the process except `local_ip`.
+/// Host identity and capabilities.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct HostInfo {
     hostname: String,
@@ -45,18 +45,20 @@ pub(crate) struct HostInfo {
     /// `linux[/<family>][/<id>]`). Walk most-specific-first; an unknown distro still matches its family.
     #[schema(example = "linux/fedora/bazzite")]
     os: String,
-    /// Human-readable OS name (os-release `PRETTY_NAME`; `"Windows"`/`"macOS"` elsewhere).
+    /// Human-readable OS name: os-release `PRETTY_NAME`, `"Windows"`, or macOS with its version
+    /// and build (`"macOS 27.0.1 (27A123)"`).
     #[schema(example = "Bazzite 42 (Kinoite)")]
     os_name: String,
-    /// Codecs this host can encode (`host_wire_caps`, not the compile-time list).
+    /// Codecs this host can encode (`Resolved::wire_caps`, not the compile-time list). Empty
+    /// on a door.
     codecs: Vec<ApiCodec>,
     /// GameStream/Moonlight-compat planes are running (`--gamestream`). `false` is the default (native only).
     gamestream: bool,
     /// This host is the door (Linux, **Reachable without logging in**): a system service that
     /// places every connect on a seat and streams nothing itself.
     door: bool,
-    /// Why turning the door on would be refused here, as the operator's next move: the files a
-    /// channel installs it with are missing, or the account isn't in `punktfunk-update`. `null`
+    /// Why turning the door on would be refused here, as the operator's next move, such as the
+    /// files a channel installs it with missing, or the account not in `punktfunk-update`. `null`
     /// when it would start, on the door itself and on a seat host, and for every lane but the
     /// admin one. The answer is up to 30 s old; a switch request drops it.
     door_unavailable: Option<String>,
@@ -71,6 +73,11 @@ pub(crate) struct HostInfo {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[schema(required = false)]
     door_switch_failed: bool,
+    /// An off didn't hand everything back, and this is the owner's own host: the door counts as
+    /// on until an off here finishes it. Admin lane only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(required = false)]
+    door_off_unfinished: bool,
     /// Whether hooks and prep steps marked `elevated` run as administrator: `true` once an
     /// administrator ran `punktfunk-host hooks elevated on` here. `null` where commands can't
     /// elevate (every OS but Windows), and for every lane but the admin one.
@@ -81,6 +88,9 @@ pub(crate) struct HostInfo {
     /// `null` only if the identity could not be parsed.
     #[schema(example = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")]
     fingerprint: Option<String>,
+    /// This host has a screen of its own and starts games there for a client on the same
+    /// device (`POST /game/launch`). `false` on a seat and on the door.
+    local_play: bool,
     ports: PortMap,
 }
 
@@ -166,13 +176,15 @@ pub(crate) struct RuntimeStatus {
     session: Option<SessionInfo>,
     /// Active stream parameters of that same session. `null` when idle.
     stream: Option<StreamInfo>,
-    /// Which `sessions` row `session`/`stream` describe. `null` when idle, or when the
-    /// representative is the GameStream stream (the compat plane has no id).
+    /// Which `sessions` row `session`/`stream` describe. `null` when idle, and while a
+    /// GameStream launch has not reached PLAY.
     // `value_type`: an `Option<u64>` alone generates as `never` in the SDK.
     #[schema(value_type = u64, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<u64>,
-    /// Launched titles: live sessions plus `state: "grace"` reconnect-window rows. Empty for a desktop-only stream.
+    /// Launched titles: live sessions' games, `grace` and `detached` rows, the `local` games
+    /// this host started on its own screen, and launches still waiting for their session.
+    /// Empty for a desktop-only stream.
     games: Vec<ActiveGame>,
     /// Titles downloading, queued, paused, or finished in the last ten minutes. A launch hold
     /// joins its title's row by `app_id`. Absent when there are none.
@@ -245,7 +257,7 @@ pub(crate) struct CaptureHealth {
     /// Absent until the session's first `SET_ENCODE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     encoder_state: Option<String>,
-    /// The backend the driver opened: `nvenc` / `amf` / `qsv` / `pyrowave`. Absent as above.
+    /// The backend the driver opened: `nvenc` / `amf` / `qsv` / `pyrowave` / `mf`. Absent as above.
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_opened: Option<String>,
     /// Encode threads the driver abandoned after a wedge; two opens the driver cycle.
@@ -392,8 +404,8 @@ fn audio_wiring() -> Option<AudioWiring> {
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ActiveGame {
-    /// Streaming session; `null` while waiting out the reconnect window. Pass it to
-    /// `DELETE /session/{id}` to stop that one session.
+    /// Streaming session; `null` on the compat plane's game and on a `grace`, `detached` or
+    /// waiting-launch row. Pass it to `DELETE /session/{id}` to stop that one session.
     // `value_type`: an `Option<u64>` alone generates as `never` in the SDK.
     #[schema(value_type = u64, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -407,13 +419,18 @@ pub(crate) struct ActiveGame {
     /// Which store surfaced it (`steam`, `heroic`, `custom`, …), when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<String>,
-    /// `native`, `gamestream` or `web`.
+    /// `native`, `gamestream`, `web`, or `local`: this host started it on its own screen for a
+    /// client on the same device, with no stream. A `local` row's `client` is `desk`.
     plane: crate::events::Plane,
-    /// `launching` | `running` | `window` (its window is on the streamed screen) | `exited` |
+    /// `launching` | `running` | `window` (its window is on the screen) | `exited` |
     /// `untracked` (exit will never be seen) | `grace` (reconnect window) | `detached` (still
     /// running, no session holds it).
     #[schema(example = "running")]
     state: String,
+    /// On a `local` row that is `exited` because the launch was refused late or died at the
+    /// start, for a minute: why, as a host message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<GameOutcome>,
     /// Present and true while `running` on a host that will report `window` next. A launch hold
     /// waits for that instead of revealing a game that is still loading.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -432,12 +449,31 @@ pub(crate) struct ActiveGame {
     seat: Option<String>,
 }
 
+/// Why a launch did not start, as a host message the client words.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct GameOutcome {
+    /// The host message's id (`launch_*`).
+    #[schema(example = "launch_download_failed")]
+    code: String,
+    /// The values of that message's placeholders, by name.
+    params: std::collections::BTreeMap<String, String>,
+}
+
+impl GameOutcome {
+    /// `None` for an outcome with no words.
+    fn of(o: punktfunk_core::quic::LaunchOutcome) -> Option<Self> {
+        (!o.message_id.is_empty()).then(|| Self {
+            code: o.message_id,
+            params: o.message_params.into_iter().collect(),
+        })
+    }
+}
+
 /// One live session as the Dashboard lists it: who, where, since when, and the state
 /// the per-session routes change.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct SessionRow {
-    /// Pass to `DELETE /session/{id}` and friends. `null` on the compat plane, which
-    /// has no per-session handle — stop it with the host-wide `DELETE /session`.
+    /// Pass to `DELETE /session/{id}` and friends.
     // `value_type`: an `Option<u64>` alone generates as `never` in the SDK.
     #[schema(value_type = u64, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -488,6 +524,11 @@ pub(crate) struct SessionRow {
     #[schema(value_type = u32, required = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     preferred_pad_slot: Option<u8>,
+    /// Player slot this session's pads share with whoever holds it, 0-based (`PUT
+    /// /session/{id}/player` with `share`). Their buttons and sticks combine on one controller.
+    #[schema(value_type = u32, required = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_pad_slot: Option<u8>,
     /// Seconds since the stream started.
     uptime_s: u64,
     /// The last closed minute of link health: loss, the recovery frames it cost, and the FEC
@@ -530,7 +571,7 @@ pub(crate) struct StreamInfo {
     last_resize_ms: Option<u32>,
 }
 
-/// Tray snapshot for loopback: counts, booleans, and `client_name`.
+/// Tray snapshot for loopback.
 /// `require_auth` admits the tray token from loopback; nothing here is a secret.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct LocalSummary {
@@ -542,7 +583,8 @@ pub(crate) struct LocalSummary {
     audio_streaming: bool,
     /// GameStream launch if present, else the first live native session. `null` when idle.
     session: Option<SessionInfo>,
-    /// First native session's display name (trust-store, else connect-time). `null` when idle, nameless, or GameStream.
+    /// First live session's display name (trust-store, else connect-time). `null` when idle or
+    /// nameless.
     #[serde(skip_serializing_if = "Option::is_none")]
     client_name: Option<String>,
     /// GameStream paired-cert count.
@@ -555,6 +597,10 @@ pub(crate) struct LocalSummary {
     pending_approvals: u32,
     /// Lingering or pinned virtual displays with no live session. Active (in-use) displays are not counted.
     kept_displays: u32,
+    /// The newer host version the last update check offers this install. Absent when current,
+    /// unchecked, or checks are off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_version: Option<String>,
     /// Other GameStream hosts on this machine, detected at startup. Running one alongside is unsupported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conflicts: Vec<String>,
@@ -659,6 +705,10 @@ pub(crate) async fn get_host_info(
         && tokio::task::spawn_blocking(crate::door::switch_failed)
             .await
             .unwrap_or(false);
+    let door_off_unfinished = lane == AuthLane::Admin
+        && tokio::task::spawn_blocking(crate::door::off_unfinished)
+            .await
+            .unwrap_or(false);
     // The ledger asks the seat supervisor: off the async workers.
     let seats = tokio::task::spawn_blocking(|| {
         let ledger = crate::seats::ledger();
@@ -706,9 +756,11 @@ pub(crate) async fn get_host_info(
         door_unavailable_params: door_unavailable.as_ref().and_then(|e| e.params.clone()),
         door_unavailable: door_unavailable.map(|e| e.error),
         door_switch_failed,
+        door_off_unfinished,
         elevated_commands: (cfg!(windows) && lane == AuthLane::Admin)
             .then(crate::hooks::elevated_on),
         fingerprint: st.identity_fingerprint.map(hex::encode),
+        local_play: crate::desk::has_desk(pf_paths::seat::role()),
         ports: PortMap {
             mgmt: st.port,
             native: st.app.native_port.get().copied(),
@@ -830,10 +882,12 @@ fn merged_status(
 /// A compositor backend and whether it is usable now.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct AvailableCompositor {
-    /// Stable id (`kwin` | `wlroots` | `mutter` | `gamescope`); pass to `--compositor`.
+    /// Stable id (`kwin` | `gamescope` | `mutter` | `wlroots` | `hyprland` | `niri` | `umbriel` | `mango`);
+    /// pass to `--compositor`.
     id: String,
     label: String,
-    /// Usable now: the live session's compositor, or gamescope if its binary is installed.
+    /// Usable now: the live session's compositor, the `PUNKTFUNK_COMPOSITOR` pin, or a backend
+    /// whose own probe passes.
     available: bool,
     /// True for the backend an `Auto` (unspecified) request resolves to right now.
     default: bool,
@@ -859,7 +913,6 @@ pub(crate) async fn list_compositors() -> Json<Vec<AvailableCompositor>> {
     #[cfg(not(target_os = "linux"))]
     let list = Vec::new();
     #[cfg(target_os = "linux")]
-    // One `/proc` scan for both columns (`vdisplay::available`); default cannot be unavailable.
     let list = {
         let available = crate::vdisplay::available();
         let default = crate::vdisplay::detect().ok();
@@ -891,8 +944,10 @@ pub(crate) async fn get_status(
     State(st): State<Arc<MgmtState>>,
     Extension(lane): Extension<AuthLane>,
     device: Option<Extension<PairedDevice>>,
+    loopback: Option<Extension<Loopback>>,
 ) -> Response {
-    let ender = super::session::GameEnder::of(&st, lane, device.as_ref().map(|d| d.0 .0.as_str()));
+    let fp = device.as_ref().map(|d| d.0 .0.as_str());
+    let ender = super::session::GameEnder::of(&st, lane, fp, loopback.is_some_and(|l| l.0 .0));
     let gs_launch = *st.app.launch.lock().unwrap_or_else(|e| e.into_inner());
     // Stream slot is GameStream-featured only; a native-only build has no compat-plane stream.
     #[cfg(feature = "gamestream")]
@@ -905,7 +960,7 @@ pub(crate) async fn get_status(
         .clone();
     let gs_video = st.app.streaming.load(Ordering::SeqCst);
     let gs_audio = st.app.audio_streaming.load(Ordering::SeqCst);
-    // Native plane, published by the video loop; lives outside `AppState` (see `session_status`).
+    // Both planes' video loops publish here; it lives outside `AppState` (see `session_status`).
     let native = crate::session_status::snapshot();
 
     // A paired device reads every row but only its own identity: the others' names and
@@ -943,6 +998,7 @@ pub(crate) async fn get_status(
                     .then(|| super::native::access_level(Some(s.grants)).to_string()),
                 pads: s.pads.clone(),
                 preferred_pad_slot: s.preferred_pad_slot,
+                shared_pad_slot: s.shared_pad_slot,
                 uptime_s: s.uptime_s,
                 link: s.link.clone(),
                 shared_path_with: s.shared_path_with.clone(),
@@ -1009,9 +1065,9 @@ pub(crate) async fn get_status(
         native_paired_clients: st.native.as_ref().map_or(0, |n| n.status().paired_clients),
         // Both planes register, so the rows are the count.
         active_sessions: sessions.len() as u32,
-        // The singular slot is the compat session while one streams — it has an id now. A
-        // launch that has not reached PLAY has no session yet, and naming a native id there
-        // would disagree with the card above.
+        // The singular slot is the compat session while one streams. A launch that has not
+        // reached PLAY has no session yet, and naming a native id there would disagree with
+        // the card above.
         session_id: native
             .iter()
             .find(|s| s.plane == crate::events::Plane::Gamestream)
@@ -1030,7 +1086,8 @@ pub(crate) async fn get_status(
             .into_iter()
             .map(|g| ActiveGame {
                 session_id: g.session_id,
-                client: if shown(&g.client) {
+                // The desk's key names no device.
+                client: if shown(&g.client) || g.plane == crate::events::Plane::Local {
                     g.client
                 } else {
                     String::new()
@@ -1040,6 +1097,7 @@ pub(crate) async fn get_status(
                 store: g.store,
                 plane: g.plane,
                 state: g.state.to_string(),
+                outcome: g.outcome.and_then(GameOutcome::of),
                 awaiting_window: g.awaiting_window,
                 grace_remaining_s: g.grace_remaining_s,
                 endable: ender.may_end(g.state, g.launched_by.as_deref()),
@@ -1108,7 +1166,7 @@ pub(crate) async fn get_local_summary(State(st): State<Arc<MgmtState>>) -> Json<
         video_streaming: st.app.streaming.load(Ordering::SeqCst) || !native.is_empty(),
         audio_streaming: st.app.audio_streaming.load(Ordering::SeqCst) || !native.is_empty(),
         session,
-        // First native session's name. GameStream launches have no device name, so this stays absent there.
+        // First live session's name, on either plane: a compat session registers its label.
         client_name: native.first().and_then(|s| s.client_name.clone()),
         paired_clients: st
             .app
@@ -1124,6 +1182,7 @@ pub(crate) async fn get_local_summary(State(st): State<Arc<MgmtState>>) -> Json<
             .iter()
             .filter(|d| d.state == "lingering" || d.state == "pinned")
             .count() as u32,
+        update_version: crate::update::offered_version(),
         // Startup cache (empty if nothing detected / never scanned); not a per-poll process scan.
         conflicts: crate::detect::summary_labels(crate::detect::snapshot()),
         games: crate::session_status::games()

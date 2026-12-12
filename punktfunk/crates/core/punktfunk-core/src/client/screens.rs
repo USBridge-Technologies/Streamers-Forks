@@ -194,6 +194,15 @@ impl Screens {
         self.on.load(Ordering::Relaxed)
     }
 
+    /// A further screen has a lane, whose held frames and asks [`Self::tick`] serves.
+    pub(crate) fn has_lanes(&self) -> bool {
+        !self
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub(crate) fn lane(&self, stream: u8) -> Option<Arc<Lane>> {
         let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
         lanes
@@ -339,6 +348,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             },
             codec: CODEC_HEVC,
             ..Default::default()

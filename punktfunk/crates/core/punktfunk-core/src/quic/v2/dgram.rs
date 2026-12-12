@@ -32,6 +32,7 @@ fn inner_tags(kind: u64) -> &'static [u8] {
             q::AUDIO_RED_MAGIC,
             q::AUDIO_PCM_MAGIC,
             q::AUDIO_BITSTREAM_MAGIC,
+            q::AUDIO_PCM_PARTS_MAGIC,
             q::PAD_AUDIO_MAGIC,
             q::MIC_MAGIC,
         ],
@@ -61,9 +62,9 @@ pub fn kind_of(v1_datagram: &[u8]) -> Option<u64> {
     .find(|&k| inner_tags(k).contains(&tag))
 }
 
-/// `kind ‖ payload`.
+/// `kind ‖ payload`, reserved exactly: `Bytes::from` takes a full `Vec` without a new allocation.
 pub fn encode(kind: u64, payload: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(payload.len() + 2);
+    let mut b = Vec::with_capacity(varint_len(kind) + payload.len());
     put_varint(&mut b, kind);
     b.extend_from_slice(payload);
     b
@@ -153,13 +154,14 @@ pub struct Feedback {
     pub loss_ppm: u32,
     /// What the window's dead frames add to `loss_ppm`: `loss_ppm + dead_ppm` is every data
     /// shard that never arrived. Dead-frame holes inform the report, link health and the
-    /// operator; the host's automatic responses read `loss_ppm` alone, parity-repairable
-    /// loss, until the FEC policy says otherwise. A client before it sends `0`.
+    /// operator, and keep the host's encoder on confirmed references; its rate and FEC read
+    /// `loss_ppm` alone, parity-repairable loss, until the FEC policy says otherwise. A
+    /// client before it sends `0`.
     pub dead_ppm: u32,
     /// Media packets received this session.
     pub packets_received: u64,
-    /// The window's lost shards by their place in the frame: the first twelve data shards,
-    /// the middle, the last twelve with all parity.
+    /// The window's lost shards by their place in the frame: data shards as
+    /// `packet::reassemble::loss_position` places them, all parity in the tail.
     pub head: u32,
     pub mid: u32,
     pub tail: u32,
@@ -172,6 +174,9 @@ pub struct Feedback {
     /// How the client wants frames shaped (`0` the host's default). A level, like
     /// `link_kbps`.
     pub shape: u8,
+    /// No intra-refresh wave heals the decoder in use: a loss the host cannot anchor wants a
+    /// keyframe. A level, like `link_kbps`; a host before it sends the wave.
+    pub no_wave: bool,
     /// Ask number from 1; `0` asks nothing. A host acts on each ask once.
     pub ask: u16,
     /// Frames to invalidate, first and last.
@@ -207,6 +212,7 @@ impl Feedback {
             })
             .when(self.link_kbps != 0, |f| f.u32(8, self.link_kbps))
             .when(self.shape != 0, |f| f.u8(16, self.shape))
+            .when(self.no_wave, |f| f.bool(20, true))
             .when(self.ask != 0, |f| {
                 f.u16(4, self.ask)
                     .when(self.invalidate.is_some(), |f| {
@@ -253,6 +259,7 @@ impl Feedback {
                 17 => set_once(&mut nack_frame, u32_of(v)?)?,
                 18 => fb.stream = u8_of(v)?,
                 19 => fb.dead_ppm = u32_of(v)?,
+                20 => fb.no_wave = bool_of(v)?,
                 _ => {}
             }
         }
@@ -365,6 +372,7 @@ mod tests {
             (&rumble[..], DGRAM_RUMBLE),
         ] {
             let w = wrap(v1).unwrap();
+            assert_eq!(w.len(), w.capacity());
             assert_eq!(get_varint(&w).unwrap().0, kind);
             let back = decode(&w).unwrap();
             let inner = match back {
@@ -461,6 +469,7 @@ mod tests {
                 tail: 7,
                 sock_drops: 3,
                 shape: 1,
+                no_wave: true,
                 ..Default::default()
             },
             Feedback {

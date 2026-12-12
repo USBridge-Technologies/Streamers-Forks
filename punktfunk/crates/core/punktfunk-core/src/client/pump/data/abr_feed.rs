@@ -17,6 +17,8 @@ impl DataPump {
             Facts {
                 bitrate_kbps: self.bitrate_kbps,
                 resolved_bitrate_kbps: self.resolved_bitrate_kbps,
+                max_mbps: self.abr_max_mbps,
+                probe_kbps: self.abr_probe_kbps,
                 codec: self.negotiated_codec,
                 bit_depth: self.bit_depth,
                 chroma_format: self.chroma_format,
@@ -115,6 +117,7 @@ impl DataPump {
             mode: events.mode,
             acks: events.acks,
             decode_lat: (dec.sum_us, dec.count),
+            decoder_spare: self.shared.decoder_spare.load(Ordering::Relaxed),
             encode_lat: (enc.sum_us, enc.count),
             host_timings: enc.timings,
             keyframe_asks: self.shared.recovery_kf.swap(0, Ordering::Relaxed),
@@ -222,12 +225,12 @@ impl DataPump {
                         .try_send(CtrlRequest::SetBitrate(kbps))
                         .is_err()
                     {
-                        // Never reached the control task. Three of these
-                        // retire the controller as "the host never acked".
+                        // Never reached the control task: uncount it, or a full
+                        // queue retires the controller as "the host never acked".
                         abr.on_request_dropped(kbps);
                     }
                 }
-                Action::Keyframe => self.shared.ask_keyframe(),
+                Action::Keyframe => self.shared.ask_keyframe(None),
                 Action::Probe {
                     target_kbps,
                     duration_ms,
@@ -435,6 +438,7 @@ mod tests {
             width,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let short = Some(crate::quic::AckReason::EncoderLimit);
         let (tx, rx) = std::sync::mpsc::channel();

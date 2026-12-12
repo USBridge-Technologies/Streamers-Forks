@@ -21,7 +21,7 @@ pub fn display(b: &mut Build) {
     let names: Vec<String> = REFRESH
         .iter()
         .map(|&r| match r {
-            0 => client::player_refresh_hz_native().to_string(),
+            0 => pf_client_core::settings::native_refresh_label(b.native),
             r => common::common_hz(r),
         })
         .collect();
@@ -99,14 +99,15 @@ pub fn display(b: &mut Build) {
     );
     let scale = render_scale(b);
     b.put(&mut p, None, scale);
-    let codec = b.choice(&spec::CODEC, &texts(CODEC_LABELS));
+    let labels: Vec<&str> = CODECS.iter().map(|(_, l)| l()).collect();
+    let codec = b.choice(&spec::CODEC, &labels);
     let (quality_field, show_quality) = pyrowave_quality_row(b);
     {
         let w = codec.widget().clone();
         // PyroWave sets its own rate: its quality stands in for Bitrate's, Automatic stays.
         codec.connect_changed(move |i| {
             set_row_subtitle(&w, codec_caption(i));
-            let pyrowave = *at(CODECS, i) == "pyrowave";
+            let pyrowave = at(CODECS, i).0 == "pyrowave";
             show_pyrowave_bitrate(pyrowave);
             show_quality(pyrowave);
         });
@@ -115,7 +116,7 @@ pub fn display(b: &mut Build) {
         &mut p,
         Some(&picture),
         Field::choice(&spec::CODEC, &codec, index::codec, |s, i| {
-            s.codec = at(CODECS, i).to_string()
+            s.codec = at(CODECS, i).0.to_string()
         }),
     );
     b.put(&mut p, Some(&picture), quality_field);
@@ -146,6 +147,7 @@ pub fn display(b: &mut Build) {
             "Hyprland",
             "niri",
             "Umbriel",
+            "mango",
             "wlroots (Sway, River)",
             "gamescope",
         ],
@@ -218,7 +220,7 @@ fn hardware(b: &mut Build, p: &mut PageB) {
         Field::choice(
             &spec::DECODER,
             &row,
-            // A pre-M10 `vulkan`/`vaapi` is migrated for the lookup only.
+            // A stored `vulkan`/`vaapi` maps onto its `native-*` entry for the lookup only.
             |s| {
                 let stored = pf_client_core::video::migrate_decoder_pref(&s.decoder);
                 DECODERS.iter().position(|&d| d == stored).unwrap_or(0) as u32
@@ -259,7 +261,7 @@ fn hardware(b: &mut Build, p: &mut PageB) {
     }
 }
 
-/// Aspect, Resolution, and the typed Width and Height behind Custom: one setting, the D1
+/// Aspect, Resolution, and the typed Width and Height behind Custom: one setting, the
 /// tri-state of Native, Match window and a size. Aspect only picks the sizes listed.
 fn resolution(b: &Build) -> Field {
     let res = b.choice(
@@ -514,10 +516,10 @@ fn bitrate_row(b: &Build) -> (Field, Rc<dyn Fn(bool)>) {
     (field, show)
 }
 
-/// PyroWave quality: a slider from 0.5 to 2 bits per pixel by tenths that never shows them.
-/// Its caption is the rate the quality needs at the picture the host encodes, re-read as any
-/// row moves; a warning row follows while this device's link is short of it. The returned
-/// closure shows both under PyroWave.
+/// PyroWave quality: a slider from `BPP_FLOOR` to `BPP_MAX` bits per pixel by tenths, with no
+/// value shown. Its caption is the rate the quality needs at the picture the host encodes,
+/// re-read as any row moves; a warning row follows while this device's link is short of it.
+/// The returned closure shows both under PyroWave.
 fn pyrowave_quality_row(b: &Build) -> (Field, Rc<dyn Fn(bool)>) {
     use punktfunk_core::pyrowave::{BPP_DEFAULT, BPP_FLOOR, BPP_MAX};
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, BPP_FLOOR, BPP_MAX, 0.1);

@@ -56,7 +56,7 @@ export function overlaySummary(overlay: ClientOverlay | undefined): string {
 	if (pinned.identity) parts.push(identityLabel(pinned.identity));
 	if (pinned.keep_alive) parts.push(keepLabel(pinned.keep_alive));
 	const screen = screenOf(overlay);
-	if (screen === "own") parts.push(m.display_own_screen());
+	if (screen === "own") parts.push(m.screen_own());
 	else if (screen) parts.push(m.display_mirrors({ connector: screen.monitor }));
 	if (overlay?.max_mode)
 		parts.push(m.display_capped({ mode: overlay.max_mode }));
@@ -111,9 +111,9 @@ const isRole = (v: string): v is Role => Object.hasOwn(ROLES, v);
 
 const roleLabel = (r: Role): string =>
 	({
-		only: m.display_role_only(),
-		main: m.display_role_main(),
-		second: m.display_role_second(),
+		only: m.screen_role_only(),
+		main: m.screen_role_main(),
+		second: m.screen_role_second(),
 	})[r];
 
 const roleHint = (r: Role): string =>
@@ -150,7 +150,7 @@ export function screenChoices(
 	return [
 		...(roles
 			? (Object.keys(ROLES) as Role[]).map((r) => [r, roleLabel(r)] as const)
-			: ([["own", m.display_own_screen()]] as const)),
+			: ([["own", m.screen_own()]] as const)),
 		...heads.map((c) => [c, c] as const),
 	];
 }
@@ -284,80 +284,80 @@ export const ClientPolicySheet: FC<{
 				</DialogHeader>
 
 				{host && (
-					<div className="space-y-5">
-						<PolicyQuestions
-							value={stripNulls(overlay)}
-							axes={roles ? enforced.filter((a) => a !== "topology") : enforced}
-							inherited={host}
-							onSet={write}
-							busy={busy}
-							lead={
-								enforced.includes("screen") && (
-									<Question
-										label={roles ? m.display_q_role() : m.display_q_screen()}
-										help={
-											decider === "env" ? (
-												m.display_monitor_env_locked()
-											) : decider === "operator" ? (
-												<>
-													{hint}
-													{m.display_screen_you_decide({ name: deviceName })}
-													{onEditAccess && (
-														<>
-															{" "}
-															<Button
-																variant="link"
-																className="h-auto p-0 text-xs"
-																onClick={onEditAccess}
-															>
-																{m.access_edit_title()}
-															</Button>
-														</>
-													)}
-												</>
-											) : decider === "device" ? (
-												`${hint}${m.display_screen_set_by_device()}`
-											) : (
-												role && roleHint(role)
-											)
-										}
-									>
-										<Segmented<string>
-											busy={busy || locked}
-											value={answer}
-											options={[
-												[
-													FOLLOW,
-													`${m.display_follow_host()} · ${hostPin ?? (followRole ? roleLabel(followRole) : m.display_own_screen())}`,
-												],
-												...screenChoices(
-													monitors.data?.monitors ?? [],
-													screen,
-													roles,
-												),
-											]}
-											onPick={(v) => write(screenPatch(v))}
-										/>
-									</Question>
-								)
-							}
-						/>
-
-						{/* The sentence this device will actually get, assembled by the same
-						    generator as the host's — so the two can never disagree. */}
-						<p className="rounded-md border bg-muted/40 p-3 text-sm">
-							{describePolicy(
-								{ ...host, ...stripNulls(overlay) },
-								{ deviceName, mirror },
-							)}
-						</p>
-
-						{pinned && (
-							<Button variant="ghost" disabled={busy} onClick={followAll}>
-								{m.display_follow_host_all()}
-							</Button>
-						)}
-					</div>
+					<PolicyQuestions
+						value={stripNulls(overlay)}
+						axes={roles ? enforced.filter((a) => a !== "topology") : enforced}
+						inherited={host}
+						onSet={write}
+						busy={busy}
+						lead={
+							enforced.includes("screen") && (
+								<Question
+									label={roles ? m.display_q_role() : m.display_q_screen()}
+									help={
+										decider === "env" ? (
+											m.display_monitor_env_locked()
+										) : decider === "operator" ? (
+											<>
+												{hint}
+												{m.display_screen_you_decide({ name: deviceName })}
+												{onEditAccess && (
+													<>
+														{" "}
+														<Button
+															variant="link"
+															className="h-auto p-0 text-xs"
+															onClick={onEditAccess}
+														>
+															{m.access_edit_title()}
+														</Button>
+													</>
+												)}
+											</>
+										) : decider === "device" ? (
+											`${hint}${m.display_screen_set_by_device()}`
+										) : (
+											role && roleHint(role)
+										)
+									}
+								>
+									<Segmented<string>
+										busy={busy || locked}
+										value={answer}
+										options={[
+											[
+												FOLLOW,
+												`${m.display_follow_host()} · ${hostPin ?? (followRole ? roleLabel(followRole) : m.screen_own())}`,
+											],
+											...screenChoices(
+												monitors.data?.monitors ?? [],
+												screen,
+												roles,
+											),
+										]}
+										onPick={(v) => write(screenPatch(v))}
+									/>
+								</Question>
+							)
+						}
+						footer={
+							<div className="space-y-5">
+								{/* The sentence this device will actually get, assembled by the same
+								    generator as the host's — so the two can never disagree. */}
+								<p className="rounded-md border bg-muted/40 p-3 text-sm">
+									{describePolicy(
+										{ ...host, ...stripNulls(overlay) },
+										{ deviceName, mirror },
+									)}
+								</p>
+								{pinned && (
+									<Button variant="ghost" disabled={busy} onClick={followAll}>
+										{m.display_follow_host_all()}
+									</Button>
+								)}
+							</div>
+						}
+					/>
 				)}
 			</DialogContent>
 		</Dialog>

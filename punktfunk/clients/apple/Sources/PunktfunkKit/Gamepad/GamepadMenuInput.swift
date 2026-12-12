@@ -1,9 +1,10 @@
 // Left-stick/dpad menu navigation outside a stream: the console, and the trust card.
 //
-// Polls the active controller at 60 Hz instead of installing `valueChangedHandler`/
-// `pressedChangedHandler` callbacks: outside a stream those handlers do not fire on-device, while
-// a poll reads the same controller reliably (as `ControllerTestView`'s "Input" card does). Being
-// read-only, it cannot conflict with the handlers `GamepadCapture` installs once a stream starts.
+// Polls the active controller at 60 Hz while one is attached, instead of installing
+// `valueChangedHandler`/`pressedChangedHandler` callbacks: handlers installed here outside a
+// stream have not fired on-device, while a poll reads the same controller (as
+// `ControllerTestView`'s "Input" card does). Being read-only, it cannot conflict with the
+// handlers `GamepadCapture` installs once a stream starts.
 //
 // The button set mirrors a console launcher: A confirms, B backs out, Y is a screen's secondary
 // action, X a tertiary one, and the shoulders (L1/R1) are optional fast "jump" steps. Directional
@@ -11,10 +12,11 @@
 // (fires once per press).
 //
 // A poll reads whichever source has a pad — GameController first, else the Steam Controller 2
-// `Sc2MenuPad` reads directly on iOS and visionOS, where GameController surfaces no such
+// `Sc2MenuPad` reads directly on iOS, visionOS and tvOS, where GameController surfaces no such
 // device. Both arrive as a `Snapshot`, so the dead zone, hysteresis and repeat rules below are
 // written once.
 
+import Combine
 import Foundation
 import GameController
 
@@ -42,10 +44,11 @@ public final class GamepadMenuInput {
         var right = false
 
         init(_ gamepad: GCExtendedGamepad) {
-            confirm = gamepad.buttonA.isPressed
-            back = gamepad.buttonB.isPressed
-            secondary = gamepad.buttonY.isPressed
-            tertiary = gamepad.buttonX.isPressed
+            // By place: the bottom button confirms on every pad, a Switch Pro's B included.
+            confirm = gamepad.button(at: .a).isPressed
+            back = gamepad.button(at: .b).isPressed
+            secondary = gamepad.button(at: .y).isPressed
+            tertiary = gamepad.button(at: .x).isPressed
             leftShoulder = gamepad.leftShoulder.isPressed
             rightShoulder = gamepad.rightShoulder.isPressed
             x = gamepad.leftThumbstick.xAxis.value
@@ -79,6 +82,8 @@ public final class GamepadMenuInput {
 
     private let manager: GamepadManager
     private var pollTimer: Timer?
+    /// Whether a pad the poll can read is attached: the two sources `livePad` reads.
+    private var padWatch: AnyCancellable?
     private var isActive = false
     /// Seed the pressed-state trackers from the LIVE controller on the first poll after a
     /// (re)start, firing nothing. Screens hand the controller off (a keyboard closes, a cover
@@ -121,12 +126,32 @@ public final class GamepadMenuInput {
         self.manager = manager
     }
 
+    /// Reads the pad from now on. The poll runs only while a pad is attached, so with none
+    /// nothing wakes the main thread.
     public func start() {
         guard !isActive else { return }
         isActive = true
+        padWatch = manager.$active.combineLatest(manager.$sc2MenuAttached)
+            .map { active, sc2 in active != nil || sc2 }
+            .removeDuplicates()
+            .sink { [weak self] attached in
+                MainActor.assumeIsolated { self?.polls(attached) }
+            }
+    }
+
+    /// Starts the poll for an attached pad, with a fresh `needsSnapshot`, or stops it and lets
+    /// go of a held direction once none is attached.
+    private func polls(_ attached: Bool) {
+        guard attached else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            updateDirection(nil)
+            return
+        }
+        guard pollTimer == nil else { return }
         needsSnapshot = true
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
+            MainActor.assumeIsolated { self?.poll() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
@@ -134,6 +159,7 @@ public final class GamepadMenuInput {
 
     public func stop() {
         isActive = false
+        padWatch = nil
         pollTimer?.invalidate()
         pollTimer = nil
         repeatTimer?.invalidate()

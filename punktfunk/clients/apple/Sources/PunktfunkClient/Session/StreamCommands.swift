@@ -7,9 +7,9 @@
 // equivalents here name the default chords. On iPadOS and visionOS GCKeyboard is the key path and
 // a menu key equivalent is a second dispatch of the same press, so the items there carry none.
 //
-// tvOS has no menu bar / hardware-keyboard command surface (disconnect there is the Siri
-// Remote's Menu button, handled by ContentView's `.onExitCommand`), so this whole file is
-// non-tvOS only.
+// tvOS has no menu bar / hardware-keyboard command surface (SwiftUI's `Commands` is unavailable
+// there in the 27.0 SDK; disconnect is a hold of the Siri Remote's Menu button,
+// `SiriRemotePointer`), so this whole file is non-tvOS only.
 
 #if !os(tvOS)
 import PunktfunkKit
@@ -74,8 +74,8 @@ struct StreamCommands: Commands {
             .keyboardShortcut(chord("q"))
             .disabled(session?.isStreaming != true)
             // Mic mute: local and instant, it gates capture on this device and never asks the host.
-            // Per session, so it starts off every time. Greyed when the session sends no microphone
-            // (mic off in Settings, or a preset that turns it off).
+            // The next session starts as this leaves it. Greyed when the session sends no
+            // microphone (mic off in Settings, or a preset that turns it off).
             Button(session?.micMuted == true ? L10n.appleMenuUnmuteMicrophone : L10n.appleMenuMuteMicrophone) {
                 session?.toggleMicMute()
             }
@@ -107,7 +107,7 @@ struct StreamCommands: Commands {
             .keyboardShortcut("f", modifiers: [.control, .command])
             #endif
             Divider()
-            Button(L10n.appleMenuDisconnect) { session?.disconnect() }
+            Button(L10n.commonDisconnect) { session?.disconnect() }
                 .keyboardShortcut(chord("d"))
                 .disabled(session?.isStreaming != true)
         }

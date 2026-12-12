@@ -1,14 +1,16 @@
 // Game library client. Fetches the host's unified game library from the management REST API
-// (`GET /api/v1/library`) — the same payload the web console's /library page renders — and what it
-// currently has running (`GET /api/v1/status`), so a title the player can return to can be marked
-// as such. Offered for a PAIRED host only: the fetch authenticates with the pinned identity.
+// (`GET /api/v1/library/page`, or `GET /api/v1/library` from a host older than the paged route)
+// — the same payload the web console's /library page renders — and what it currently has
+// running (`GET /api/v1/status`), so a title the player can return to can be marked as such.
+// Offered for a PAIRED host only: the fetch authenticates with the pinned identity.
 //
 // The management API serves HTTPS on a port distinct from the punktfunk/1 data plane (default
-// 47990, also advertised in the host's mDNS `mgmt` TXT). A paired client is authorized for the
-// read-only library route by its **mTLS certificate** — no bearer token. The host binds this read
-// surface to the LAN by DEFAULT (the bearer-gated admin surface stays loopback-only), so a paired
-// client browses a host's library with no operator step. GameEntry and Artwork decode the part
-// of `crates/host/punktfunk-host/src/library.rs`'s schema a client shows.
+// `punktfunkDefaultMgmtPort`, also advertised in the host's mDNS `mgmt` TXT). A paired client is
+// authorized for the routes in `mgmt_routes::paired_may_access` by its **mTLS certificate** — no
+// bearer token. The host binds the API to all interfaces by DEFAULT (the bearer-gated admin lane
+// stays loopback-only), so a paired client browses a host's library with no operator step.
+// GameEntry and Artwork decode the part of `crates/host/punktfunk-host/src/library.rs`'s schema
+// a client shows.
 
 import Foundation
 import PunktfunkShared
@@ -68,14 +70,11 @@ public struct GameEntry: Codable, Hashable, Identifiable, Sendable {
     /// `nil` on every older host and on every ordinary title. See `launcherIconImage`.
     public var icon: String?
     /// The platform the host filed this title under ("PC", "PS3", "SNES" — free-form, the host's
-    /// `GameMeta.platform`, populated by the rom-manager plugin and left `nil` by the store
-    /// scanners). What the library's collections group by; a `nil` buckets under the STORE, never
-    /// under "Unknown" (see `LibraryCollation.bucket`). Also on the detail band as
-    /// `STORE · PLATFORM`.
+    /// `GameMeta.platform`; store scanners stamp "PC"). What the library's collections group by;
+    /// a `nil` buckets under the STORE, never under "Unknown" (see `LibraryCollation.bucket`).
+    /// Also on the detail band as `STORE · PLATFORM`.
     public var platform: String?
-    /// The rest of the host's `GameMeta`, as far as anything here shows it. The host has sent
-    /// these since the library API existed and no client ever read them; the launch hold is the
-    /// first screen with room to say more than a title, so it decodes what it can use.
+    /// The rest of the host's `GameMeta`, as far as anything here shows it.
     ///
     /// Optional rather than defaulted: a synthesized `Decodable` throws on a missing key for a
     /// non-optional property, and the host omits every one of these when it has nothing.
@@ -120,6 +119,22 @@ public struct GameEntry: Codable, Hashable, Identifiable, Sendable {
     /// Display name for the store badge — the same table the Rust clients use
     /// (`pf_client_core::library::store_label`).
     public var storeLabel: String { storeName ?? String(localized: L10n.libStoreOther) }
+
+    /// The poster badge. A `custom` entry names its `platform` where it has one: an emulator's ROM
+    /// reads "Wii", not "Custom". Every other store keeps `storeLabel`. Same rule as
+    /// `pf_client_core::library::badge_label`.
+    public var badgeLabel: String {
+        let p = platform?.trimmingCharacters(in: .whitespaces) ?? ""
+        return store == "custom" && !p.isEmpty ? p : storeLabel
+    }
+
+    /// The line under a tile's title: "Launcher" or the badge's word, then `stat` where the
+    /// sort has one for this title.
+    public func tileMeta(stat: String?) -> String {
+        let origin = isLauncher ? String(localized: L10n.libLauncher) : badgeLabel
+        guard let stat, !stat.isEmpty else { return origin }
+        return "\(origin) \u{b7} \(stat)"
+    }
 
     /// Whether `store` is an id this build has a name for; an unknown one reads as "Game".
     var hasStoreName: Bool { storeName != nil }
@@ -219,7 +234,7 @@ public enum InstallAction: String, Sendable {
 public struct TileBadge: Equatable, Sendable {
     /// `download`, `pause` or `alert`.
     public var icon: String
-    /// `42 %`, `26 GB`, `Not installed`, `Queued`.
+    /// `42%`, `26 GB`, `Not installed`, `Queued`.
     public var text: String
 
     public static func forTitle(_ install: TitleInstall?, download: HostDownload?) -> TileBadge? {
@@ -239,7 +254,7 @@ public struct TileBadge: Equatable, Sendable {
 /// What asking the host to change a title's files came to. The Rust client's `InstallOutcome`.
 public enum InstallOutcome: Equatable, Sendable {
     case done
-    /// 403/404/409 with the host's own sentence.
+    /// Any non-2xx answer that carries the host's own sentence.
     case refused(String)
     /// A host without the route.
     case unsupported
@@ -271,7 +286,8 @@ public enum InstallOutcome: Equatable, Sendable {
 
 public extension GameOverrides {
     /// What the host sets, for the "Host: …" line: the shared override's name, else its values
-    /// (`1080p60, DualSense, HDR off`). nil when it sets nothing worth a line.
+    /// (`1080p60, HDR off, DualSense`), in the order of `pf-client-core`'s `host_line`. nil when
+    /// it sets nothing worth a line.
     var summary: String? {
         guard !isEmpty else { return nil }
         if let name, !name.isEmpty { return name }
@@ -285,7 +301,7 @@ public extension GameOverrides {
         let hdr = hdr.map {
             String(localized: $0 ? L10n.libHostOverrideHdrOn : L10n.libHostOverrideHdrOff)
         }
-        let parts = [mode, pad, hdr].compactMap { $0 }
+        let parts = [mode, hdr, pad].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
@@ -417,10 +433,10 @@ public struct HostDownload: Codable, Hashable, Sendable {
     public func stopped(title: String) -> String? {
         switch state {
         case "failed":
-            return error.map { L10n.libDownloadFailedWhy(title: title, why: $0) }
-                ?? L10n.libDownloadFailed(title: title)
-        case "cancelled": return L10n.libDownloadCancelled(title: title)
-        case "paused": return L10n.libDownloadPaused(title: title)
+            return error.map { L10n.launchDownloadFailedReason(title: title, reason: $0) }
+                ?? L10n.launchDownloadFailed(title: title)
+        case "cancelled": return L10n.launchDownloadCancelled(title: title)
+        case "paused": return L10n.launchDownloadPaused(title: title)
         default: return nil
         }
     }
@@ -443,8 +459,8 @@ public struct HostDownload: Codable, Hashable, Sendable {
 /// One game the host currently has launched, from `/api/v1/status`.
 ///
 /// A deliberately partial mirror of the host's `ActiveGame`: only the fields a client can act on.
-/// The console's own view of this payload carries more (which session, which plane, the grace
-/// countdown), and none of that is a player's business from the library screen.
+/// The console's own view of this payload carries more (which plane, the grace countdown, the
+/// launching device's name), and none of that is a player's business from the library screen.
 public struct RunningGame: Codable, Hashable, Sendable {
     /// Store-qualified library id (`steam:570`) — the key that lines this up with a `GameEntry`.
     /// Absent for an operator-typed GameStream command, which has no catalog entry behind it.
@@ -522,17 +538,18 @@ public enum GameEndOutcome: Equatable, Sendable {
     }
 }
 
-/// One action a host offers THIS device, from `/api/v1/actions` (`design/host-actions.md` §3.2)
-/// — v1: sleep, restart, shut down.
+/// One action a host offers THIS device, from `/api/v1/actions` (`design/host-actions.md` §3.2).
+/// The host's built-ins are `power.sleep`, `power.reboot`, `power.shutdown`, `host.restart` and
+/// `display.next`.
 ///
 /// Unknown ids are expected and fine: the client renders ``title`` verbatim for anything it has
 /// no local wording for, which is what lets a later host add actions with no client release.
 public struct HostAction: Codable, Hashable, Sendable, Identifiable {
-    /// Stable id: `power.sleep`, `power.reboot`, `power.shutdown` today.
+    /// Stable id; a built-in's is `<group>.<verb>`.
     public var id: String
     /// The host's own display title — the fallback label for an id this client doesn't know.
     public var title: String
-    /// Action group (`power` for the built-ins).
+    /// Action group: `power`, `host` or `display` for the built-ins.
     public var group: String
     /// Confirm before running: the action loses whatever is on that machine (restart, shut down).
     public var danger: Bool
@@ -544,12 +561,12 @@ public struct HostAction: Codable, Hashable, Sendable, Identifiable {
     /// The host message of `unavailableReason`, `apierr_<code>`. Absent when the reason is the
     /// system's own words, and from a host that predates it.
     public var unavailableCode: String?
-    /// Whether THIS device's access covers it (the host's Host-power grant). The client only ever
+    /// Whether THIS device's access covers it (the grant the action needs). The client only ever
     /// keeps the permitted ones.
     public var permitted: Bool
 
-    /// A hand-made action — the quick-actions editor previews the three power slots without a
-    /// host on the line.
+    /// A hand-made action — the quick-actions editor previews its slots without a host on the
+    /// line.
     public init(id: String, title: String, group: String = "power", danger: Bool = false,
                 available: Bool = true, unavailableReason: String? = nil, permitted: Bool = true) {
         self.id = id
@@ -593,14 +610,17 @@ public struct HostAction: Codable, Hashable, Sendable, Identifiable {
 /// Stateless fetcher for a host's library.
 public enum LibraryClient {
     /// One answer of `GET /api/v1/library/page`. `total` and `platforms` stay undecoded: the
-    /// library screens collate the whole catalog themselves.
+    /// library screens collate the whole catalog themselves. `eventSeq` is absent from a host
+    /// that has no library change route.
     struct LibraryPage<Item: Decodable>: Decodable {
         var items: [Item]
         var nextCursor: String?
+        var eventSeq: UInt64?
 
         private enum CodingKeys: String, CodingKey {
             case items
             case nextCursor = "next_cursor"
+            case eventSeq = "event_seq"
         }
     }
 
@@ -640,33 +660,44 @@ public enum LibraryClient {
     static func walkPages<Item: Decodable>(
         of _: Item.Type, _ get: (String?) async throws -> Data
     ) async throws -> [Item] {
+        try await walkPagesWithSeq(of: Item.self, get).items
+    }
+
+    /// ``walkPages(of:_:)``, with the first page's `event_seq`: the oldest of the walk, so a
+    /// library watch from it misses no change made while later pages were read.
+    static func walkPagesWithSeq<Item: Decodable>(
+        of _: Item.Type, _ get: (String?) async throws -> Data
+    ) async throws -> (items: [Item], seq: UInt64?) {
         var games: [Item] = []
+        var seq: UInt64?
         var cursor: String?
-        for _ in 0..<maxPages {
+        for at in 0..<maxPages {
             let page = try JSONDecoder().decode(LibraryPage<Item>.self, from: try await get(cursor))
+            if at == 0 { seq = page.eventSeq }
             games += page.items
             // A cursor that does not move would ask for the same page forever.
             guard let next = page.nextCursor, !next.isEmpty, next != cursor else { break }
             cursor = next
         }
-        return games
+        return (games, seq)
     }
 
     /// A 404 `profile_unknown`: the host no longer holds the profile a call named.
     private struct ProfileGone: Error {}
 
-    /// The titles of a catalog, and the profile they were fetched as (nil: the box's).
-    public typealias Catalog = (games: [GameEntry], profile: String?)
+    /// The titles of a catalog, the profile they were fetched as (nil: the box's), and where a
+    /// library watch starts (nil: the host has no change route, or answered whole).
+    public typealias Catalog = (games: [GameEntry], profile: String?, seq: UInt64?)
 
     /// The catalog as `profile` plays it (`as=`), else the box's. `get` answers one path. A host
     /// older than the paged route refuses it, so `GET /api/v1/library` answers whole instead. A
     /// profile the host no longer holds is asked once more as the box, and that answer stands,
-    /// as the box's. `clients/shared/library-profile-vectors.json` pins this here, in Rust and
-    /// in Kotlin.
+    /// as the box's. The seq is the first page's `event_seq` in the walk that stood.
+    /// `clients/shared/library-profile-vectors.json` pins this here, in Rust and in Kotlin.
     static func catalog(
         as profile: String?, _ get: (String) async throws -> HTTPResponse
     ) async throws -> Catalog {
-        func walk(_ profile: String?) async throws -> [GameEntry] {
+        func walk(_ profile: String?) async throws -> (items: [GameEntry], seq: UInt64?) {
             func body(_ path: String) async throws -> Data {
                 var path = path
                 if let profile, let id = queryValue(profile) {
@@ -683,16 +714,21 @@ public enum LibraryClient {
                 return response.body
             }
             do {
-                return try await walkPages { cursor in try await body(pagePath(cursor: cursor)) }
+                return try await walkPagesWithSeq(of: GameEntry.self) { cursor in
+                    try await body(pagePath(cursor: cursor))
+                }
             } catch LibraryError.unauthorized, LibraryError.http(404) {
-                return try JSONDecoder().decode(
+                let whole = try JSONDecoder().decode(
                     [GameEntry].self, from: try await body("/api/v1/library"))
+                return (whole, nil)
             }
         }
         do {
-            return (try await walk(profile), profile)
+            let walked = try await walk(profile)
+            return (walked.items, profile, walked.seq)
         } catch is ProfileGone {
-            return (try await walk(nil), nil)
+            let walked = try await walk(nil)
+            return (walked.items, nil, walked.seq)
         }
     }
 
@@ -765,7 +801,7 @@ public enum LibraryClient {
     /// its own words, any other failure under the desk it was for.
     public static func wakeFailedLine(_ displayName: String, _ error: Error) -> String {
         if let error = error as? LibraryError, case .http(403) = error {
-            return String(localized: L10n.profileWakeRefused)
+            return String(localized: L10n.apierrDeviceNotAllowedToWakeSeat)
         }
         return L10n.appleProfileWakeFailed(name: displayName)
     }
@@ -868,10 +904,11 @@ public enum LibraryClient {
 
     /// Invoke one host action by id (`POST /api/v1/actions/{id}`, empty body).
     ///
-    /// Returning normally means the host ACCEPTED it (202) — it now ends every session and acts
-    /// about a second later, so this is the last word the client will get. A refusal throws
-    /// with the host's own sentence ("another device is streaming from this host right now").
-    /// The body stays empty: the id is the whole request.
+    /// Returning normally means the host ACCEPTED it: 202 for a power action, which then ends
+    /// every session and acts about a second later, so that is the last word the client gets;
+    /// 200 for `display.next`, which ends nothing. A refusal throws with the host's own sentence
+    /// ("Another device is streaming from this host, …"). The body stays empty: the id is the
+    /// whole request.
     public static func invokeAction(id: String, on target: MgmtTarget) async throws {
         let response = try await send(
             "/api/v1/actions/\(pathSegment(id))", to: target, method: "POST",
@@ -903,12 +940,6 @@ public enum LibraryClient {
         return bare.contains(":") ? "https://[\(bare)]:\(port)" : "https://\(bare):\(port)"
     }
 
-    /// Build and cache the TLS identity ahead of the first request. Blocking Keychain work:
-    /// call off the main actor, so the callers on it find the pair built.
-    public static func warmIdentity(_ identity: ClientIdentity) {
-        _ = try? ClientTLS.makeIdentity(certPEM: identity.certPEM, keyPEM: identity.keyPEM)
-    }
-
     /// Throws unless the host answered one of `ok`. 401 and 403 are both the host declining this
     /// certificate, with the same remedy.
     static func expectOK(_ response: HTTPResponse, _ ok: Set<Int> = [200]) throws {
@@ -924,10 +955,10 @@ public enum LibraryClient {
     }
 
     /// One request against `target`: over the stream port when it is known, which needs no TCP
-    /// 47990, then over HTTPS, with failures mapped by ``transportFailure(_:)``. The stream
-    /// port's answer stands, except 401, 403 and 405: a host that predates stamping the client
-    /// certificate on its tunnel refuses the paired lane there, and one before 0.47 carries no
-    /// `PUT` or `PATCH`. That refusal stands only when HTTPS can't be reached either.
+    /// management port, then over HTTPS, with failures mapped by ``transportFailure(_:)``. The
+    /// stream port's answer stands, except 401, 403 and 405: a host that predates stamping the
+    /// client certificate on its tunnel refuses the paired lane there, and one before 0.47
+    /// carries no `PUT` or `PATCH`. That refusal stands only when HTTPS can't be reached either.
     static func send(
         _ path: String, to target: MgmtTarget, method: String = "GET",
         body: (data: Data, contentType: String)? = nil
@@ -947,9 +978,7 @@ public enum LibraryClient {
         }
         do {
             return try await MgmtTransport.request(
-                host: target.address, port: target.port, method: method, path: path,
-                body: body?.data, contentType: body?.contentType,
-                identity: target.identity, pin: target.pin)
+                method, path, body: body?.data, contentType: body?.contentType, to: target)
         } catch MgmtTransportError.pinMismatch {
             throw LibraryError.pinMismatch
         } catch {

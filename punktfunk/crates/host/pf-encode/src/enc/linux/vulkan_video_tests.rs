@@ -59,9 +59,11 @@ fn rc_plan_prefers_offered_vbr_and_clamps_to_the_driver() {
     assert_eq!(rc_plan(both, None, 60, 20_000_000, u64::MAX), vbr);
     assert_eq!(rc_plan(both, Some("auto"), 60, 20_000_000, u64::MAX), vbr);
     assert_eq!(rc_plan(both, Some(" CBR "), 60, 20_000_000, u64::MAX), cbr);
-    // `vbr` is honoured only when advertised; a driver with neither still gets CBR.
+    // `vbr` is honoured only when advertised.
     assert_eq!(rc_plan(Rc::CBR, Some("vbr"), 60, 20_000_000, u64::MAX), cbr);
-    assert_eq!(rc_plan(Rc::empty(), None, 60, 20_000_000, u64::MAX), cbr);
+    // A driver with neither is not opened: Mesa 26.2's Intel driver lists DEFAULT and DISABLED.
+    assert!(super::rate_controlled(Rc::VBR) && super::rate_controlled(both));
+    assert!(!super::rate_controlled(Rc::DISABLED) && !super::rate_controlled(Rc::empty()));
     assert_eq!(
         rc_plan(both, None, 60, 900_000_000, 400_000_000).2,
         400_000_000
@@ -200,7 +202,8 @@ fn imported_release_returns_ownership_in_general() {
     assert_eq!(b.new_layout, vk::ImageLayout::GENERAL);
 }
 
-/// The latch needs every gate at once; the 780M's measured caps pass, each missing one fails.
+/// The latch needs every gate at once: RADV's reported caps (Mesa 26.3) pass, and dropping the
+/// extension, the feature, ROW mode, partition independence or the cycle length fails.
 #[test]
 fn intra_refresh_latch_needs_every_gate() {
     use crate::vk_intra_refresh as vir;
@@ -392,6 +395,33 @@ fn dump_smoke(aus: &[crate::EncodedFrame], ext: &str) {
     );
 }
 
+/// A planned restart on real silicon: the frames in flight come out first and in order, the
+/// next frame is an IDR, and none is lost.
+#[test]
+#[ignore = "needs a real VK_KHR_video_encode_h265 device"]
+fn vulkan_planned_restart() {
+    let (w, h) = (256u32, 256u32);
+    let mut enc =
+        VulkanVideoEncoder::open_opts(Codec::H265, w, h, 60, 10_000_000, false).expect("open");
+    let frame = |i: u32| cpu_frame_scroll(w, h, u64::from(i) * 16_666_667, i);
+    for i in 0..2 {
+        enc.submit_indexed(&frame(i), i).expect("submit");
+    }
+    let mut due = crate::unspent::Unspent::new(false);
+    while !due.due() {
+        due.note(1 << 28, 0);
+    }
+    enc.rate_unspent = Some(due);
+    enc.submit_indexed(&frame(2), 2).expect("submit");
+    assert!(!enc.rate_unspent.is_some_and(|u| u.due()));
+    enc.flush().expect("flush");
+    let mut keys = Vec::new();
+    while let Some(au) = enc.poll().expect("poll") {
+        keys.push(au.keyframe);
+    }
+    assert_eq!(keys, [true, false, true]);
+}
+
 /// HEVC smoke. `#[ignore]`d: needs a real `VK_KHR_video_encode_h265` device.
 #[test]
 #[ignore = "needs a real VK_KHR_video_encode_h265 device (run on the RADV host, not the build box)"]
@@ -425,7 +455,7 @@ fn vulkan_smoke_rgb_av1() {
 }
 
 /// Wave smoke frame plan, 256×256 (4 CTB rows → cycle 4): IDR + 2 P, then an RFI with
-/// every reference tainted, which used to force an IDR and now starts a wave.
+/// every reference tainted, which starts a wave, not an IDR.
 const WAVE_START: usize = 3;
 const WAVE_CYCLE: usize = 4;
 
@@ -575,6 +605,24 @@ fn vulkan_anchor_soak() {
     });
 }
 
+/// A planar offer on Intel is a video tiling the encode device imports, never LINEAR or
+/// X-tiled, and 8-bit has one; elsewhere it is LINEAR alone. On Intel, run with
+/// `ANV_DEBUG=video-encode`.
+#[test]
+#[ignore = "needs a real VK_KHR_video_encode_h265 device"]
+fn the_planar_offer_is_a_video_tiling_on_intel() {
+    for ten_bit in [false, true] {
+        let offer = super::vulkan_planar_capture_modifiers(Codec::H265, ten_bit);
+        eprintln!("planar offer, ten_bit={ten_bit}: {offer:#x?}");
+        if offer == [0] {
+            continue;
+        }
+        let video = crate::vaapi_native::INTEL_PLANAR_TILED;
+        assert!(offer.iter().all(|m| video.contains(m)), "{offer:#x?}");
+        assert!(ten_bit || !offer.is_empty(), "no 8-bit planar layout");
+    }
+}
+
 /// Packed 2:10:10:10 (`xRGB_210LE` / `PixelFormat::X2Rgb10`) CPU frame. Channels are 10-bit
 /// code values (PQ container units).
 fn cpu_frame_rgb10(w: u32, h: u32, pts_ns: u64, rgb10: [u16; 3]) -> CapturedFrame {
@@ -692,7 +740,7 @@ fn run_smoke_10bit_sdr(codec: Codec) -> Option<Vec<crate::EncodedFrame>> {
     };
     let (w, h) = (env_dim("PF_SMOKE_W", 256), env_dim("PF_SMOKE_H", 256));
     // ten_bit + SDR: an 8-bit capture at depth 10. want_rgb=false forces the compute CSC (the
-    // 709 10-bit shader), the path a composited-cursor desktop always takes.
+    // 709 10-bit shader), the path a cursor-blending session opens on.
     let mut enc = match VulkanVideoEncoder::open_opts_depth(
         codec, w, h, 60, 10_000_000, false, true, false,
     ) {
@@ -739,7 +787,7 @@ fn vulkan_smoke_10bit_sdr() {
     }
 }
 
-/// AV1 10-bit SDR — the AMD/Intel path VAAPI cannot serve.
+/// AV1 10-bit SDR. On AMD/Intel only Vulkan Video encodes AV1; the native VAAPI encoder does not.
 #[test]
 #[ignore = "needs a real VK_KHR_video_encode_av1 device with a 10-bit profile"]
 fn vulkan_smoke_10bit_sdr_av1() {
@@ -748,7 +796,6 @@ fn vulkan_smoke_10bit_sdr_av1() {
     }
 }
 
-/// 24-bpp CPU session via `normalize_cpu_rgb`. Frames alternate Rgb/Bgr (staging re-key).
 /// A cursor-blend session leaves the CSC for EFC once no cursor reaches it and returns on
 /// the first visible one; every frame comes back, with an IDR at each move.
 #[test]
@@ -824,6 +871,7 @@ fn vulkan_encode_cursor_switch_follows_the_cursor() {
     );
 }
 
+/// 24-bpp CPU session via `normalize_cpu_rgb`. Frames alternate Rgb/Bgr (staging re-key).
 fn run_smoke_cpu24(rgb_direct: bool) -> Option<Vec<crate::EncodedFrame>> {
     let env_dim = |k: &str, d: u32| {
         std::env::var(k)

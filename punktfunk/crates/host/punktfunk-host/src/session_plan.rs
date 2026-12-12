@@ -1,5 +1,5 @@
 //! Per-session capture, topology, and encoder decision, resolved once from
-//! [`HostConfig`](crate::config), the session's encode resolution, and handshake-negotiated
+//! [`HostConfig`](pf_host_config::HostConfig), the session's encode resolution, and handshake-negotiated
 //! depth, HDR, chroma, and codec.
 //!
 //! Capture and topology callers read this artifact instead of re-deriving from config.
@@ -9,13 +9,16 @@
 //! probes the encode backend again.
 //!
 //! Platform-neutral so it threads through `virtual_stream` / `build_pipeline`. Linux
-//! resolves to portal + single-process; Windows is IDD-push + single-process.
+//! resolves to portal + single-process; Windows to IDD-push + single-process, or WGC in a
+//! capture worker for a mirrored or joined session ([`CaptureBackend::resolve`],
+//! [`SessionPlan::sharing_live_display`]).
 //!
 //! See `design/windows-host-rewrite.md`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureBackend {
-    /// Linux: xdg ScreenCast portal → PipeWire. The only Linux capture path.
+    /// Linux: every capture, PipeWire or direct `ext-image-copy-capture-v1`. The only value
+    /// off Windows.
     Portal,
     /// Windows: IDD direct-push from the pf-vdisplay driver's shared ring. The
     /// host runs as SYSTEM in the interactive console session, so it captures
@@ -25,10 +28,6 @@ pub enum CaptureBackend {
     /// by a capture worker that runs as the signed-in user. It does not show the secure
     /// desktop.
     Wgc,
-    /// USBridge, Windows: DXGI Desktop Duplication of the shared MttVDD virtual monitor
-    /// (`pf_vdisplay::mttvdd`), encoded by the host's own encoders (NVENC/AMF/QSV/MF) --
-    /// no pf-vdisplay driver. Used whenever MttVDD is installed.
-    DxgiDup,
 }
 
 impl CaptureBackend {
@@ -39,9 +38,6 @@ impl CaptureBackend {
             CaptureBackend::Portal
         } else if mirrored {
             CaptureBackend::Wgc
-        } else if pf_vdisplay::windows_uses_mttvdd() {
-            // USBridge: the shared MttVDD monitor, duplicated and encoded in this process.
-            CaptureBackend::DxgiDup
         } else {
             CaptureBackend::IddPush
         }
@@ -56,8 +52,8 @@ impl CaptureBackend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionTopology {
-    /// One process captures and encodes: Linux portal, or Windows IDD-push in the
-    /// host's SYSTEM process in the interactive console session.
+    /// No capture worker: the Linux portal, or Windows IDD-push, whose driver captures and
+    /// encodes for the host's SYSTEM process in the interactive console session.
     SingleProcess,
     /// Windows: a capture worker in the user's session captures and encodes; the host reads
     /// its access units.
@@ -98,8 +94,8 @@ pub struct SessionPlan {
     pub bit_depth: u8,
     /// Handshake HDR verdict, handed to the capturer (not derived from depth).
     /// Windows IDD-push enables advanced colour; Linux offers 10-bit PQ/BT.2020.
-    /// Set only where `capture::capturer_supports_hdr_for` said yes — Linux means
-    /// a gamescope output off our `pipewire-hdr` build; other compositors are 8-bit.
+    /// Set only where the source can deliver it: `capture::capturer_supports_hdr_for` on the
+    /// native plane, `gamestream::launch_hdr_capable` on GameStream.
     pub hdr: bool,
     /// 4:2:0, or 4:4:4 when client, host, and GPU all support it. `Yuv420` on every backend that declined.
     pub chroma: crate::encode::ChromaFormat,
@@ -113,9 +109,10 @@ pub struct SessionPlan {
     /// resolves uses it. The host's row `pyrowave_bpp` until the native handshake sets the
     /// client's.
     pub pyrowave_bpp: f64,
-    /// Encoder composites cursor bitmaps. Set only via [`cursor_blend_for`]: Linux
-    /// when the encoder is the compositing stage; Windows always `false` (IDD
-    /// composites the pointer). Encoders whose fast path cannot blend stay off
+    /// Encoder composites cursor bitmaps. Decided by [`cursor_blend_for`], or by its blend term
+    /// `encoder_blends_cursor` where a GameStream plan knows no compositor yet; a further
+    /// screen forces it off. Linux when the encoder is the compositing stage; Windows always
+    /// `false` (IDD composites the pointer). Encoders whose fast path cannot blend stay off
     /// those shapes — see [`Self::output_format`] and `Resolved::cursor_blend_capable`.
     pub cursor_blend: bool,
     /// Client draws the pointer locally, so `cursor_blend` is off and (on Windows)
@@ -135,10 +132,6 @@ pub struct SessionPlan {
     /// wedge on multi-slice frames). Applied to every encoder this plan opens so slicing cannot
     /// change shape across a rebuild.
     pub slices: u32,
-    /// The view and fit the encoder frames the picture for: a joiner's own, or the view a client
-    /// shows its larger mode at. `None` streams the source as captured, or a mirrored head
-    /// fitted to the negotiated size. Says nothing about whose display it is.
-    pub reframe_to: Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))>,
     /// The session streams a host monitor, not a display of its own: the device's screen as the
     /// handshake resolved it. Set only through [`Self::mirroring`], which picks the capture.
     pub mirrored: bool,
@@ -218,7 +211,8 @@ pub const DEFAULT_SLICES: u32 = 4;
 
 /// Slices per frame a native client takes: 1 without
 /// [`VIDEO_CAP_MULTI_SLICE`](punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE), else its
-/// `ClientHello` ask, else [`DEFAULT_SLICES`]. An ask past 32 (NVENC's limit) is no ask.
+/// `ClientHello` ask, else [`DEFAULT_SLICES`]. An ask past 32 (the `PUNKTFUNK_NVENC_SLICES`
+/// range) is no ask.
 pub fn client_slices(video_caps: u8, asked: u8) -> u32 {
     if video_caps & punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE == 0 {
         return 1;
@@ -265,7 +259,6 @@ impl SessionPlan {
             gamescope_cursor: false,
             sdr10_native: false,
             slices,
-            reframe_to: None,
             mirrored: false,
         }
     }
@@ -277,11 +270,6 @@ impl SessionPlan {
         self.capture = CaptureBackend::resolve(mirrored);
         self.topology = resolve_topology(self.capture);
         self
-    }
-
-    /// `mode` at the size this plan encodes it ([`picture`]).
-    pub fn picture(&self, mode: punktfunk_core::Mode) -> punktfunk_core::Mode {
-        picture(mode, self.reframe_to.map(|(_, view)| view))
     }
 
     /// The range this plan encodes and advertises at the live `hdr` and `bit_depth` ([`full_range`]).
@@ -318,18 +306,16 @@ impl SessionPlan {
                 // passthrough.
                 if self.codec == crate::encode::Codec::PyroWave {
                     tracing::warn!(
-                        "4:4:4 PyroWave session with PUNKTFUNK_ZEROCOPY off: zero-copy GPU \
-                         capture DISABLED — the wavelet encoder loses its raw-dmabuf passthrough \
-                         and every frame becomes a full-resolution CPU readback plus an upload \
-                         into its own Vulkan device; expect a materially lower fps ceiling (set \
-                         PUNKTFUNK_ZEROCOPY=1 to restore the passthrough)"
+                        "4:4:4 PyroWave session with PUNKTFUNK_ZEROCOPY off: every frame is a \
+                         full-resolution CPU readback plus an upload instead of the raw-dmabuf \
+                         passthrough, so expect a lower fps ceiling (unset PUNKTFUNK_ZEROCOPY \
+                         to restore it)"
                     );
                 } else {
                     tracing::warn!(
-                        "4:4:4 session on the NVENC path without PUNKTFUNK_ZEROCOPY: zero-copy \
-                         GPU capture DISABLED — every frame is CPU RGB + swscale RGB→YUV444P; \
-                         expect a lower fps ceiling than 4:2:0 at this mode (set \
-                         PUNKTFUNK_ZEROCOPY=1 for the GPU 4:4:4 convert)"
+                        "4:4:4 NVENC session with PUNKTFUNK_ZEROCOPY off: every frame is CPU RGB \
+                         the encoder converts itself, so expect a lower fps ceiling than 4:2:0 \
+                         (unset PUNKTFUNK_ZEROCOPY for the GPU 4:4:4 convert)"
                     );
                 }
             }
@@ -370,25 +356,6 @@ impl SessionPlan {
     }
 }
 
-/// `mode` at the size the encoder means to take it to: `view`, else the mode's own. Every
-/// bitrate that depends on pixels is priced here.
-pub(crate) fn picture(
-    mode: punktfunk_core::Mode,
-    view: Option<(u32, u32)>,
-) -> punktfunk_core::Mode {
-    let (width, height) = view.unwrap_or((mode.width, mode.height));
-    punktfunk_core::Mode {
-        width,
-        height,
-        ..mode
-    }
-}
-
-/// The `picture` field a client prices its bitrate on: `None` at `mode`'s own size.
-pub(crate) fn picture_field(mode: punktfunk_core::Mode, picture: (u32, u32)) -> Option<(u32, u32)> {
-    (picture != (mode.width, mode.height)).then_some(picture)
-}
-
 pub(crate) fn resolve_topology(capture: CaptureBackend) -> SessionTopology {
     if capture == CaptureBackend::Wgc {
         SessionTopology::CaptureWorker
@@ -401,8 +368,8 @@ pub(crate) fn resolve_topology(capture: CaptureBackend) -> SessionTopology {
 /// so they cannot drift.
 ///
 /// * **Linux**: the encoder is the compositing stage. Blend for a cursor-forward
-///   session (capture-mouse flip needs the host composite on demand), for
-///   gamescope (no pointer in the capture; XFixes must be drawn), and for a
+///   session (capture-mouse flip needs the host composite on demand), for a
+///   capture with no cursor metadata (gamescope: XFixes must be drawn), and for a
 ///   no-channel session whose compositor cannot embed the pointer
 ///   ([`compositor_embeds_pointer`]) when the backend can composite. A blend
 ///   costs the zero-CSC encode sources (RGB-direct, producer NV12): a
@@ -435,7 +402,7 @@ pub(crate) fn cursor_blend_for(
     }
     #[cfg(target_os = "linux")]
     {
-        if compositor == pf_vdisplay::Compositor::Gamescope {
+        if !compositor.pointer().carries_metadata() {
             // gamescope capture has no SPA_META_Cursor; skip the blend-capable term or a
             // gamescope that paints its own pointer loses native-NV12 for a blend that
             // never receives an overlay.
@@ -475,20 +442,13 @@ pub(crate) fn encoder_blends_cursor(
 }
 
 /// Whether a no-channel session can leave the pointer to the compositor (portal
-/// `Embedded`, KWin `POINTER_EMBEDDED`). Mutter cannot: a virtual stream drops its
-/// software cursor whenever a physical head holds a hardware one, and cursor-only
-/// motion schedules no re-record (mutter#4939). Gamescope has its own arm.
+/// `Embedded`, KWin `POINTER_EMBEDDED`): its row says it paints the pointer in. Mutter
+/// cannot: a virtual stream drops its software cursor whenever a physical head holds a
+/// hardware one, and cursor-only motion schedules no re-record (mutter#4939). Gamescope
+/// has its own arm.
 #[cfg(target_os = "linux")]
 pub(crate) fn compositor_embeds_pointer(compositor: pf_vdisplay::Compositor) -> bool {
-    use pf_vdisplay::Compositor;
-    matches!(
-        compositor,
-        Compositor::Kwin
-            | Compositor::Wlroots
-            | Compositor::Hyprland
-            | Compositor::Niri
-            | Compositor::Umbriel
-    )
+    compositor.pointer().paints_in()
 }
 
 /// Gamescope keeps the cursor on a hardware plane and does not paint it into
@@ -594,15 +554,13 @@ impl SessionPlan {
 }
 
 /// Open the encoder for a `captured` picture through `open(framing)`, which opens at
-/// `framing.out`, and return it with the framing it encodes. `reframe_to` frames the picture
-/// for its view; a `mirrored` head larger than the client's `negotiated` picture fits inside
-/// it. Either crops and scales on ingest; a backend whose caps cannot, or whose framed open
-/// fails, is reopened unframed.
+/// `framing.out`, and return it with the framing it encodes. `framing` fits or crops the picture
+/// into a view: the client's own, a joiner's, or the client's size for a mirrored head. It crops
+/// and scales on ingest; a backend whose caps cannot, or whose framed open fails, is reopened
+/// unframed.
 pub(crate) fn open_encoder_fitted(
     captured: (u32, u32),
-    negotiated: (u32, u32),
-    reframe_to: Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))>,
-    mirrored: bool,
+    framing: Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))>,
     mut open: impl FnMut(
         punktfunk_core::video_fit::Reframe,
     ) -> anyhow::Result<Box<dyn crate::encode::Encoder>>,
@@ -610,10 +568,9 @@ pub(crate) fn open_encoder_fitted(
     Box<dyn crate::encode::Encoder>,
     punktfunk_core::video_fit::Reframe,
 )> {
-    use punktfunk_core::video_fit::{Reframe, VideoFit};
+    use punktfunk_core::video_fit::Reframe;
     let full = Reframe::full(captured);
-    let Some((fit, view)) = reframe_to.or_else(|| mirrored.then_some((VideoFit::Fit, negotiated)))
-    else {
+    let Some((fit, view)) = framing else {
         return Ok((open(full)?, full));
     };
     let framed = Reframe::plan(fit, captured, view);
@@ -669,7 +626,7 @@ pub(crate) fn open_encoder_fitted(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::encode::{ChromaFormat, Codec};
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -697,7 +654,10 @@ mod tests {
     }
 
     /// An encoder that frames on ingest when `0` says so, and records the crop it was armed with.
-    struct Frames(bool, std::sync::Arc<std::sync::Mutex<Option<[u32; 4]>>>);
+    pub(crate) struct Frames(
+        pub(crate) bool,
+        pub(crate) std::sync::Arc<std::sync::Mutex<Option<[u32; 4]>>>,
+    );
 
     impl crate::encode::Encoder for Frames {
         fn submit(&mut self, _frame: &crate::capture::CapturedFrame) -> anyhow::Result<()> {
@@ -731,7 +691,7 @@ mod tests {
         let view = Some((VideoFit::Fit, (1366, 768)));
         for capable in [true, false] {
             let (mut opens, crop) = (Vec::new(), std::sync::Arc::default());
-            let (_, framed) = open_encoder_fitted((2048, 1152), (2048, 1152), view, false, |r| {
+            let (_, framed) = open_encoder_fitted((2048, 1152), view, |r| {
                 assert_eq!(r.source, (2048, 1152), "the opener sees the whole framing");
                 opens.push(r.out);
                 Ok(Box::new(Frames(capable, std::sync::Arc::clone(&crop))))
@@ -748,7 +708,7 @@ mod tests {
         }
         // A framed open that fails is tried once more unframed.
         let mut opens = Vec::new();
-        let (_, framed) = open_encoder_fitted((2048, 1152), (2048, 1152), view, false, |r| {
+        let (_, framed) = open_encoder_fitted((2048, 1152), view, |r| {
             opens.push(r.out);
             if r.is_full() {
                 Ok(Box::new(Frames(true, Default::default())))
@@ -761,37 +721,12 @@ mod tests {
         assert!(framed.is_full());
         // No view and no mirror: the capture as it is, opened once.
         let mut opens = Vec::new();
-        let (_, framed) = open_encoder_fitted((2048, 1152), (1366, 768), None, false, |r| {
+        let (_, framed) = open_encoder_fitted((2048, 1152), None, |r| {
             opens.push(r.out);
             Ok(Box::new(Frames(true, Default::default())))
         })
         .expect("an encoder");
         assert_eq!((opens, framed.out), (vec![(2048, 1152)], (2048, 1152)));
-    }
-
-    /// A plan prices pixels at its view; without one, at the mode.
-    #[test]
-    fn a_plan_prices_the_picture_it_encodes() {
-        use punktfunk_core::video_fit::VideoFit;
-        let mode = punktfunk_core::Mode {
-            width: 2048,
-            height: 1152,
-            refresh_hz: 120,
-        };
-        let mut plan = SessionPlan::resolve(
-            &crate::encode::resolve(),
-            8,
-            false,
-            ChromaFormat::Yuv420,
-            Codec::H264,
-            false,
-            false,
-            1,
-        );
-        assert_eq!(plan.picture(mode), mode);
-        plan.reframe_to = Some((VideoFit::Fit, (1366, 768)));
-        let p = plan.picture(mode);
-        assert_eq!((p.width, p.height, p.refresh_hz), (1366, 768, 120));
     }
 
     /// The plan keeps the client's count: a GameStream ask above the native default survives.
@@ -883,6 +818,7 @@ mod tests {
             Compositor::Hyprland,
             Compositor::Niri,
             Compositor::Umbriel,
+            Compositor::Mango,
         ] {
             assert!(compositor_embeds_pointer(c));
             assert!(!cursor_blend_for(

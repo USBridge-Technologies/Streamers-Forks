@@ -1,10 +1,12 @@
 import { toast } from "@unom/ui/toast";
 import { AlertTriangle, CloudDownload, Pause } from "lucide-react";
+import { motion } from "motion/react";
 import type { FC } from "react";
 import { isLive, useDownloads, useInstallActions } from "@/api/downloads";
 import type { Download } from "@/api/gen/model/download";
 import type { Install } from "@/api/gen/model/install";
 import { useDialogs } from "@/components/dialogs";
+import { ROW } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -21,10 +23,10 @@ export const formatBytes = (n: number, locale: string): string => {
 };
 
 const formatEta = (s: number): string => {
-	if (s < 60) return m.library_install_eta_soon();
+	if (s < 60) return m.lib_download_eta_soon();
 	const minutes = Math.round(s / 60);
-	if (minutes < 60) return m.library_install_eta_min({ minutes });
-	return m.library_install_eta_hours({
+	if (minutes < 60) return m.lib_download_eta_minutes({ minutes });
+	return m.lib_download_eta_hours({
 		hours: Math.floor(minutes / 60),
 		minutes: minutes % 60,
 	});
@@ -34,16 +36,14 @@ const formatEta = (s: number): string => {
 export const progressLine = (d: Download, locale: string): string => {
 	const parts: string[] = [
 		d.total_bytes
-			? m.library_install_progress({
+			? m.lib_download_progress({
 					done: formatBytes(d.done_bytes, locale),
 					total: formatBytes(d.total_bytes, locale),
 				})
-			: m.library_install_so_far({ done: formatBytes(d.done_bytes, locale) }),
+			: m.lib_download_so_far({ done: formatBytes(d.done_bytes, locale) }),
 	];
 	if (d.state === "downloading" && d.rate_bps != null) {
-		parts.push(
-			m.library_install_rate({ rate: formatBytes(d.rate_bps, locale) }),
-		);
+		parts.push(m.lib_download_rate({ rate: formatBytes(d.rate_bps, locale) }));
 	}
 	if (d.state === "downloading" && d.eta_s != null)
 		parts.push(formatEta(d.eta_s));
@@ -182,11 +182,11 @@ const InstallControls: FC<{
 	};
 	const remove = async () => {
 		const ok = await confirm({
-			title: m.library_install_remove_confirm({ title: entry.title }),
+			title: m.lib_remove_confirm_title({ title: entry.title }),
 			description: m.library_install_remove_body({
 				size: formatBytes(entry.install.size_bytes ?? 0, locale),
 			}),
-			confirmLabel: m.library_install_remove(),
+			confirmLabel: m.lib_download_remove(),
 			destructive: true,
 		});
 		if (ok) await run(() => actions.uninstall.mutateAsync({ id }));
@@ -275,7 +275,7 @@ const InstallControls: FC<{
 							disabled={busy}
 							onClick={remove}
 						>
-							{m.library_install_remove()}
+							{m.lib_download_remove()}
 						</Button>
 					)}
 				</div>
@@ -284,7 +284,8 @@ const InstallControls: FC<{
 	);
 };
 
-/** Every download on the host: live ones first, then the last finished. Hidden when empty. */
+/** Every download on the host: live ones first, then the last finished. Hidden when empty. A
+ * download that starts while the list is open fades in; a poll updates rows in place. */
 export const DownloadsList: FC = () => {
 	const locale = useLocale();
 	const downloads = useDownloads();
@@ -306,7 +307,11 @@ export const DownloadsList: FC = () => {
 					)}
 				</div>
 				{rows.map((d) => (
-					<div key={d.app_id} className="flex flex-col gap-1.5">
+					<motion.div
+						key={d.app_id}
+						variants={ROW}
+						className="flex flex-col gap-1.5"
+					>
 						<div className="flex items-center justify-between gap-3">
 							<p className="min-w-0 truncate text-sm">{d.title}</p>
 							<div className="flex shrink-0 gap-1">
@@ -340,7 +345,7 @@ export const DownloadsList: FC = () => {
 						<p className="text-xs text-muted-foreground">
 							{stateLine(d, locale)}
 						</p>
-					</div>
+					</motion.div>
 				))}
 			</CardContent>
 		</Card>

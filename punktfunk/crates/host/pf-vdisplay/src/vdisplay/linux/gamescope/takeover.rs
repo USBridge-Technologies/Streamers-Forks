@@ -55,8 +55,11 @@ struct Owed {
 
 static TAKEOVER: std::sync::Mutex<Takeover> = std::sync::Mutex::new(Takeover::EMPTY);
 
-/// Signalled when a hand-back or a managed launch ends.
+/// Signalled when a hand-back is scheduled or ends, and when a managed launch ends.
 static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The longest the restore worker waits with no hand-back due: how late it sees its handle go.
+const IDLE_LOOK: Duration = Duration::from_secs(5);
 
 pub(super) fn takeover() -> std::sync::MutexGuard<'static, Takeover> {
     TAKEOVER.lock().unwrap_or_else(|e| e.into_inner())
@@ -97,7 +100,7 @@ impl Takeover {
             boot: crate::proc::boot_id(),
             step: step.clone(),
         };
-        let seq = journal::push("gamescope", undo);
+        let seq = journal::push(crate::Compositor::Gamescope.id(), undo);
         self.owed.push(Owed { seq, step });
     }
 
@@ -134,6 +137,22 @@ impl Takeover {
     /// The owed autologin units, once each.
     fn units(&self) -> Vec<String> {
         hand_back_plan(self.owed.iter().map(|o| &o.step)).units
+    }
+
+    /// The takeover holds something of the box's own session: an idled or masked Game Mode, a
+    /// stopped display manager, the SteamOS target. A managed session started beside a live
+    /// desktop owes only its own stop.
+    fn took_box(&self) -> bool {
+        self.idle_dropin_armed
+            || self.autologin_masked
+            || self.owes(|s| {
+                matches!(
+                    s,
+                    TakeoverStep::RestartAutologin { .. }
+                        | TakeoverStep::StartDisplayManager { .. }
+                        | TakeoverStep::RestoreSteamos
+                )
+            })
     }
 
     /// Owe exactly `units` as stopped: journaled before the steps they replace are settled.
@@ -212,12 +231,13 @@ enum Cancel {
 }
 
 impl HandBack {
-    /// Hand back at `at`; `None` keeps the box (keep-alive forever).
+    /// Hand back at `at`; `None` keeps the box (keep-alive forever). Wakes the restore worker.
     fn schedule(&mut self, at: Option<Instant>) {
         *self = match *self {
             HandBack::Running { .. } => HandBack::Running { then: at },
             _ => at.map_or(HandBack::Idle, HandBack::Due),
         };
+        WAKE.notify_all();
     }
 
     /// Restoring under a fresh takeover is the relogin storm, so a running one is never raced.
@@ -306,6 +326,50 @@ impl Drop for Launching {
     fn drop(&mut self) {
         takeover().launching = false;
         WAKE.notify_all();
+    }
+}
+
+/// Sessions holding an output on our managed session. Zero while the session is only held.
+static MANAGED_VIEWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A session's hold on our managed session: the keepalive of the output it streams.
+pub(super) struct ManagedViewer;
+
+impl ManagedViewer {
+    pub(super) fn new() -> ManagedViewer {
+        MANAGED_VIEWERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ManagedViewer
+    }
+}
+
+impl Drop for ManagedViewer {
+    fn drop(&mut self) {
+        MANAGED_VIEWERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Stop our managed session while no stream shows it: a spawn is about to be streamed beside
+/// it, and that session's Steam would read the spawn's pads and play its menu into the stream.
+/// The box stays idled; the hand-back still runs when the keep-alive says.
+pub(super) fn stop_unwatched_session() {
+    let held = || takeover().owes(|s| matches!(s, TakeoverStep::StopSession));
+    if !held() {
+        return;
+    }
+    // A launch in flight finishes first, and its output is a viewer before it ends.
+    let _launching = Launching::begin();
+    let watched = MANAGED_VIEWERS.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    if !held() || watched || !session_unit_running() {
+        return;
+    }
+    takeover().managed = None;
+    let our_steam = stop_our_session(true);
+    tracing::info!(
+        "gamescope: stopped the held game session — its Steam would also read this session's \
+         controllers"
+    );
+    if our_steam {
+        give_desktop_steam_back();
     }
 }
 
@@ -502,7 +566,7 @@ pub fn restore_takeover_on_startup() {
     if remove_session_plus_dropin() {
         tracing::warn!(
             "gamescope: removed a leftover gamescope-session-plus bind drop-in from a previous \
-             host instance — it asks the box's OWN Game Mode session for a mount namespace, and \
+             host instance — it asks the box's own Game Mode session for a mount namespace, and \
              everything it binds lives in tmpfs, so after a reboot that unit could not start at all"
         );
         systemctl_user(&["daemon-reload"]);
@@ -618,26 +682,25 @@ fn lift_autologin_mask() {
 
 /// Only a desktop switch ends the mask window. Gaming is our own session; None is a relaunch gap.
 fn switch_ends_mask_window(kind: crate::ActiveKind) -> bool {
-    use crate::ActiveKind;
-    matches!(
-        kind,
-        ActiveKind::DesktopKde
-            | ActiveKind::DesktopGnome
-            | ActiveKind::DesktopWlroots
-            | ActiveKind::DesktopHyprland
-            | ActiveKind::DesktopNiri
-            | ActiveKind::DesktopUmbriel
-    )
+    crate::session::is_desktop_kind(kind)
 }
 
 /// Watcher half of the mid-stream hand-back (sentinel detector is the other). Both must run or
 /// one distro family keeps an idled Game Mode. The box's display manager runs its own session
 /// from here, so the takeover owes it nothing more: our session stops, its darken comes off,
-/// and a launch in flight bails. Blocks for up to [`STEAM_SHUTDOWN_WAIT`] while our Steam quits
-/// a game cleanly, so the watcher calls it after it has signalled the rebuild. A connect that
-/// finds a desktop calls it too, for a switch no watcher saw.
+/// and a launch in flight bails. A session that took nothing of the box ([`Takeover::took_box`])
+/// was started beside this desktop and stays. Blocks for up to [`STEAM_SHUTDOWN_WAIT`] while
+/// our Steam quits a game cleanly, so the watcher calls it after it has signalled the rebuild.
+/// A connect that finds a desktop calls it too, for a switch no watcher saw.
 pub fn release_autologin_mask(switched_to: crate::ActiveKind) {
     if !switch_ends_mask_window(switched_to) {
+        return;
+    }
+    let (took_box, units) = {
+        let t = takeover();
+        (t.took_box(), t.units())
+    };
+    if !took_box {
         return;
     }
     lift_autologin_mask();
@@ -648,6 +711,12 @@ pub fn release_autologin_mask(switched_to: crate::ActiveKind) {
             "gamescope: the box left our game session for a desktop — removed the takeover's idle \
              drop-in so its own Game Mode runs for real again"
         );
+    }
+    // A unit still on the placeholder has no login behind it on a desktop. Left running, the
+    // next "Return to Gaming Mode" waits on a sleep.
+    for unit in units.iter().filter(|u| runs_idle_placeholder(u)) {
+        host_session_verb("stop", unit);
+        tracing::info!(%unit, "gamescope: stopped the idle placeholder the box left behind");
     }
     // steamos-manager ends the box's session, not ours. Our Steam would keep the single instance,
     // so the box's own Steam exits at once on "Return to Gaming Mode" until gamescope-session-plus
@@ -687,17 +756,20 @@ pub fn release_autologin_mask(switched_to: crate::ActiveKind) {
 /// [`STEAM_SHUTDOWN_WAIT`] to end a game and save before the kill; only the shutdown restore,
 /// on its 20 s grace, keeps [`kill_unit`]'s 8 s.
 fn stop_our_session(patient: bool) -> bool {
-    let steam = steam_pid_in_unit(SESSION_UNIT);
-    if let Some(pid) = steam.filter(|_| patient) {
-        shut_steam_down(pid, STEAM_SHUTDOWN_WAIT);
-    }
-    stop_session(SESSION_UNIT);
-    steam.is_some()
+    let steam = steam_pid_in_unit(SESSION_UNIT).is_some();
+    let wait = if patient {
+        STEAM_SHUTDOWN_WAIT
+    } else {
+        STEAM_STOP_WAIT
+    };
+    stop_session_within(SESSION_UNIT, wait);
+    steam
 }
 
-/// `unit`'s main process is our idle drop-in's `sleep`: a takeover idled it and nothing has
-/// replaced it since. A unit the box stopped or restarted itself is its own again. An
-/// unanswered query reads as idled, the restart the hand-back always made.
+/// `unit`'s main process is a takeover's, and nothing has replaced it since: our idle drop-in's
+/// `sleep`, or the session script [`idle_unit`] paused under a host that died before its
+/// restart, which nothing else resumes. A unit the box stopped or restarted itself is its own
+/// again. An unanswered query reads as idled, the restart the hand-back always made.
 fn runs_idle_placeholder(unit: &str) -> bool {
     let Some(out) = crate::proc::output_within(
         Command::new("systemctl").args(["--user", "show", unit, "-p", "MainPID", "--value"]),
@@ -712,7 +784,19 @@ fn runs_idle_placeholder(unit: &str) -> bool {
         .parse()
         .unwrap_or(0);
     pid != 0
-        && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "sleep")
+        && (std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "sleep")
+            || crate::proc::pid_stopped(pid))
+}
+
+/// The box ended the Game Mode login this takeover idled: nothing runs the placeholder any
+/// more, with the drop-in still armed. Its display manager is logging into another session,
+/// and our session goes with the switch once the watcher sees that one.
+pub(crate) fn box_left_idled_session() -> bool {
+    let (armed, units) = {
+        let t = takeover();
+        (t.idle_dropin_armed, t.units())
+    };
+    armed && !units.is_empty() && !units.iter().any(|u| runs_idle_placeholder(u))
 }
 
 fn display_manager_unit() -> Option<String> {
@@ -725,7 +809,7 @@ fn display_manager_unit_under(base: &std::path::Path) -> Option<String> {
 }
 
 /// Pure DM decision. Runtime guards stay with [`stop_autologin_sessions`]. Flavor is not an
-/// input: a failed DM stop degrades to attach, never to mask-only (that *is* the storm).
+/// input.
 struct DmPlan {
     /// No live gaming instance. Killing leftovers frees no Steam; stopping the DM would kill a desktop.
     skip: bool,
@@ -906,14 +990,12 @@ pub fn preflight_takeover_privilege() {
         %dm,
         helper,
         group,
-        "gamescope: the managed takeover on this box has to stop {dm} for a stream, which runs \
-         through {helper} — and that helper only serves members of the '{group}' group, which \
-         '{user}' is not in. Every takeover will degrade silently: the stream mirrors the box's \
-         own session instead, which with the panel off looks like a black screen on every \
-         connect. Fix it once with `sudo usermod -aG {group} {user}`, then restart the computer — \
-         a lingering `systemd --user` keeps the group set it started with, and the same group gates \
-         the virtual Steam Deck pad's usbip nodes. It can present arbitrary emulated USB devices, \
-         so join it only on a machine you trust."
+        "gamescope: the managed takeover has to stop {dm} through {helper}, which only serves \
+         members of the '{group}' group, and '{user}' is not one — every takeover falls back to \
+         mirroring the box's own session, a black screen when the panel is off. Run `sudo usermod \
+         -aG {group} {user}` and restart the computer (a lingering `systemd --user` keeps its old \
+         group set). The group also gates the virtual Steam Deck pad's usbip nodes, which can \
+         present arbitrary emulated USB devices, so join it only on a machine you trust"
     );
 }
 
@@ -1076,8 +1158,8 @@ pub(super) fn honor_session_select_switch(adopted_dm: Option<String>) {
         "gamescope: in-stream session-select detected — handing the box's own game mode back and \
          following the desktop session the user selected"
     );
-    // Mask first, while the owed units still name what it covers. Forced SCREEN_* and the bind
-    // stay owed: only the units and the session go.
+    // Lift the mask first, while the owed units still name what it covers. Forced SCREEN_* and the
+    // bind stay owed: only the units and the session go.
     lift_autologin_mask();
     {
         let mut t = takeover();
@@ -1113,8 +1195,8 @@ pub(super) fn take_adopted_dm() -> Option<String> {
     dm
 }
 
-/// Adopted pre-idle takeover only: start the stopped DM, run `os-session-select desktop`, stop
-/// the autologin unit so Relogin enters the desktop. Nothing live stops a DM any more.
+/// Adopted pre-idle takeover only: start the stopped DM, run `os-session-select plasma`, stop
+/// the autologin unit so Relogin enters the desktop. Nothing live stops a DM.
 fn replay_switch_under_restored_dm(dm: &str) {
     if let Err(e) = restore_display_manager(dm) {
         tracing::warn!(
@@ -1216,9 +1298,10 @@ fn parse_listed_units(stdout: &str) -> Vec<(String, String)> {
 }
 
 /// Free Steam. Our `punktfunk-gamescope` unit is not a `@`-instance, so it is never matched.
-/// SIGKILL ([`kill_unit`]) avoids the NVIDIA GPU-context leak. A failed DM stop is `Err` (caller
-/// degrades to attach) — never mask-only; a mask while the DM is up is the relogin storm. So is
-/// a user manager that twice does not list its units.
+/// Behind a DM the unit is idled inside its login ([`idle_unit`]): ending that login sends the
+/// DM to its default session. Without one, [`kill_unit`]. A user manager that twice does not list
+/// its units is `Err`, and so is an idle drop-in that cannot be installed (caller degrades to
+/// attach) — never mask-only; a mask while the DM is up is the relogin storm.
 pub(super) fn stop_autologin_sessions() -> Result<()> {
     // Asked twice: the user manager is busiest right after a relogin.
     let listed = listed_autologin_units()
@@ -1229,10 +1312,13 @@ pub(super) fn stop_autologin_sessions() -> Result<()> {
     }
     let dm = display_manager_unit();
     // Negative: only `inactive`/`failed` are not-running. Listing live ones misses `deactivating`.
-    let any_live = listed
-        .iter()
-        .any(|(_, active)| !matches!(active.as_str(), "inactive" | "failed"));
-    let plan = dm_plan(dm.as_deref(), any_live);
+    // Only these are taken: a stopped instance holds no Steam, and is the box's to start.
+    let live: Vec<String> = listed
+        .into_iter()
+        .filter(|(_, active)| !matches!(active.as_str(), "inactive" | "failed"))
+        .map(|(unit, _)| unit)
+        .collect();
+    let plan = dm_plan(dm.as_deref(), !live.is_empty());
     if plan.skip {
         return Ok(());
     }
@@ -1244,15 +1330,13 @@ pub(super) fn stop_autologin_sessions() -> Result<()> {
         // Arming the idle drop-in arms the honor gate; an unbaselined sentinel would read as a switch.
         record_session_select_baseline();
     }
-    let units: Vec<String> = listed.into_iter().map(|(u, _)| u).collect();
-    takeover().owe_units(units.clone());
+    takeover().owe_units(live.clone());
     let logins_before = max_logind_session_id();
-    for unit in units {
-        kill_unit(&unit);
+    for unit in live {
         if plan.dm_relogins {
-            // Restart ourselves: drop-in is loaded, so what comes back runs nothing. Closes the
-            // window where the DM sees a dead session and churns.
-            systemctl_user(&["restart", &unit]);
+            idle_unit(&unit);
+        } else {
+            kill_unit(&unit, STEAM_SHUTDOWN_WAIT);
         }
         tracing::info!(
             %unit,
@@ -1268,7 +1352,7 @@ pub(super) fn stop_autologin_sessions() -> Result<()> {
 /// Long enough that one legitimate login racing teardown cannot trip it.
 const STORM_PROBE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Healthy takeover creates 0 logins/s; a storm is 4–5. An order of magnitude clear of both.
+/// Healthy takeover creates 0 logins/s; a storm is 4–5. 1.0 sits between the two.
 const STORM_LOGINS_PER_SEC: f64 = 1.0;
 
 /// Monotonic login counter: logind names `/run/systemd/sessions/` files after the id.
@@ -1303,14 +1387,13 @@ fn watch_for_relogin_storm(before: Option<u64>) {
             logins,
             window_s = STORM_PROBE_WINDOW.as_secs(),
             rate = %format!("{per_sec:.1}/s"),
-            "this box is in a display-manager RELOGIN STORM — logind is opening sessions faster \
-             than once a second. Every udev consumer on the box is drowning in the fallout: \
-             expect the gamepad to read at a few Hz instead of 250, WirePlumber to burn CPU \
-             re-enumerating, and iio-sensor-proxy to crash-loop. NO audio, input or PipeWire \
-             measurement taken now is valid — find what is relogging first. Usual cause: a \
-             gamescope session unit left masked while the display manager is running, so every \
-             autologin fails instantly (`systemctl --user list-unit-files 'gamescope-session*'`); \
-             `systemctl --user unmask --runtime <unit>` clears it, a reboot clears it too"
+            "this box is in a display-manager relogin storm — logind is opening sessions faster \
+             than once a second. The gamepad reads at a few Hz instead of 250, WirePlumber burns \
+             CPU and iio-sensor-proxy crash-loops, so audio, input and PipeWire measurements \
+             taken now are invalid. Usual cause: a gamescope session unit left masked while the \
+             display manager runs, so every autologin fails instantly (`systemctl --user \
+             list-unit-files 'gamescope-session*'`); `systemctl --user unmask --runtime <unit>` \
+             or a reboot clears it"
         );
     });
 }
@@ -1393,7 +1476,7 @@ pub fn schedule_restore_tv_session(quit: bool, slept: Duration) {
     match delay {
         None => tracing::info!(
             "gamescope: keep-alive=forever — managed session held (no TV-restore scheduled; \
-             return to gaming mode or restart the host to free it)"
+             free it with /display/release, by returning to gaming mode or by restarting the host)"
         ),
         Some(delay) => tracing::info!(
             secs = delay.as_secs(),
@@ -1572,7 +1655,7 @@ fn report(site: Site<'_>, verb: &RestoreVerb) {
             unit,
             "restored the TV's autologin gaming session (debounce elapsed, no client)"
         ),
-        // A `--user start` of a gamescope-session-plus unit waits for its Exec to signal, and
+        // A `--user restart` of a gamescope-session-plus unit waits for its Exec to signal, and
         // Steam's own start routinely exceeds the bound. Queued is not failed.
         (S::Autologin(unit), V::StillRunning) => tracing::info!(
             unit,
@@ -1681,13 +1764,33 @@ fn wait_for_box_session(grace: Duration) -> HandbackWait {
     }
 }
 
-/// After [`HANDBACK_GRACE`], if nothing is drawing: `stop` the autologin (releases the parked
-/// `--wait start`; `restart` does not), then restart the DM, then `PUNKTFUNK_RECOVER_SESSION_CMD`.
-/// Detached: a hand-back running for a minute would block every reconnect. Call once the units
-/// are settled, or the first poll reads our own finished takeover as a new one.
+/// After [`HANDBACK_GRACE`], if nothing is drawing: end the login ([`relogin_into_game_mode`]),
+/// then restart the DM, then `PUNKTFUNK_RECOVER_SESSION_CMD`. Detached: a hand-back running for
+/// a minute would block every reconnect. Call once the units are settled, or the first poll
+/// reads our own finished takeover as a new one.
 fn ensure_box_session_or_escalate(units: &[String]) {
     let units: Vec<String> = units.to_vec();
     std::thread::spawn(move || handback_watch(&units));
+}
+
+/// End the box's Game Mode login so its display manager logs in again. steamos-manager's own
+/// switch makes that login Game Mode whatever the box's default session is, and ends this one
+/// itself. Without it, `stop` each unit (releases the parked `--wait start`; `restart` does
+/// not): the display manager then logs into its default, a desktop on a box that boots to one.
+fn relogin_into_game_mode(units: &[String]) {
+    forget_host_short_sessions();
+    let switched = crate::proc::status_within(
+        Command::new("steamosctl").arg("switch-to-game-mode"),
+        DM_VERB_BUDGET,
+    )
+    .is_ok_and(|s| s.success());
+    forget_host_short_sessions();
+    if switched {
+        return;
+    }
+    for unit in units {
+        restore_verb(Site::Escalate(unit));
+    }
 }
 
 fn handback_watch(units: &[String]) {
@@ -1704,15 +1807,12 @@ fn handback_watch(units: &[String]) {
     tracing::warn!(
         secs = HANDBACK_GRACE.as_secs(),
         units = ?units,
-        "gamescope: NOTHING is driving the box's panel {}s after the hand-back — its screen is \
-         dark. Escalating: stopping the autologin unit so the display manager relogins into a \
-         session with a seat",
+        "gamescope: nothing is driving the box's panel {}s after the hand-back — its screen is \
+         dark. Escalating: ending its Game Mode login so the display manager logs it in again",
         HANDBACK_GRACE.as_secs()
     );
-    // Rung 1: release the login session's parked `--wait start` and let the DM relogin.
-    for unit in units {
-        restore_verb(Site::Escalate(unit));
-    }
+    // Rung 1: a fresh login.
+    relogin_into_game_mode(units);
     match wait_for_box_session(HANDBACK_RUNG_GRACE) {
         HandbackWait::Live => {
             tracing::info!(
@@ -1755,7 +1855,7 @@ fn handback_watch(units: &[String]) {
     }
     tracing::error!(
         units = ?units,
-        "gamescope: the box has NO session driving its panel and every automatic remedy failed — \
+        "gamescope: the box has no session driving its panel and every automatic remedy failed — \
          its screen stays dark until someone runs `systemctl --user restart <unit>` for one of \
          these, or `sudo systemctl restart display-manager.service`. Set \
          PUNKTFUNK_RECOVER_SESSION_CMD to let the host do this itself"
@@ -1833,16 +1933,7 @@ fn do_restore_tv_session(verify: bool) {
         );
     }
     unset_forced_session_screen_env();
-    use crate::ActiveKind;
-    if matches!(
-        crate::detect_active_session().kind,
-        ActiveKind::DesktopKde
-            | ActiveKind::DesktopGnome
-            | ActiveKind::DesktopWlroots
-            | ActiveKind::DesktopHyprland
-            | ActiveKind::DesktopNiri
-            | ActiveKind::DesktopUmbriel
-    ) {
+    if crate::session::is_desktop_kind(crate::detect_active_session().kind) {
         tracing::info!(
             "gamescope: a desktop session is active — not restoring the TV gaming session"
         );
@@ -1852,9 +1943,9 @@ fn do_restore_tv_session(verify: bool) {
         settle_taken();
         return;
     }
-    // DM-stop takeover ([`dm_plan`]): restore the DM (`reset-failed` then `restart`); its
-    // autologin Exec brings gaming mode back. Do not `--user start` the unit: without a DM
-    // login there is no seat, so gamescope never gets DRM master and the unit goes `failed`.
+    // A DM an older host stopped: restore it (`reset-failed` then `restart`); its autologin
+    // Exec brings gaming mode back. Do not `--user start` the unit: without a DM login there is
+    // no seat, so gamescope never gets DRM master and the unit goes `failed`.
     if let Some(dm) = dm {
         match restore_display_manager(&dm) {
             Ok(()) => {
@@ -1929,16 +2020,7 @@ fn hand_back_steamos(verify: bool) -> bool {
         remove_steamos_dropin();
     }
     systemctl_user(&["daemon-reload"]);
-    use crate::ActiveKind;
-    if matches!(
-        crate::detect_active_session().kind,
-        ActiveKind::DesktopKde
-            | ActiveKind::DesktopGnome
-            | ActiveKind::DesktopWlroots
-            | ActiveKind::DesktopHyprland
-            | ActiveKind::DesktopNiri
-            | ActiveKind::DesktopUmbriel
-    ) {
+    if crate::session::is_desktop_kind(crate::detect_active_session().kind) {
         if remove_steamos_dropin() {
             systemctl_user(&["daemon-reload"]);
         }
@@ -1971,12 +2053,23 @@ pub fn start_restore_worker() -> std::sync::Arc<()> {
         .spawn(move || {
             let mut watch = crate::suspend::Watch::new();
             while weak.upgrade().is_some() {
-                std::thread::sleep(Duration::from_millis(100));
-                let (missed, now) = (watch.missed(), Instant::now());
-                // Due and running in one step, so a connect never slips between them.
+                // Due and running in one step, so a connect never slips between them. The
+                // wait ends at the deadline or when `schedule` sets one; with none it only
+                // looks at the handle. Sleep ages only the deadline the wait began with: one set
+                // meanwhile already counts the sleep it was set after.
                 let due = {
-                    let mut t = takeover();
-                    t.hand_back.age(now, missed);
+                    let t = takeover();
+                    let planned = t.hand_back;
+                    let set = planned.due_in(Instant::now());
+                    let wait = set.map_or(IDLE_LOOK, |left| left.min(IDLE_LOOK));
+                    let mut t = WAKE
+                        .wait_timeout(t, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    let (missed, now) = (watch.missed(), Instant::now());
+                    if set.is_some() && t.hand_back == planned {
+                        t.hand_back.age(now, missed);
+                    }
                     t.hand_back.pop(now)
                 };
                 if due {
@@ -2798,9 +2891,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fake);
     }
 
-    /// The hand-back restarts only a unit still running our `sleep`: one the box stopped for a
-    /// switch, or runs for real, is the box's. No answer keeps the old restart. `systemctl` is a
-    /// fake on the child's PATH, printing the MainPID of a real child.
+    /// The escalation's fresh login goes through steamos-manager where the box has it: that
+    /// login is Game Mode whatever the box boots into. The bare stop is for a box without it.
+    /// `steamosctl` and `systemctl` are fakes on the child's PATH.
+    #[test]
+    fn the_escalation_asks_steamos_manager_before_it_stops_the_unit() {
+        let name = "the_escalation_asks_steamos_manager_before_it_stops_the_unit";
+        let (fake, path) = crate::gamescope::tests::fake_systemctl(name);
+        let (ctl, _) = crate::fake::fake_tool(
+            name,
+            "steamosctl",
+            "exit \"$(cat \"$HOME/steamosctl-exit\")\"\n",
+        );
+        let path = format!("{}:{path}", ctl.display());
+        crate::fake::in_child(module_path!(), name, &[("PATH", &path)], || {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            std::fs::write(home.join("systemctl-exit"), "0").unwrap();
+            let stops = || {
+                crate::fake::home_lines("systemctl-calls")
+                    .iter()
+                    .filter(|l| l.starts_with("--user stop"))
+                    .count()
+            };
+            std::fs::write(home.join("steamosctl-exit"), "0").unwrap();
+            relogin_into_game_mode(&[UNIT.into()]);
+            assert_eq!(stops(), 0, "steamos-manager ends the login itself");
+            std::fs::write(home.join("steamosctl-exit"), "1").unwrap();
+            relogin_into_game_mode(&[UNIT.into()]);
+            assert_eq!(stops(), 1, "a box without it gets the stop");
+        });
+        let _ = std::fs::remove_dir_all(&fake);
+        let _ = std::fs::remove_dir_all(&ctl);
+    }
+
+    /// A managed session started beside a live desktop took nothing of the box: a connect that
+    /// finds that desktop leaves it running. One that took the box's Game Mode ends with the
+    /// switch, and so does a unit still on the placeholder. `systemctl` is a fake on the child's
+    /// PATH, printing the MainPID of a real `sleep`.
+    #[test]
+    fn a_desktop_releases_only_a_session_that_took_the_box() {
+        let name = "a_desktop_releases_only_a_session_that_took_the_box";
+        let (fake, path) = crate::gamescope::tests::fake_systemctl(name);
+        crate::fake::in_child(module_path!(), name, &[("PATH", &path)], || {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            std::fs::write(home.join("systemctl-exit"), "0").unwrap();
+            let ours = || takeover().owes(|s| matches!(s, TakeoverStep::StopSession));
+            takeover().owe_once(TakeoverStep::StopSession);
+            release_autologin_mask(crate::ActiveKind::DesktopKde);
+            assert!(ours(), "a session beside the desktop stays");
+            assert!(crate::fake::home_lines("systemctl-calls").is_empty());
+
+            let mut idle = Command::new("sleep")
+                .arg("30")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleep");
+            std::fs::write(home.join("systemctl-show"), format!("{}\n", idle.id())).unwrap();
+            takeover().owe_units(vec![UNIT.into()]);
+            release_autologin_mask(crate::ActiveKind::DesktopKde);
+            let calls = crate::fake::home_lines("systemctl-calls");
+            let _ = idle.kill();
+            let _ = idle.wait();
+            assert!(calls.contains(&format!("--user stop {UNIT}")), "{calls:?}");
+            assert!(!ours(), "a session that took the box ends with the switch");
+            assert!(!takeover().live(), "nothing is left to hand back");
+        });
+        let _ = std::fs::remove_dir_all(&fake);
+    }
+
+    /// A spawn stops our held session only once no stream holds an output on it, and the box
+    /// stays idled for the hand-back. `systemctl` is a fake on the child's PATH that reports
+    /// every unit active.
+    #[test]
+    fn a_spawn_stops_our_session_only_while_no_stream_shows_it() {
+        let name = "a_spawn_stops_our_session_only_while_no_stream_shows_it";
+        let (fake, path) = crate::gamescope::tests::fake_systemctl(name);
+        crate::fake::in_child(module_path!(), name, &[("PATH", &path)], || {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            std::fs::write(home.join("systemctl-exit"), "0").unwrap();
+            std::fs::write(home.join("systemctl-is-active"), "active\n").unwrap();
+            let stop = format!("--user stop {SESSION_UNIT}");
+            let stops = || {
+                (crate::fake::home_lines("systemctl-calls").iter())
+                    .filter(|l| **l == stop)
+                    .count()
+            };
+            let mode = Mode {
+                width: 1280,
+                height: 800,
+                refresh_hz: 90,
+                refresh_mhz: 0,
+            };
+            {
+                let mut t = takeover();
+                t.owe_units(vec![UNIT.into()]);
+                t.owe_once(TakeoverStep::StopSession);
+                t.managed = Some(SessionState {
+                    width: 1280,
+                    height: 800,
+                    refresh_hz: 90,
+                    hdr: false,
+                });
+            }
+            let shown = managed_output(7, mode);
+            stop_unwatched_session();
+            assert_eq!(stops(), 0, "a stream shows it");
+            drop(shown);
+            stop_unwatched_session();
+            assert_eq!(stops(), 1);
+            assert!(
+                takeover().managed.is_none(),
+                "the next connect launches it again"
+            );
+            assert!(takeover().live(), "the box stays idled for the hand-back");
+        });
+        let _ = std::fs::remove_dir_all(&fake);
+    }
+
+    /// The hand-back restarts only a unit still running our `sleep` or a session script a host
+    /// paused: one the box stopped for a switch, or runs for real, is the box's. No answer keeps
+    /// the old restart. `systemctl` is a fake on the child's PATH, printing the MainPID of a
+    /// real child.
     #[test]
     fn only_a_unit_still_idled_is_restarted() {
         let name = "only_a_unit_still_idled_is_restarted";
@@ -2810,20 +3022,35 @@ mod tests {
             let main_pid =
                 |pid: u32| std::fs::write(home.join("systemctl-show"), format!("{pid}\n"));
             std::fs::write(home.join("systemctl-exit"), "0").unwrap();
-            let mut idle = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("spawn sleep");
-            let mut real = Command::new("tail")
-                .args(["-f", "/dev/null"])
-                .spawn()
-                .expect("spawn tail");
+            // Null output: a stand-in a failed assertion leaves behind must not hold the
+            // child's pipes open, or the failure reads as a hang.
+            let quiet = |cmd: &mut Command| {
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            };
+            let mut idle = quiet(Command::new("sleep").arg("30")).expect("spawn sleep");
+            let mut real =
+                quiet(Command::new("tail").args(["-f", "/dev/null"])).expect("spawn tail");
             main_pid(idle.id()).unwrap();
             assert!(runs_idle_placeholder(UNIT));
             main_pid(real.id()).unwrap();
             assert!(
                 !runs_idle_placeholder(UNIT),
                 "the box runs this unit for real"
+            );
+            // What a host that died inside `idle_unit` leaves: the session script, paused.
+            let stop = Command::new("kill")
+                .args(["-STOP", &real.id().to_string()])
+                .status();
+            assert!(stop.is_ok_and(|s| s.success()), "pause the stand-in");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !crate::proc::pid_stopped(real.id()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                runs_idle_placeholder(UNIT),
+                "a paused session script is a dead host's"
             );
             main_pid(0).unwrap();
             assert!(!runs_idle_placeholder(UNIT), "the box stopped this unit");
@@ -2849,11 +3076,14 @@ mod tests {
             let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
             std::fs::write(home.join("systemctl-exit"), "0").unwrap();
             let tracker = crate::gamescope::SHORT_SESSION_TRACKERS[0];
-            let verbs: [(&str, fn()); 3] = [
+            let verbs: [(&str, fn()); 4] = [
                 ("restore_verb", || {
                     restore_verb(Site::Autologin(UNIT));
                 }),
-                ("kill_unit", || crate::gamescope::kill_unit(UNIT)),
+                ("kill_unit", || {
+                    crate::gamescope::kill_unit(UNIT, STEAM_STOP_WAIT)
+                }),
+                ("idle_unit", || crate::gamescope::idle_unit(UNIT)),
                 ("host_session_verb", || {
                     crate::gamescope::host_session_verb("restart", UNIT)
                 }),
@@ -2883,6 +3113,7 @@ mod tests {
             ActiveKind::DesktopHyprland,
             ActiveKind::DesktopNiri,
             ActiveKind::DesktopUmbriel,
+            ActiveKind::DesktopMango,
         ] {
             assert!(switch_ends_mask_window(kind), "{kind:?}");
         }

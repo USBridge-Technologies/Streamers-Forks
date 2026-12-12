@@ -7,8 +7,9 @@
 //! only the channels, stop flag, and join handle cross.
 //!
 //! Playback opens at the session-negotiated [`PlaybackFormat`], not a constant: 48 kHz Opus
-//! on `0xC9`, or 48/96 kHz lossless PCM on `0xD3` (`design/hi-res-audio.md`). Shared-mode
-//! `autoconvert` silently downsamples an over-rate stream — [`can_render_at`] is the gate.
+//! on `0xC9`, or lossless PCM on `0xD3` at any `pcm::rate_is_supported` rate
+//! (`design/hi-res-audio.md`). Shared-mode `autoconvert` silently downsamples an over-rate
+//! stream — [`can_render_at`] is the gate.
 //! Depth policy is shared `JitterPolicy` (`JitterTuning::WASAPI`).
 
 use anyhow::{anyhow, Context, Result};
@@ -60,7 +61,7 @@ pub fn devices() -> Result<(Vec<AudioDevice>, Vec<AudioDevice>)> {
                 (Direction::Capture, &mut out.1),
             ] {
                 let coll = enumerator
-                    .get_device_collection(&direction)
+                    .get_device_collection(direction)
                     .context("device collection")?;
                 for i in 0..coll.get_nbr_devices().context("device count")? {
                     // One broken endpoint (driver limbo) must not hide the rest.
@@ -83,12 +84,12 @@ pub fn devices() -> Result<(Vec<AudioDevice>, Vec<AudioDevice>)> {
         .map_err(|_| anyhow!("audio enumeration thread panicked"))?
 }
 
-/// Resolve an active endpoint by id. Do not call `DeviceEnumerator::get_device` — wasapi 0.23
-/// UAF'd the temporary `HSTRING`, and a collection scan also drops inactive endpoints.
-/// Host uses raw COM for the same bug; this crate's `windows` rev is incompatible with wasapi's.
+/// Resolve an active endpoint by id, by scanning the active collection instead of calling
+/// `DeviceEnumerator::get_device`, so an inactive endpoint never matches. Raw COM is not an
+/// option here: this crate's `windows` rev is incompatible with wasapi's.
 pub(crate) fn device_by_id(
     enumerator: &DeviceEnumerator,
-    direction: &Direction,
+    direction: Direction,
     id: &str,
 ) -> Result<wasapi::Device> {
     let devices = enumerator
@@ -110,7 +111,7 @@ pub(crate) fn device_by_id(
 
 fn pick_device(
     enumerator: &DeviceEnumerator,
-    direction: &Direction,
+    direction: Direction,
     var: &str,
 ) -> Result<wasapi::Device> {
     if let Some(id) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
@@ -142,8 +143,7 @@ fn pick_device(
 pub struct PlaybackFormat {
     /// Interleaved channel count (2/6/8), wire order FL FR FC LFE RL RR SL SR.
     pub channels: u32,
-    /// Negotiated rate: 48 000 on Opus, 48 000 or 96 000 on lossless (`design/hi-res-audio.md`).
-    /// 44.1 kHz is deferred — `JitterPolicy` uses integer samples-per-millisecond.
+    /// Negotiated rate: 48 000 on Opus, any `pcm::rate_is_supported` rate on lossless.
     pub rate_hz: u32,
     /// One protocol frame in microseconds. Feeds the policy's shed/floor, which is in frames.
     pub frame_us: u32,
@@ -167,7 +167,7 @@ fn render_engine_rate_hz() -> Option<u32> {
             // The endpoint the render thread will pick, not the default — a USB DAC and the
             // system default routinely run at different rates.
             let device =
-                pick_device(&enumerator, &Direction::Render, "PUNKTFUNK_AUDIO_SINK").ok()?;
+                pick_device(&enumerator, Direction::Render, "PUNKTFUNK_AUDIO_SINK").ok()?;
             let client = device.get_iaudioclient().ok()?;
             client.get_mixformat().ok().map(|f| f.get_samplespersec())
         })
@@ -424,7 +424,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
 fn open_render(fmt: PlaybackFormat, channels: u8) -> Result<Endpoint> {
     let enumerator = DeviceEnumerator::new().context("DeviceEnumerator")?;
     let follows_default = std::env::var("PUNKTFUNK_AUDIO_SINK").map_or(true, |v| v.is_empty());
-    let device = pick_device(&enumerator, &Direction::Render, "PUNKTFUNK_AUDIO_SINK")
+    let device = pick_device(&enumerator, Direction::Render, "PUNKTFUNK_AUDIO_SINK")
         .context("render endpoint")?;
     let name = device.get_friendlyname().unwrap_or_default();
     let mut audio_client = device.get_iaudioclient().context("IAudioClient")?;
@@ -442,7 +442,7 @@ fn open_render(fmt: PlaybackFormat, channels: u8) -> Result<Endpoint> {
                 engine_hz = hz,
                 stream_hz = fmt.rate_hz,
                 endpoint = %name,
-                "the render endpoint's audio engine runs BELOW this session's negotiated \
+                "the render endpoint's audio engine runs below this session's negotiated \
                  rate — WASAPI's shared-mode autoconvert is downsampling every frame on \
                  arrival, so the extra bandwidth is being spent for nothing (raise the rate \
                  in Windows' Sound → Device properties → Advanced, then reconnect)"
@@ -460,7 +460,7 @@ fn open_render(fmt: PlaybackFormat, channels: u8) -> Result<Endpoint> {
     let desired = WaveFormat::new(
         32,
         32,
-        &SampleType::Float,
+        SampleType::Float,
         fmt.rate_hz as usize,
         channels as usize,
         Some(punktfunk_core::audio::wasapi_channel_mask(channels)),
@@ -472,7 +472,7 @@ fn open_render(fmt: PlaybackFormat, channels: u8) -> Result<Endpoint> {
         buffer_duration_hns: default_period,
     };
     audio_client
-        .initialize_client(&desired, &Direction::Render, &mode)
+        .initialize_client(&desired, Direction::Render, mode, None)
         .context("initialize render client")?;
     let event = audio_client.set_get_eventhandle().context("event handle")?;
     let render = audio_client
@@ -520,16 +520,6 @@ fn play(
             continue;
         }
         silent_waits = 0;
-        if ep.follows_default && default_checked.elapsed() >= DEFAULT_CHECK_EVERY {
-            default_checked = std::time::Instant::now();
-            let now = enumerator
-                .get_default_device(&Direction::Render)
-                .ok()
-                .and_then(|d| d.get_id().ok());
-            if now.is_some() && now != ep.id {
-                return Ok(Played::Reopen("the default output changed"));
-            }
-        }
         while let Ok(mut chunk) = pcm_rx.try_recv() {
             ring.extend(chunk.iter().copied());
             chunk.clear();
@@ -591,8 +581,19 @@ fn play(
             policy.target_ms(),
         );
         ep.render
-            .write_to_device(avail_frames, &out, None)
+            .write_to_device(&out, None)
             .context("write_to_device")?;
+        // After the write, so the default-device query never delays this period's buffer.
+        if ep.follows_default && default_checked.elapsed() >= DEFAULT_CHECK_EVERY {
+            default_checked = std::time::Instant::now();
+            let now = enumerator
+                .get_default_device(Direction::Render)
+                .ok()
+                .and_then(|d| d.get_id().ok());
+            if now.is_some() && now != ep.id {
+                return Ok(Played::Reopen("the default output changed"));
+            }
+        }
     }
     Ok(Played::Stopped)
 }
@@ -675,10 +676,10 @@ fn mic_thread(
         .map_err(|e| anyhow!("opus encoder: {e}"))?;
 
     let enumerator = DeviceEnumerator::new().context("DeviceEnumerator")?;
-    let device = pick_device(&enumerator, &Direction::Capture, "PUNKTFUNK_AUDIO_SOURCE")
+    let device = pick_device(&enumerator, Direction::Capture, "PUNKTFUNK_AUDIO_SOURCE")
         .context("capture endpoint (no microphone?)")?;
     let mut audio_client = device.get_iaudioclient().context("IAudioClient")?;
-    // Communications category is the only way a driver/APO echo canceller engages.
+    // Communications category: the mode a driver/APO echo canceller usually runs in.
     // Must precede Initialize (`SetClientProperties` is pre-init). Best-effort without
     // IAudioClient2. Opt-out is `aec_enabled`.
     if aec_enabled(echo_cancel) {
@@ -688,7 +689,7 @@ fn mic_thread(
             tracing::debug!(error = %e, "mic capture: Communications category not set");
         }
     }
-    let desired = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE, CAPT_CHANNELS, None);
+    let desired = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, CAPT_CHANNELS, None);
     let (default_period, _min_period) =
         audio_client.get_device_period().context("device period")?;
     let mode = StreamMode::EventsShared {
@@ -696,7 +697,7 @@ fn mic_thread(
         buffer_duration_hns: default_period,
     };
     audio_client
-        .initialize_client(&desired, &Direction::Capture, &mode)
+        .initialize_client(&desired, Direction::Capture, mode, None)
         .context("initialize capture client")?;
     let h_event = audio_client.set_get_eventhandle().context("event handle")?;
     let capture_client = audio_client

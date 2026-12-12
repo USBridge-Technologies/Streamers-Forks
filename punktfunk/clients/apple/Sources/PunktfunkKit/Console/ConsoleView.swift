@@ -19,8 +19,9 @@ public typealias ConsolePlatformView = NSView
 #endif
 
 /// The console layer's format: 10-bit like the video's SDR drawable, since the backdrop's
-/// gradients band in 8. Skia rates every Mac as GPU family 1, where it renders into RGB10A2
-/// but not BGR10A2. `PUNKTFUNK_SDR10_DRAWABLE=8` keeps BGRA8 everywhere.
+/// gradients band in 8. Skia m153 (as rust-skia builds it) rates every Mac as GPU family 1,
+/// where it renders into RGB10A2 but not BGR10A2. `PUNKTFUNK_SDR10_DRAWABLE=8` keeps BGRA8
+/// everywhere.
 let consoleDrawable: MTLPixelFormat = {
     #if os(macOS)
     return sdr10Drawable == .bgr10a2Unorm ? .rgb10a2Unorm : sdr10Drawable
@@ -32,8 +33,8 @@ let consoleDrawable: MTLPixelFormat = {
 /// What the view hands back to its owner. The view itself knows nothing about hosts.
 @MainActor
 public protocol ConsoleViewDelegate: AnyObject {
-    /// The frame call returned, drawn or idle: the moment to drain what the shell raised. Not
-    /// called on a tick with no drawable.
+    /// A tick ended, drawn or held idle: the moment to drain what the shell raised. Not called
+    /// on a tick that wanted a drawable and got none.
     func consoleDidDrawFrame()
     /// The console asked to quit — a Back the shell did not take (tvOS Menu at the root).
     func consoleDidRequestQuit()
@@ -58,6 +59,10 @@ public final class ConsoleMetalView: ConsolePlatformView {
     /// Presses taken on the way down. Their release stays ours, even when the Back one carried
     /// reached the root in between.
     private var claimed = Set<ObjectIdentifier>()
+    #if os(iOS) || os(visionOS)
+    private var keySink: ConsoleKeySink?
+    private var keyWatches: [NSObjectProtocol] = []
+    #endif
 
     public init(bridge: ConsoleBridge, device: MTLDevice, queue: MTLCommandQueue, delegate: ConsoleViewDelegate?) {
         self.bridge = bridge
@@ -111,18 +116,28 @@ public final class ConsoleMetalView: ConsolePlatformView {
         held?.timer.invalidate()
         held = nil
         #endif
+        #if os(iOS) || os(visionOS)
+        keyWatches.forEach(NotificationCenter.default.removeObserver(_:))
+        keyWatches.removeAll()
+        #endif
     }
 
+    /// One display-link tick. A tick the idle shell holds takes no drawable, and its events
+    /// still drain.
     @objc private func tick() {
         resize()
         let layer = metalLayer
-        guard layer.drawableSize.width > 0, let drawable = layer.nextDrawable() else { return }
-        let drawn = bridge.frame(
-            texture: drawable.texture, width: drawable.texture.width,
-            height: drawable.texture.height, insets: pixelInsets, scale: designScale)
-        if drawn, let commands = queue.makeCommandBuffer() {
-            commands.present(drawable)
-            commands.commit()
+        let size = layer.drawableSize
+        guard size.width > 0 else { return }
+        if bridge.wantsFrame(width: Int(size.width), height: Int(size.height)) {
+            guard let drawable = layer.nextDrawable() else { return }
+            let drawn = bridge.frame(
+                texture: drawable.texture, width: drawable.texture.width,
+                height: drawable.texture.height, insets: pixelInsets, scale: designScale)
+            if drawn, let commands = queue.makeCommandBuffer() {
+                commands.present(drawable)
+                commands.commit()
+            }
         }
         delegate?.consoleDidDrawFrame()
     }
@@ -192,7 +207,7 @@ public final class ConsoleMetalView: ConsolePlatformView {
 
     #if canImport(UIKit)
     // On iOS touches are a finger on the glass. A Siri Remote's clickpad sends indirect touches
-    // that start at the screen's centre, so on tvOS they are only a swipe's travel.
+    // that start at the focused view's centre, so on tvOS they are only a swipe's travel.
     #if os(iOS) || os(visionOS)
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard tracked == nil, scrollFrom == nil, let touch = touches.first else { return }
@@ -317,8 +332,52 @@ public final class ConsoleMetalView: ConsolePlatformView {
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
+        #if os(iOS) || os(visionOS)
+        if window != nil, keyWatches.isEmpty {
+            // Only a console that holds the chain re-anchors: under a stream it must not take it.
+            for name in [FullKeyboardAccess.didChange, .GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+                keyWatches.append(NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isFirstResponder || self.keySink?.isFirstResponder == true
+                        else { return }
+                        self.anchorKeys()
+                    }
+                })
+            }
+        }
+        anchorKeys()
+        #else
         if window != nil { becomeFirstResponder() }
+        #endif
     }
+
+    #if os(iOS) || os(visionOS)
+    /// Who holds the responder chain: the console, or under Full Keyboard Access its key sink,
+    /// which also takes focus (`ConsoleKeySink`).
+    private func anchorKeys() {
+        guard window != nil else { return }
+        // The sink is a text input: with no hardware keyboard it would raise the soft one.
+        guard FullKeyboardAccess.proven, GCKeyboard.coalesced != nil else {
+            keySink?.removeFromSuperview()
+            keySink = nil
+            becomeFirstResponder()
+            return
+        }
+        let sink = keySink ?? ConsoleKeySink(frame: bounds)
+        if sink.superview == nil {
+            sink.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            addSubview(sink)
+            keySink = sink
+        }
+        sink.becomeFirstResponder()
+        if let focus = UIFocusSystem.focusSystem(for: sink) {
+            focus.requestFocusUpdate(to: sink)
+            focus.updateFocusIfNeeded()
+        }
+    }
+    #endif
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let unclaimed = presses.filter { press in
@@ -457,8 +516,9 @@ public final class ConsoleMetalView: ConsolePlatformView {
     public override func mouseMoved(with event: NSEvent) { send(.move, event) }
     public override func rightMouseDown(with event: NSEvent) { send(.back, event) }
 
-    /// AppKit delivers `mouseMoved` only to a tracking area's owner: without one, hover never
-    /// reaches the console.
+    /// Without a tracking area, AppKit sends `mouseMoved` only while the window's
+    /// `acceptsMouseMovedEvents` is on, and it is off by default: hover would never reach the
+    /// console.
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
@@ -520,5 +580,23 @@ extension ConsoleView: NSViewRepresentable {
     public static func dismantleNSView(_ view: ConsoleMetalView, coordinator: ()) {
         MainActor.assumeIsolated { view.stop() }
     }
+}
+#endif
+
+#if os(iOS) || os(visionOS)
+/// The console's keys under Full Keyboard Access. It hands every key to a focused text input
+/// and keeps arrows, Tab and Space from anything else, and the console draws its own controls:
+/// nothing in it can take focus. This empty text input does, over the whole console, and its
+/// presses climb to the console as any other. Touches pass through it.
+private final class ConsoleKeySink: UIView, UIKeyInput {
+    override var canBecomeFirstResponder: Bool { true }
+    override var canBecomeFocused: Bool { true }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+    /// Space under Full Keyboard Access activates the focused item: that starts its Input mode.
+    override func accessibilityActivate() -> Bool { true }
+
+    var hasText: Bool { false }
+    func insertText(_ text: String) {}
+    func deleteBackward() {}
 }
 #endif

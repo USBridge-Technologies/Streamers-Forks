@@ -1,6 +1,7 @@
 package io.unom.punktfunk
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,8 +32,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * A no-PIN "request access" connect in flight: the host asked (it labels the cancelable "Waiting
- * for approval…" dialog) and the flag its Cancel trips. The connect blocks with no abort, so a
- * late result checks [cancelled] and closes the session, approved or not, instead of navigating.
+ * for approval…" dialog) and the flag its Cancel trips. The request blocks with no abort, so a
+ * late answer checks [cancelled] and is dropped instead of touching the UI.
  */
 private class RequestAccessState(val target: PendingTrust) {
     val cancelled = AtomicBoolean(false)
@@ -40,7 +41,7 @@ private class RequestAccessState(val target: PendingTrust) {
 
 /**
  * A plain dial in flight: [hostName] labels the [ConnectOverlay]'s "Connecting…" phase, and its
- * Cancel trips [ticket]. A late handle is closed silently, as [RequestAccessState]'s is.
+ * Cancel trips [ticket]. A late handle is closed silently.
  */
 internal class ConnectAttempt(val hostName: String) {
     val ticket = HostServices.Ticket()
@@ -216,6 +217,7 @@ internal class ConnectController(
         notice = null
         pauseBrowse()
         scope.launch {
+            // By this dial's pin (the address may also name the other OS of a dual-boot box).
             val record = pinHex?.let { knownHostStore.resolve(it, targetHost, targetPort) }
             val choice = chooseProfile(
                 knownHostStore, id, record, linkAs.also { linkAs = null },
@@ -261,8 +263,6 @@ internal class ConnectController(
                     attempt = if (up) null else thisAttempt
                 }
             }
-            // By this dial's pin (the address may also name the other OS of a dual-boot box); with
-            // no saved record, a TOFU dial pins what the host presented, unpaired.
             // A parked dial is the approval wait, or with an unlock the desktop starting.
             val watch = launch {
                 while (!thisAttempt.awaitingApproval) {
@@ -376,9 +376,10 @@ internal class ConnectController(
         val macs = kh?.mac ?: emptyList()
         // "Up" = a live advert that is THIS host — matched by fingerprint first (so it survives a DHCP
         // address change on a cold boot), else by address:port. Returns the CURRENT advert so we can
-        // dial its live address rather than the stale saved one.
+        // dial its live address rather than the stale saved one. A record that keeps its address has
+        // none: the wake probes and redials the saved address alone.
         fun liveAdvert(): DiscoveredHost? =
-            if (kh != null) discovered.firstOrNull { kh.matches(it) }
+            if (kh != null) discovered.firstOrNull { !kh.keepAddress && kh.matches(it) }
             else discovered.firstOrNull { it.host == targetHost && it.port == targetPort }
         val down = kh == null || !kh.isOnline(reachable)
         if (settings.autoWakeEnabled && macs.isNotEmpty() && down) {
@@ -441,7 +442,7 @@ internal class ConnectController(
             connecting = false
             when (paired) {
                 is HostServices.Paired.Ok -> {
-                    services.trustPaired(target.host, target.port, target.name, paired.fp)
+                    services.trustPaired(target.host, target.port, target.name, paired)
                     refreshHosts()
                     if (target.fromLink) {
                         doConnect(target.host, target.port, target.name, paired.fp, target.preset, target.launch)
@@ -473,6 +474,10 @@ internal class ConnectController(
      * access or the PIN ceremony. [oneOffPreset] is a "Connect with ▸" pick: null follows the
      * host's binding, `""` forces the global defaults, and neither rebinds. [launch] is a
      * library id the host boots straight into.
+     *
+     * A typed address with no pin saved there is first asked who answers
+     * ([HostServices.joinTyped]): a saved host needs no pairing at another of its addresses.
+     * [typedAsked] marks the pass after that ask.
      */
     fun connect(
         targetHost: String,
@@ -482,9 +487,10 @@ internal class ConnectController(
         oneOffPreset: String? = null,
         launch: String? = null,
         saved: KnownHost? = null,
+        typedAsked: Boolean = false,
     ) {
         // Every dial/pair path funnels through here — with local network access denied the connect
-        // can only EPERM its way to a 10 s timeout, so ask instead of pretending to try.
+        // can only EPERM its way to a timeout, so ask instead of pretending to try.
         if (!lnpGranted) {
             lnpPrompt = true
             return
@@ -495,16 +501,30 @@ internal class ConnectController(
         } else {
             knownHostStore.resolve(adv, targetHost, targetPort)
         }
+        if (!typedAsked && saved == null && dh == null && known?.fpHex.isNullOrEmpty()) {
+            connecting = true
+            scope.launch {
+                val joined = withContext(Dispatchers.IO) { services.joinTyped(targetHost, targetPort) }
+                connecting = false
+                if (joined != null) {
+                    refreshHosts()
+                    val said = context.getString(R.string.hosts_address_joined, joined.name)
+                    Toast.makeText(context, said, Toast.LENGTH_LONG).show()
+                }
+                connect(targetHost, targetPort, null, manualName, oneOffPreset, launch, joined, typedAsked = true)
+            }
+            return
+        }
         val typed = manualName?.trim()?.takeIf { it.isNotEmpty() }
         // Label precedence: a saved host keeps its (possibly user-renamed) name; else the discovered
         // mDNS name; else the name typed in the Add-host sheet; else the bare address.
         val name = known?.name ?: dh?.name ?: typed ?: targetHost
-        when {
-            // A pinned record → silent pinned reconnect; `resolve` answers an advert only with the
-            // record carrying its pin. A typed address names no identity: if its saved pin is
-            // refused, another OS of the same machine may hold the lease, so pair that one by PIN.
-            known != null && known.fpHex.isNotEmpty() -> doConnect(
-                targetHost, targetPort, known.name, known.fpHex, oneOffPreset, launch,
+        val kind = trustKind(knownHostStore, known, adv, targetHost, targetPort, dh?.pairingRequired == false)
+        if (kind == null) {
+            // A typed address names no identity: if its saved pin is refused, another OS of the
+            // same machine may hold the lease, so pair that one by PIN.
+            doConnect(
+                targetHost, targetPort, known!!.name, known.fpHex, oneOffPreset, launch,
                 onMismatch = if (saved == null && dh == null) {
                     {
                         pendingTrust = PendingTrust(
@@ -516,18 +536,9 @@ internal class ConnectController(
                     null
                 },
             )
-            // Host explicitly advertised pair=optional → trust-on-first-use is permitted (offer it,
-            // clearly labeled, alongside PIN pairing). Smart-cast: this branch ⇒ dh != null.
-            dh?.pairingRequired == false -> pendingTrust = PendingTrust(
-                targetHost, targetPort, name, dh.fingerprint, PendingTrust.Kind.TRUST_NEW,
-                oneOffPreset, launch,
-            )
-            // pair=required, a manual/unknown-policy host, or a card saved without a pin → offer the
-            // two ways in: a no-PIN "request access" (approve in the console) or the PIN ceremony.
-            else -> pendingTrust = PendingTrust(
-                targetHost, targetPort, name, adv, PendingTrust.Kind.REQUEST_ACCESS,
-                oneOffPreset, launch,
-            )
+        } else {
+            val fp = if (kind == PendingTrust.Kind.TRUST_NEW) dh?.fingerprint else adv
+            pendingTrust = PendingTrust(targetHost, targetPort, name, fp, kind, oneOffPreset, launch)
         }
     }
 
@@ -542,9 +553,10 @@ internal class ConnectController(
         )
     }
 
-    /** The PIN ceremony finished with [fp]: save the host as paired. Only a link's pairing streams. */
-    fun paired(pt: PendingTrust, fp: String) {
-        services.trustPaired(pt.host, pt.port, pt.name, fp)
+    /** The PIN ceremony finished with [paired]: save the host as paired. Only a link's pairing streams. */
+    fun paired(pt: PendingTrust, paired: HostServices.Paired.Ok) {
+        val fp = paired.fp
+        services.trustPaired(pt.host, pt.port, pt.name, paired)
         refreshHosts()
         pendingTrust = null
         if (pt.fromLink) {
@@ -664,4 +676,28 @@ internal class ConnectController(
             onOnline = {},
         )
     }
+}
+
+/**
+ * Where [ConnectController.connect] goes before it dials: null dials [known]'s pin silently, else
+ * the prompt. The rule is `pf_client_core::connect::trust_route` (`clients/shared/trust-route-vectors.json`).
+ * [known] is the record the connect resolved, which carries a pin only when it is the advert's or
+ * the typed address's. [adv] is the advert's pin, null for a typed address or a saved card;
+ * [pairOptional] is true only for an advert that did not say `pair=required`.
+ */
+internal fun trustKind(
+    store: KnownHostStore,
+    known: KnownHost?,
+    adv: String?,
+    host: String,
+    port: Int,
+    pairOptional: Boolean,
+): PendingTrust.Kind? = when {
+    known != null && known.fpHex.isNotEmpty() -> null
+    // Another pin at this address: the advert may be an impostor, so PIN only, even if optional.
+    adv != null && store.get(host, port)?.fpHex?.isNotEmpty() == true -> PendingTrust.Kind.FP_CHANGED
+    // Trust on first use, clearly labeled, beside PIN pairing.
+    pairOptional -> PendingTrust.Kind.TRUST_NEW
+    // pair=required, a typed address, or a card saved without a pin: request access, or the PIN.
+    else -> PendingTrust.Kind.REQUEST_ACCESS
 }

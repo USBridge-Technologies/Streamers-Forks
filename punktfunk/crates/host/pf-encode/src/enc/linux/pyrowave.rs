@@ -1,7 +1,8 @@
 //! PyroWave host encoder: intra-only CDF 9/7 wavelet over a private Vulkan 1.3
 //! compute device (`pyrowave-sys`). Every frame is a keyframe, so IDR/RFI recovery
-//! is unused. Opt-in via `PUNKTFUNK_ENCODER=pyrowave`; no shipping client decodes
-//! this until `CODEC_PYROWAVE` negotiation lands.
+//! is unused. Opened only for a session that negotiated `CODEC_PYROWAVE`;
+//! `PUNKTFUNK_ENCODER=pyrowave` pins that codec for a client with no preference
+//! (`Resolved::pinned_codec`).
 //!
 //! `pyrowave_create_device` retains the original instance/device create-infos for
 //! the device's lifetime — [`DeviceHold`] pins them. Frames enter as capture dmabufs
@@ -12,13 +13,15 @@
 //! on either input. Ingest, CSC and encode record into one command buffer
 //! (`pyrowave_device_set_command_buffer`).
 //!
-//! The AU is one pyrowave packet (boundary = buffer size), `keyframe = true`, through
-//! the normal FEC/packetizer path. Evidence: `design/pyrowave-codec-plan.md`.
+//! The AU is one pyrowave packet (boundary = buffer size), or under wire chunking one packet
+//! per block in shard-sized windows; `keyframe = true`, through the normal FEC/packetizer path.
+//! Evidence: `design/pyrowave-codec-plan.md`.
 // `unsafe_op_in_unsafe_fn` off: this file is pyrowave-sys + ash calls. Clearing it
 // means deleting markers with no caller contract, not wrapping each call.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-// Every unsafe block in this module carries a `// SAFETY:` proof (parent module enforces it).
+// Every unsafe block in this module carries a `// SAFETY:` proof (the workspace denies
+// `clippy::undocumented_unsafe_blocks`).
 
 use super::vk_csc::{bind_rgb, csc_layout, csc_push, CursorPlane, WordsCache};
 use super::vk_reframe::Reframe;
@@ -29,12 +32,12 @@ use super::vk_util::{
 };
 use crate::cpu_ingest::{CpuIngest, Target};
 use crate::env_knobs::Knobs;
-use crate::pyrowave_ffi::{packetize, packetize_into, pw_check};
+use crate::pyrowave_ffi::{forward_log, packetize_to, pw_check, Packets};
 use crate::pyrowave_open::{
     plan_open, DeviceFacts, DeviceStep, Features, OpenStep, Plane, PlaneFormat, Priority, Shader,
     EXT_FOREIGN, PROBED, SLOTS,
 };
-use crate::pyrowave_wire::{AuStream, FrameBudget};
+use crate::pyrowave_wire::{AuLayout, AuStream, FrameBudget};
 use crate::vk_util::ext_advertised;
 use crate::{EncodedFrame, Encoder, EncoderCaps};
 use anyhow::{bail, Context, Result};
@@ -292,9 +295,8 @@ unsafe fn create_device(
                 // the worker binary — do not `setcap` the host.
                 tracing::warn!(
                     "pyrowave: every global queue priority class was refused — encoding \
-                     at default priority. The GPU-preemption lever is INERT without \
-                     CAP_SYS_NICE on the host binary (measured on both NVIDIA and RADV); \
-                     PYROWAVE_QUEUE_PRIORITY=off silences this"
+                     at default priority; only the encode worker should carry CAP_SYS_NICE, \
+                     never punktfunk-host; PYROWAVE_QUEUE_PRIORITY=off silences this"
                 );
             }
             instance
@@ -458,7 +460,7 @@ fn check_wire_sequence(bitstream: &[u8], offset: usize, seq: u8) {
         tracing::error!(
             expected = seq,
             got = ?got,
-            "pyrowave: the wire sequence counter is NOT what we stamped — \
+            "pyrowave: the wire sequence counter isn't what we stamped — \
              patches/0007-encoder-sequence-override.patch is missing or ineffective. \
              With two alternating encoder handles this silently halves the frame rate \
              on every client"
@@ -544,7 +546,7 @@ pub struct PyroWaveEncoder {
     /// set and `Impl::encode` opens by discarding it (`UNDEFINED` old layout + buffer
     /// fills). Two encodes on one handle have no Vulkan execution dependency, so N+1
     /// would overwrite bands N is still packing. Overlap is two handles; within a
-    /// handle, encodes stay serialized so patch 0004's scratch-pool stays intact.
+    /// handle, encodes stay serialized so its pooled scratch buffers stay intact.
     pw_encs: Vec<pw::pyrowave_encoder>,
     /// Wire sequence, kept here not in the encoder objects. Each handle has its own
     /// `sequence_count`, so alternating them emits 1,1,2,2… The decoder restarts a
@@ -578,9 +580,7 @@ pub struct PyroWaveEncoder {
     /// wait on this being non-empty: a never-submitted fence starts unsignaled and
     /// would read as wedged.
     inflight: VecDeque<InFlight>,
-    /// Submitted-but-not-polled cap. Still 1: a pyrowave `Encoder` cannot hold two
-    /// frames (single wavelet/scratch; `Impl::encode` discards with UNDEFINED). Never
-    /// exceeds `SLOTS`.
+    /// Submitted-but-not-polled cap. Never exceeds `SLOTS`.
     max_inflight: usize,
 
     width: u32,
@@ -608,6 +608,9 @@ pub struct PyroWaveEncoder {
     /// whole self-delimiting packets, and an AU is complete before its first chunk leaves.
     stream: AuStream,
     bitstream: Vec<u8>,
+    /// The last frame's packets and wire layout, kept so the next frame reuses their memory.
+    packets: Packets,
+    layout: AuLayout,
     pending: VecDeque<EncodedFrame>,
     /// The worker's mapped return buffer: `build_au` writes windows straight into it.
     au_arena: Option<AuArena>,
@@ -683,15 +686,17 @@ impl AuArena {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
     }
 
-    /// Lay `packets` out as the wire AU in the mapping; its length.
+    /// Lay `packets` out as the wire AU in the mapping, planned in `layout`'s reused
+    /// allocations; its length.
     pub(crate) fn build(
         &mut self,
+        layout: &mut AuLayout,
         packets: &[(usize, usize)],
         bitstream: &[u8],
         wire_chunk: Option<usize>,
         head: usize,
     ) -> Result<usize> {
-        let layout = crate::pyrowave_wire::AuLayout::new(packets, wire_chunk, head);
+        layout.plan(packets, wire_chunk, head);
         layout
             .write(packets, bitstream, self.window(layout.len())?)
             .ok_or_else(|| anyhow::anyhow!("AU larger than its mapping"))
@@ -880,10 +885,11 @@ impl PyroWaveEncoder {
         if !crate::pyrowave_mode_fits_rdo(width, height, chroma444) {
             bail!(
                 "pyrowave {} at {width}x{height} exceeds the rate controller's 16-bit block \
-                 index (see pyrowave-sys patches/0002 note) — lower the resolution",
+                 index — lower the resolution",
                 if chroma444 { "4:4:4" } else { "4:2:0" }
             );
         }
+        forward_log();
         // SAFETY: `open_inner` only issues Vulkan/pyrowave calls whose preconditions it
         // establishes (valid instance/device, create-infos `DeviceHold` keeps alive);
         // all handles are freshly created and owned by the result.
@@ -1031,6 +1037,8 @@ impl PyroWaveEncoder {
             gpu_timer: None,
             stream: AuStream::default(),
             bitstream: Vec::new(),
+            packets: Packets::default(),
+            layout: AuLayout::default(),
             pending: VecDeque::new(),
             au_arena: None,
             arena_len: None,
@@ -1739,7 +1747,7 @@ impl PyroWaveEncoder {
                 ),
                 "set_next_sequence",
             )?;
-            let enc_res = pw::pyrowave_encoder_encode_gpu_synchronous(
+            let enc_res = pw::pyrowave_encoder_encode_gpu(
                 self.pw_encs[slot],
                 std::ptr::null(),
                 std::ptr::null(),
@@ -1747,7 +1755,7 @@ impl PyroWaveEncoder {
                 &rc,
             );
             pw::pyrowave_device_set_command_buffer(self.pw_dev, std::ptr::null_mut());
-            pw_check(enc_res, "encode_gpu_synchronous")?;
+            pw_check(enc_res, "encode_gpu")?;
 
             if let Some(pool) = ts_pool {
                 dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, pool, q0 + 2);
@@ -1797,7 +1805,8 @@ impl PyroWaveEncoder {
         Ok(())
     }
 
-    /// Wait the oldest in-flight fence, then packetize into `pending`. Failure does not
+    /// Wait the oldest in-flight fence, then packetize into `pending`. The packets, the
+    /// layout and the AU buffer reuse the last frame's memory. Failure does not
     /// reset the command buffer (timeout leaves PENDING —
     /// VUID-vkResetCommandBuffer-commandBuffer-00045) and does not pop the entry: that is
     /// what tells `reset()` there is still live GPU work.
@@ -1817,46 +1826,61 @@ impl PyroWaveEncoder {
         // not the live fields: bitrate/chunking can land mid-flight. On the worker's return
         // buffer the frame carries the AU's length and no bytes.
         let enc = self.pw_encs[fr.slot];
-        let (pkts, au, au_len) = match self.au_arena.as_mut() {
+        let (au, au_len) = match self.au_arena.as_mut() {
             // A dense AU is its one packet, so packetized into the buffer it is laid out.
             Some(arena) if fr.wire_chunk.is_none() => {
                 let out = arena.window(fr.cap)?;
-                let (pkts, _) = packetize_into(enc, out, fr.cap, None, self.pq)?;
-                let (offset, n) = pkts[0];
+                packetize_to(enc, out, fr.cap, None, self.pq, &mut self.packets)?;
+                let (offset, n) = self.packets.spans[0];
                 check_wire_sequence(out, offset, fr.seq);
                 if offset != 0 {
                     out.copy_within(offset..offset + n, 0);
                 }
                 self.arena_len = Some(n);
-                (pkts, Vec::new(), n)
+                (Vec::new(), n)
             }
             arena => {
-                let (pkts, head) =
-                    packetize(enc, &mut self.bitstream, fr.cap, fr.wire_chunk, self.pq)?;
+                self.bitstream.resize(fr.cap, 0);
+                packetize_to(
+                    enc,
+                    &mut self.bitstream,
+                    fr.cap,
+                    fr.wire_chunk,
+                    self.pq,
+                    &mut self.packets,
+                )?;
+                let (pkts, head) = (&self.packets.spans, self.packets.head);
                 if let Some(&(offset, _)) = pkts.first() {
                     check_wire_sequence(&self.bitstream, offset, fr.seq);
                 }
                 match arena {
                     Some(arena) => {
-                        let n = arena.build(&pkts, &self.bitstream, fr.wire_chunk, head)?;
+                        let n = arena.build(
+                            &mut self.layout,
+                            pkts,
+                            &self.bitstream,
+                            fr.wire_chunk,
+                            head,
+                        )?;
                         self.arena_len = Some(n);
-                        (pkts, Vec::new(), n)
+                        (Vec::new(), n)
                     }
                     None => {
-                        let au = crate::pyrowave_wire::build_au(
-                            &pkts,
+                        let au = crate::pyrowave_wire::build_au_with(
+                            &mut self.layout,
+                            pkts,
                             &self.bitstream,
                             fr.wire_chunk,
                             head,
                         );
                         let n = au.len();
-                        (pkts, au, n)
+                        (au, n)
                     }
                 }
             }
         };
         if fr.wire_chunk.is_some() {
-            self.budget.observe(&pkts, au_len);
+            self.budget.observe(&self.packets.spans, au_len);
         }
         self.frame_count += 1;
         self.pending.push_back(EncodedFrame {

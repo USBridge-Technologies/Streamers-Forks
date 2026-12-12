@@ -76,7 +76,7 @@ impl XusbWinPad {
         let shm = channel.data();
         shm.store_u32(OFF_PAD_INDEX, index.into(), Ordering::Relaxed);
         shm.store_u32(OFF_MAGIC, SHM_MAGIC, Ordering::Relaxed);
-        // `?` so PadSlots retries; a swallowed failure latched a phantom pad for the session.
+        // `?` so PadSlots retries; a swallowed failure would latch a phantom pad for the session.
         let hwid = xusb_hwid();
         let (sw, instance_id) = create_swdevice(&SwDeviceProfile {
             instance: &format!("pf_xusb_{index}"),
@@ -92,7 +92,8 @@ impl XusbWinPad {
             property: None,
         })?;
         channel.bind_devnode(index as u32, instance_id.clone(), ProofTransport::XusbIoctl);
-        // 1500 ms: EvtDeviceAdd publishes the pid immediately; miss and `service` keeps pumping.
+        // 1500 ms: the proof asks the XUSB interface `EvtDeviceAdd` registers; a miss leaves
+        // delivery to `service`.
         channel.deliver_eager(Duration::from_millis(1500));
         verify_fence(instance_id.as_deref(), FenceAt::Parent)?;
         Ok(XusbWinPad {
@@ -207,11 +208,8 @@ mod tests {
     /// UpperFilters string: on a machine without that service it fails the devnode.
     #[test]
     fn xusb_hwids_match_inf() {
-        let inx = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../packaging/windows/drivers/pf-xusb/pf_xusb.inx"
-        );
-        let inf = std::fs::read_to_string(inx).expect("read pf_xusb.inx");
+        let inx = crate::repo_file("packaging/windows/drivers/pf-xusb/pf_xusb.inx");
+        let inf = std::fs::read_to_string(&inx).expect("read pf_xusb.inx");
         let lines: Vec<&str> = inf
             .lines()
             .map(str::trim)

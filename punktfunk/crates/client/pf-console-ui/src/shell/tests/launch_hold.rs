@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::library::LibraryGame;
-use crate::shell::connect::{launch_gave_up, LAUNCH_HOLD_MAX, LAUNCH_NO_LEASE, LAUNCH_POLL_STALL};
-use pf_client_core::library::RunningGame;
+use crate::shell::connect::{
+    launch_gave_up, LAUNCH_HOLD_MAX, LAUNCH_NO_LEASE, LAUNCH_POLL_STALL, LOCAL_GONE,
+};
+use pf_client_core::library::{LocalLaunch, RunningGame};
 
 fn game(id: &str, title: &str, launcher: bool) -> LibraryGame {
     LibraryGame {
@@ -11,16 +13,8 @@ fn game(id: &str, title: &str, launcher: bool) -> LibraryGame {
         title: title.into(),
         store: "steam".into(),
         launcher,
-        icon: String::new(),
         platform: Some("PC".into()),
-        developer: None,
-        year: None,
-        genres: Vec::new(),
-        stats: None,
-        running: false,
-        endable: false,
-        install: None,
-        overrides: None,
+        ..Default::default()
     }
 }
 
@@ -32,26 +26,28 @@ fn running(id: &str, state: &str) -> Vec<RunningGame> {
         awaiting_window: false,
         session_id: None,
         endable: false,
+        plane: String::new(),
+        outcome: None,
     }]
 }
 
-fn intent(id: &str) -> ConnectIntent {
+pub(super) fn intent(id: &str) -> ConnectIntent {
     ConnectIntent {
         addr: "10.0.0.1".into(),
         port: 47989,
         fp_hex: "aa11".into(),
         launch: Some(id.into()),
         title: "Deck".into(),
-        request_access: false,
         preset: None,
         profile: None,
         ask: None,
         seat: None,
+        local: false,
     }
 }
 
 /// A shell standing on a shelf, with the bus kept so the poll can be witnessed.
-fn on_shelf() -> (Shell, LibraryShared, ConsoleBus) {
+pub(super) fn on_shelf() -> (Shell, LibraryShared, ConsoleBus) {
     fake_home();
     let console = ConsoleShared::default();
     console.set_hosts(hosts());
@@ -166,8 +162,8 @@ fn the_hold_names_what_the_host_set_for_the_game() {
     );
 }
 
-/// B belongs to the dial while it is in flight: the hold stands where the connect
-/// card used to, so it has to answer for it.
+/// B belongs to the dial while it is in flight: the hold takes the connect card's place,
+/// so it has to answer for it.
 #[test]
 fn back_cancels_the_dial_while_the_hold_is_still_connecting() {
     let (mut s, _library, _bus) = on_shelf();
@@ -201,15 +197,15 @@ fn the_hold_ignores_state_read_before_the_launch_and_says_so_without_a_lease() {
     );
     at(&mut s, 100.0 + LAUNCH_NO_LEASE);
     s.sync();
-    // Sliding away here is what #1072 calls the silence: the player lands on a desktop
-    // they did not ask for and cannot tell a refusal from a slow start.
+    // Sliding away here would land the player on a desktop they did not ask for, unable to
+    // tell a refusal from a slow start.
     assert!(
         !s.in_stream && s.holds_stream(),
         "the hold keeps the screen"
     );
     assert_eq!(
         s.connect.launching().and_then(|l| l.failed.as_deref()),
-        Some("The host didn't start Dota 2 — nothing is running for it.")
+        Some("The host didn't start Dota 2.")
     );
     s.handle_menu(MenuEvent::Confirm);
     assert!(s.in_stream, "and a press is \"show the desktop anyway\"");
@@ -227,7 +223,7 @@ fn the_hosts_refusal_is_the_holds_sentence_at_once() {
     s.sync();
     assert!(s.connect.launching().is_some_and(|l| l.failed.is_none()));
     bus.drain();
-    let hidden = "Couldn't start that game \u{2014} it isn't in this host's library anymore.";
+    let hidden = "Couldn't start that game \u{2014} it isn't in this host's library anymore";
     s.console.set_launch_refused(hidden.into());
     at(&mut s, 100.0 + LAUNCH_POLL_STALL);
     s.sync();
@@ -249,7 +245,7 @@ fn the_hold_gives_up_on_the_states_that_produced_no_game() {
     let long = LAUNCH_HOLD_MAX + 1.0;
     assert_eq!(
         launch_gave_up("Eden", Some("exited"), 0.5).as_deref(),
-        Some("Eden closed right after starting.")
+        Some("Eden exited right after starting.")
     );
     assert_eq!(
         launch_gave_up("Eden", Some("launching"), long).as_deref(),
@@ -286,7 +282,7 @@ fn the_hold_waits_for_the_window_where_the_host_reports_one() {
     s.sync();
     assert!(s.in_stream && !s.holds_stream(), "the window is up");
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     s.session_streaming();
     library.set_running(&loading("running"));
@@ -363,7 +359,7 @@ fn launcher_tiles_skip_the_hold_and_a_press_ends_it() {
         "the host never tracks a launcher"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     s.session_streaming();
     assert!(s.holds_stream());
@@ -382,7 +378,7 @@ fn only_a_game_launched_off_the_shelf_holds() {
     s.session_streaming();
     assert!(!s.holds_stream() && s.in_stream);
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     let mut desktop = intent("steam:570");
     desktop.launch = None;
     s.start_connect(desktop);
@@ -392,7 +388,7 @@ fn only_a_game_launched_off_the_shelf_holds() {
         "a desktop connect has no title to wait for"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:unlisted"));
     s.session_streaming();
     assert!(
@@ -400,7 +396,445 @@ fn only_a_game_launched_off_the_shelf_holds() {
         "a title the shelf does not list is not held"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     assert!(s.holds_stream(), "a listed game off the shelf is");
+}
+
+/// The same title on this device's own host.
+fn here(id: &str) -> ConnectIntent {
+    ConnectIntent {
+        local: true,
+        ..intent(id)
+    }
+}
+
+/// The host's row for a title on its own screen.
+fn desk(id: &str, state: &str) -> Vec<RunningGame> {
+    let mut rows = running(id, state);
+    rows[0].plane = "local".into();
+    rows
+}
+
+/// A shell on its shelf whose hold for Dota 2 on this device has the host's answer.
+fn started_here() -> (Shell, LibraryShared, ConsoleBus) {
+    let (mut s, library, bus) = on_shelf();
+    s.start_connect(here("steam:570"));
+    s.console.set_local_launch(LocalLaunch::Started);
+    s.sync();
+    (s, library, bus)
+}
+
+/// A title on this device starts there: the shell asks the host and never dials. The hold
+/// covers no stream; `running` lets go, `exited` brings the shelf back.
+#[test]
+fn a_title_on_this_device_starts_there_and_never_dials() {
+    let (mut s, library, bus) = on_shelf();
+    s.start_connect(here("steam:570"));
+    assert!(s.take_action().is_none(), "nothing dials");
+    let cmds = bus.drain();
+    assert!(cmds.iter().any(|c| matches!(c,
+        ConsoleCmd::LaunchLocal { mgmt: 47990, port: 47989, fp_hex, app_id }
+            if fp_hex == "aa11" && app_id == "steam:570")));
+    assert!(s
+        .connect
+        .launching()
+        .is_some_and(|l| l.local && !l.connected));
+    assert!(!s.holds_stream(), "a hold on this device covers no stream");
+
+    s.console.set_local_launch(LocalLaunch::Started);
+    s.sync();
+    assert!(s.connect.launching().is_some_and(|l| l.connected));
+    library.set_running(&desk("steam:570", "launching"));
+    s.sync();
+    assert!(s.connect.launching().is_some() && !s.playing_here());
+    library.set_running(&desk("steam:570", "running"));
+    s.sync();
+    assert!(s.playing_here(), "running lets go");
+    assert!(s.take_action().is_none() && !s.in_stream);
+
+    library.set_running(&desk("steam:570", "exited"));
+    s.sync();
+    assert!(s.connect.takeover().is_none() && !s.playing_here());
+    assert!(
+        matches!(s.top(), Some(Screen::Library(_))),
+        "on the shelf it left"
+    );
+    assert!(
+        bus.drain()
+            .iter()
+            .any(|c| matches!(c, ConsoleCmd::RefreshRunning { .. })),
+        "which asks the host what it has up now"
+    );
+}
+
+/// Focus alone decides nothing. Back after leaving puts up the card, whose one action ends
+/// the game; leaving again lets go again.
+#[test]
+fn focus_back_after_leaving_shows_the_card_with_end_game() {
+    let (mut s, library, bus) = started_here();
+    library.set_running(&desk("steam:570", "window"));
+    s.sync();
+    assert!(s.playing_here());
+    s.focus(true);
+    assert!(s.playing_here(), "a focus that never left changes nothing");
+    s.handle_menu(MenuEvent::Confirm);
+    bus.drain();
+    s.focus(false);
+    s.focus(true);
+    assert!(
+        !s.playing_here(),
+        "the card is up and the pads are the console's"
+    );
+    s.handle_menu(MenuEvent::Back);
+    assert!(
+        s.connect.playing_here().is_some(),
+        "Back is no action of the card"
+    );
+    s.handle_menu(MenuEvent::Confirm);
+    let ends = |c: &ConsoleCmd| {
+        matches!(c, ConsoleCmd::EndGame { app_id, title, .. }
+            if app_id == "steam:570" && title == "Dota 2")
+    };
+    assert!(bus.drain().iter().any(ends));
+    s.focus(false);
+    assert!(s.playing_here(), "leaving again lets go again");
+}
+
+/// A title the host lists no more for a while is gone; one empty read is not, in the hold or
+/// once it plays.
+#[test]
+fn a_title_the_host_lists_no_more_returns_to_the_shelf() {
+    let (mut s, library, _bus) = started_here();
+    library.set_running(&desk("steam:570", "launching"));
+    s.sync();
+    at(&mut s, 100.0 + 2.0 * LOCAL_GONE);
+    library.set_running(&[]);
+    s.sync();
+    assert!(
+        s.connect.launching().is_some(),
+        "one empty read late in the hold"
+    );
+    library.set_running(&desk("steam:570", "running"));
+    s.sync();
+    library.set_running(&[]);
+    s.sync();
+    assert!(s.playing_here(), "one empty read is not gone");
+    at(&mut s, 100.0 + 3.0 * LOCAL_GONE);
+    s.sync();
+    assert!(s.connect.takeover().is_none());
+}
+
+/// A title Steam starts has no row until Steam hands it over: before the host first lists it
+/// the hold waits [`LAUNCH_NO_LEASE`]; once listed, [`LOCAL_GONE`] without it is gone.
+#[test]
+fn a_hold_waits_for_a_row_that_has_not_appeared_yet() {
+    let (mut s, library, _bus) = started_here();
+    library.set_running(&[]);
+    s.sync();
+    at(&mut s, 104.0);
+    library.set_running(&[]);
+    s.sync();
+    assert!(
+        s.connect.launching().is_some(),
+        "nothing listed for 4 s is still a start"
+    );
+    library.set_running(&desk("steam:570", "launching"));
+    s.sync();
+    library.set_running(&[]);
+    s.sync();
+    at(&mut s, 104.0 + LOCAL_GONE);
+    s.sync();
+    assert!(s.connect.takeover().is_none(), "listed once, then gone");
+
+    let (mut s, library, _bus) = started_here();
+    library.set_running(&[]);
+    s.sync();
+    at(&mut s, 100.0 + LAUNCH_NO_LEASE - 1.0);
+    s.sync();
+    assert!(s.connect.launching().is_some());
+    at(&mut s, 100.0 + LAUNCH_NO_LEASE);
+    s.sync();
+    assert!(s.connect.takeover().is_none(), "never listed");
+}
+
+/// A device streaming the same title is another row: it neither lets go for the hold on this
+/// device nor ends the title playing here.
+#[test]
+fn a_stream_of_the_same_title_is_not_the_title_playing_here() {
+    let (mut s, library, _bus) = started_here();
+    let mut rows = desk("steam:570", "launching");
+    rows.extend(running("steam:570", "running"));
+    library.set_running(&rows);
+    s.sync();
+    assert!(s.connect.launching().is_some() && !s.playing_here());
+    let mut rows = desk("steam:570", "window");
+    rows.extend(running("steam:570", "exited"));
+    library.set_running(&rows);
+    s.sync();
+    assert!(s.playing_here(), "the stream's exit is not this title's");
+}
+
+/// The host's refusal, an old host and a launch that died at the start each end the hold
+/// with their sentence; OK then leaves, and nothing is ever dialed or cancelled.
+#[test]
+fn a_launch_on_this_device_that_did_not_happen_says_why() {
+    let (mut s, _library, _bus) = on_shelf();
+    s.start_connect(here("steam:570"));
+    let no_desk = "This host has no screen of its own to play on.";
+    s.console
+        .set_local_launch(LocalLaunch::Refused(no_desk.into()));
+    s.sync();
+    assert_eq!(
+        s.connect.launching().and_then(|l| l.failed.as_deref()),
+        Some(no_desk)
+    );
+    s.handle_menu(MenuEvent::Confirm);
+    assert!(s.connect.takeover().is_none() && s.take_action().is_none());
+
+    s.start_connect(here("steam:570"));
+    s.console.set_local_launch(LocalLaunch::HostTooOld);
+    s.sync();
+    assert_eq!(
+        s.connect.launching().and_then(|l| l.failed.as_deref()),
+        Some("Update Punktfunk on this device to play here.")
+    );
+
+    let (mut s, library, _bus) = started_here();
+    let mut died = desk("steam:570", "exited");
+    died[0].outcome = Some(pf_client_core::library::LaunchVerdict {
+        code: "launch_download_failed".into(),
+        ..Default::default()
+    });
+    library.set_running(&died);
+    s.sync();
+    assert_eq!(
+        s.connect.launching().and_then(|l| l.failed.as_deref()),
+        Some("Dota 2 didn't download.")
+    );
+
+    let (mut s, library, _bus) = started_here();
+    library.set_running(&desk("steam:570", "exited"));
+    s.sync();
+    assert!(
+        s.connect.takeover().is_none(),
+        "an exit with no outcome is the shelf"
+    );
+}
+
+/// Back while it starts leaves the hold, cancels nothing, and gives the shelf its input back;
+/// a refusal that lands after it is a toast.
+#[test]
+fn back_leaves_a_hold_on_this_device_and_cancels_nothing() {
+    let (mut s, _library, _bus) = on_shelf();
+    s.start_connect(here("steam:570"));
+    assert!(s.handle_menu(MenuEvent::Move(MenuDir::Right)).is_none());
+    s.handle_menu(MenuEvent::Back);
+    assert!(s.takeover().is_none());
+    assert!(
+        s.take_action().is_none(),
+        "no CancelConnect: nothing dialed"
+    );
+    assert!(
+        s.handle_menu(MenuEvent::Move(MenuDir::Right)).is_some(),
+        "the shelf takes input"
+    );
+    s.console
+        .set_local_launch(LocalLaunch::Refused("Nobody is signed in.".into()));
+    s.sync();
+    assert_eq!(
+        s.toast.as_ref().map(|t| t.text.as_str()),
+        Some("Nobody is signed in.")
+    );
+    assert!(matches!(s.connect, Connect::Idle), "and the watch ends");
+}
+
+/// A shell whose launch of Dota 2 on this device started, with its hold left by Back.
+fn watching() -> (Shell, LibraryShared, ConsoleBus) {
+    let (mut s, library, bus) = started_here();
+    s.handle_menu(MenuEvent::Back);
+    assert!(matches!(s.connect, Connect::Watching(_)));
+    (s, library, bus)
+}
+
+/// The title coming up after Back lets go as it does from the hold; it keeps being asked after
+/// meanwhile, and exits back to whatever the console shows.
+#[test]
+fn a_title_up_after_back_still_lets_go() {
+    let (mut s, library, bus) = watching();
+    bus.drain();
+    library.set_running(&desk("steam:570", "launching"));
+    at(&mut s, 100.0 + LAUNCH_POLL_STALL);
+    s.sync();
+    assert!(s.takeover().is_none() && !s.playing_here());
+    assert!(
+        bus.drain()
+            .iter()
+            .any(|c| matches!(c, ConsoleCmd::RefreshRunning { mgmt: 47990, .. })),
+        "the watch polls as the hold does"
+    );
+    library.set_running(&desk("steam:570", "running"));
+    s.sync();
+    assert!(s.playing_here(), "the console lets go");
+    assert!(s.take_action().is_none() && !s.in_stream, "no frame asked");
+    library.set_running(&desk("steam:570", "exited"));
+    s.sync();
+    assert!(s.takeover().is_none() && !s.playing_here());
+}
+
+/// After Back an outcome is a toast, and a title that never shows or is gone ends the watch
+/// with nothing said.
+#[test]
+fn a_watch_ends_with_a_toast_or_silently() {
+    let (mut s, library, _bus) = watching();
+    let mut died = desk("steam:570", "exited");
+    died[0].outcome = Some(pf_client_core::library::LaunchVerdict {
+        code: "launch_download_failed".into(),
+        ..Default::default()
+    });
+    library.set_running(&died);
+    s.sync();
+    assert_eq!(
+        s.toast.as_ref().map(|t| t.text.as_str()),
+        Some("Dota 2 didn't download.")
+    );
+    assert!(matches!(s.connect, Connect::Idle));
+
+    let (mut s, library, _bus) = watching();
+    library.set_running(&[]);
+    s.sync();
+    at(&mut s, 100.0 + LAUNCH_NO_LEASE);
+    s.sync();
+    assert!(matches!(s.connect, Connect::Idle), "never listed");
+    assert!(s.toast.is_none());
+}
+
+/// Starting anything else replaces the watch: a stream, a title on this device, or one the
+/// shelf does not hold for.
+#[test]
+fn another_launch_replaces_the_watch() {
+    let (mut s, library, _bus) = watching();
+    s.start_connect(intent("steam:570"));
+    assert!(s.holds_stream());
+    library.set_running(&desk("steam:570", "running"));
+    s.sync();
+    assert!(s.holds_stream() && !s.playing_here(), "the stream's hold");
+
+    let (mut s, _library, _bus) = watching();
+    s.start_connect(here("steam:570"));
+    assert_eq!(s.takeover(), Some(Takeover::Launching), "a new hold");
+
+    let (mut s, library, _bus) = watching();
+    s.start_connect(here("steam:ui"));
+    assert!(matches!(s.connect, Connect::Idle), "a launcher has no hold");
+    library.set_running(&desk("steam:570", "running"));
+    s.sync();
+    assert!(!s.playing_here());
+}
+
+/// A connect to this device's own host with no title has nothing to start and dials nothing.
+#[test]
+fn a_connect_with_no_title_on_this_device_starts_nothing() {
+    let (mut s, _library, bus) = on_shelf();
+    let mut desk = here("steam:570");
+    desk.launch = None;
+    s.start_connect(desk);
+    assert!(s.take_action().is_none() && s.connect.takeover().is_none());
+    let asks = |c: &ConsoleCmd| matches!(c, ConsoleCmd::LaunchLocal { .. });
+    assert!(!bus.drain().iter().any(asks));
+    assert_eq!(
+        s.toast.as_ref().map(|t| t.text.as_str()),
+        Some("This host runs on this device, so there's nothing to stream.")
+    );
+}
+
+/// A connect no press raised covers its screen before the first frame. Its title's hold
+/// comes once the shelf lists it, on the field the card left up.
+#[test]
+fn a_connect_no_press_raised_never_shows_the_shelf() {
+    let (mut s, library, _bus) = on_shelf();
+    s.start_connect_covered(intent("steam:730"));
+    assert_eq!(
+        s.connect.card().map(|c| c.appear),
+        Some(1.0),
+        "the card is whole before a frame is drawn"
+    );
+    frame(&mut s);
+    assert!(!s.holds_stream(), "the shelf does not list the title yet");
+    library.set_games(&library.req(), vec![game("steam:730", "Portal", false)]);
+    s.sync();
+    let hold = s.connect.launching().expect("listed, it gets its hold");
+    assert_eq!(hold.ground, 1.0, "the field stays up under the hold");
+    assert!(hold.from.is_empty(), "no tile shows for the cover to leave");
+    assert!(s.holds_stream());
+}
+
+/// A launcher tile listed after its dial keeps the card: the host tracks no launcher.
+#[test]
+fn a_launcher_listed_after_the_dial_keeps_its_card() {
+    let (mut s, library, _bus) = on_shelf();
+    s.start_connect(intent("steam:bp"));
+    library.set_games(&library.req(), vec![game("steam:bp", "Big Picture", true)]);
+    s.sync();
+    assert!(s.connect.card().is_some() && !s.holds_stream());
+}
+
+/// A press on a shelf tile still fades its hold in over the shelf, from the tile.
+#[test]
+fn a_press_on_a_tile_fades_its_hold_in() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let hold = s.connect.launching().expect("a hold");
+    assert_eq!((hold.appear, hold.ground), (0.0, 0.0));
+}
+
+/// A title with no cover arrives in the hold wearing the face its tile wears: the
+/// placeholder draws the title's mark, here its initials, not a blank card.
+#[test]
+fn a_coverless_title_keeps_its_mark_in_the_hold() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    crate::textprobe::begin();
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    let runs = crate::textprobe::end();
+    // The overlays draw last, in a pass of their own.
+    let hold = runs.iter().map(|r| r.layer).max().unwrap_or(0);
+    let held = |text: &str| runs.iter().any(|r| r.layer == hold && r.text == text);
+    assert!(held("Dota 2"), "the hold names the title");
+    let mark = crate::library::initials("Dota 2");
+    assert!(held(&mark), "the hold's card shows no mark: {mark}");
+}
+
+/// A coverless card's face stops at the card's rounded corners, as a poster's does.
+#[test]
+fn a_coverless_card_keeps_its_rounded_corners_in_the_hold() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let hold = s.connect.launching_mut().expect("a hold");
+    (hold.flight.pos, hold.flight.vel, hold.appear) = (1.0, 0.0, 1.0);
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    let card = crate::shell::overlays::hold_cover_for_test(1280.0, 800.0, 1.0);
+    let px = surface.peek_pixels().unwrap();
+    let at = |x: f32, y: f32| px.get_color((x as i32, y as i32));
+    let face = at(card.left + 24.0, card.top + 24.0);
+    assert_eq!(
+        face,
+        at(card.right - 24.0, card.bottom - 24.0),
+        "the card's face"
+    );
+    for (x, y) in [
+        (card.left + 1.5, card.top + 1.5),
+        (card.right - 1.5, card.top + 1.5),
+        (card.left + 1.5, card.bottom - 1.5),
+        (card.right - 1.5, card.bottom - 1.5),
+    ] {
+        assert_ne!(at(x, y), face, "the face fills the corner at {x}, {y}");
+    }
 }

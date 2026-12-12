@@ -1,26 +1,30 @@
-//! Ownership-safe provisioning for Windows local seat accounts.
+//! Makes, adopts and removes the Windows local accounts that seats run on. It changes an
+//! account only after proving the account is a seat's.
 //!
-//! A made account is identified only by its exact NetUser comment marker,
-//! which embeds the full seat ID. New accounts use a random persisted password,
-//! `USER_PRIV_USER`, direct membership in the localized Remote Desktop Users
-//! alias resolved from SID S-1-5-32-555 and in [`SEATS_GROUP`], and
-//! `SeDenyInteractiveLogonRight`.
-//! Existing accounts are accepted only after marker and password verification.
-//! An adopted account is a person's own, identified by the SID its row stores. It gets the
-//! same groups and right and the person's password, never a comment or a flag, and its
-//! release takes back only what adopt gave.
-//! Administrator membership and remote-interactive denial make a seat unusable;
-//! deletion requires the same exact identity and an explicit caller action. A made account
-//! goes with its profile, at the next service start if the profile won't go at once; an
-//! adopted one is never deleted.
+//! **A made account** is recognised only by its NetUser comment: an exact marker that contains
+//! the full seat ID. A new one gets a random password, which is stored, `USER_PRIV_USER`,
+//! direct membership in Remote Desktop Users (the localized alias, resolved from SID
+//! S-1-5-32-555) and in [`SEATS_GROUP`], and `SeDenyInteractiveLogonRight`. An existing account
+//! is accepted only after its marker and its password are verified.
+//!
+//! **An adopted account** is a person's own, recognised by the SID its row stores. It gets the
+//! same groups and the same right, with the person's password. It never gets a comment or a
+//! flag. Releasing it takes back only what adopting gave.
+//!
+//! Membership in Administrators, or a denied remote-interactive logon, makes a seat unusable.
+//! Deleting needs the same exact identity and an explicit action by the caller. A made account
+//! is deleted with its profile, at the next service start if the profile can't be removed at
+//! once. An adopted account is never deleted. An uninstall that deletes all data has no seat
+//! row to match: [`delete_made`] takes the marker without the ID, on the names seats are made on.
 
+use super::doctor::AccountInspection;
 use crate::backend::{Adopted, BackendError};
-use crate::doctor::AccountInspection;
 use crate::model::{Seat, SeatId};
 use crate::secret::Secret;
 use crate::windows::credentials::{Credential, CredentialStore};
 use crate::windows::util::{
-    backend_error, computer_name, io_error, require_local_system, status_error, wide, WinResult,
+    backend_error, computer_name, io_error, require_elevated_admin, require_local_system,
+    status_error, wide, WinResult,
 };
 use crate::windows::{steam, wts};
 use rand::Rng as _;
@@ -129,7 +133,7 @@ impl AccountManager {
         require_local_system()?;
         require_identity(seat)?;
         let credential = self.credentials.load(&seat.id)?;
-        let adopted = seat.adopted_sid.is_some();
+        let adopted = !seat.kind.supervisor_owns_account();
         verify_password(&seat.account, &credential, |error| {
             if adopted {
                 changed_fault(&seat.account)
@@ -154,7 +158,7 @@ impl AccountManager {
     /// refused. The SID outlives the account, so a profile still loaded goes after it.
     pub(super) fn delete(&self, seat: &Seat) -> WinResult<()> {
         require_local_system()?;
-        if let Some(sid) = &seat.adopted_sid {
+        if let Some(sid) = seat.kind.sid() {
             return self.release(seat, sid);
         }
         match account_comment(&seat.account)? {
@@ -174,16 +178,16 @@ impl AccountManager {
     /// Whether `seat` is an adopted row whose name now holds another account: the person deleted
     /// and made it again. Its sessions are a stranger's.
     pub(super) fn name_reassigned(&self, seat: &Seat) -> bool {
-        seat.adopted_sid
-            .as_deref()
+        seat.kind
+            .sid()
             .is_some_and(|sid| sid_string(&seat.account).is_some_and(|found| found != sid))
     }
 
     /// Refuses an account that exists and isn't the row's by [`identity_matches`]. One that
     /// doesn't exist passes: there is nothing of ours to stop or delete.
     pub(super) fn ensure_owned_or_absent(&self, seat: &Seat) -> WinResult<()> {
-        let owned = match &seat.adopted_sid {
-            Some(sid) => sid_string(&seat.account).is_none_or(|found| found == *sid),
+        let owned = match seat.kind.sid() {
+            Some(sid) => sid_string(&seat.account).is_none_or(|found| found == sid),
             None => {
                 account_comment(&seat.account)?.is_none_or(|comment| comment == marker(&seat.id))
             }
@@ -204,13 +208,13 @@ impl AccountManager {
         require_local_system()?;
         let account = seat.account.as_str();
         let Some(sid) = seat
-            .adopted_sid
-            .as_deref()
+            .kind
+            .sid()
             .filter(|sid| sid_string(account).as_deref() == Some(*sid))
         else {
             return Err(backend_error(
                 "account_not_owned",
-                format!("No Windows account {account} on this PC."),
+                format!("There is no Windows account called {account} on this host."),
             )
             .said("account_missing_windows")
             .param("account", account));
@@ -222,8 +226,8 @@ impl AccountManager {
             return Err(backend_error(
                 "account_is_administrator",
                 format!(
-                    "{account} is an administrator. A seat is a standard user: make {account} a \
-                     standard user in Windows, or pick another account."
+                    "{account} is an administrator, and seats only work with standard users. Make \
+                     {account} a standard user in Windows, or pick another account."
                 ),
             )
             .said("account_is_administrator")
@@ -232,7 +236,7 @@ impl AccountManager {
         if has_account_right(account, DENY_REMOTE)? {
             return Err(backend_error(
                 "account_policy",
-                format!("{account} isn't allowed to sign in over Remote Desktop on this PC."),
+                format!("{account} isn't allowed to sign in over Remote Desktop on this host."),
             )
             .said("account_policy")
             .param("account", account));
@@ -290,22 +294,26 @@ impl AccountManager {
         self.credentials.store(&seat.id, &credential)
     }
 
-    /// Gives an adopted `seat`'s account back by `sid`, the row's SID, so a renamed account gets
-    /// it back too: the console deny off unless the account held it before adopt, out of
-    /// [`SEATS_GROUP`], out of Remote Desktop Users when adopt put it there, the blob gone, the
-    /// Steam launchers undone. Never deletes the account or its profile, and never acts by name.
-    /// Every step runs and treats "already gone" as done; the first failure is the answer, so
-    /// Remove can run again. When the name is gone or holds another account, the SID's steps
-    /// only warn.
+    /// Gives the account of an adopted `seat` back to its person. It acts by `sid`, the row's SID,
+    /// and never by name, so a renamed account is released too. The steps:
+    ///
+    /// - take the console deny off, unless the account had it before the adopt
+    /// - remove the account from [`SEATS_GROUP`]
+    /// - remove it from Remote Desktop Users, when the adopt put it there
+    /// - delete the password blob, and undo the Steam launchers
+    ///
+    /// It never deletes the account or its profile. Every step runs, and "already gone" counts as
+    /// done. The first failure is the answer, so Remove can run again. When the name is gone or
+    /// holds another account, a failure in the SID's steps only warns.
     fn release(&self, seat: &Seat, sid: &str) -> WinResult<()> {
         let present = sid_string(&seat.account).is_some_and(|found| found == sid);
         let mut results = with_sid(sid, |sid| {
             let mut results = Vec::new();
-            if seat.releases_console_deny() {
+            if !seat.kind.adopted().console_deny_kept {
                 results.push(remove_account_right(sid, DENY_CONSOLE));
             }
             results.push(remove_member(SEATS_GROUP, sid));
-            if seat.rdp_granted {
+            if seat.kind.adopted().rdp_granted {
                 let rdp = localized_alias(RDP_USERS_SID);
                 results.push(rdp.and_then(|group| remove_member(&group, sid)));
             }
@@ -341,13 +349,39 @@ impl AccountManager {
     }
 }
 
+/// What the comment of every made account starts with. The seat's id follows.
+const MARKER: &str = "Punktfunk managed seat ";
+
 pub(super) fn marker(id: &SeatId) -> String {
-    format!("Punktfunk managed seat {id}")
+    format!("{MARKER}{id}")
+}
+
+/// Deletes each account of `names` that a seat was made on, with its profile, and answers the
+/// names that went. For the uninstaller once the service is gone, which logs its seats off as
+/// it stops. A name whose account does not carry the marker is a person's own and stays, so
+/// an adopted account never goes. A profile whose hive is still loaded is noted as
+/// [`delete_profile_later`] notes it.
+pub(super) fn delete_made(names: impl IntoIterator<Item = String>) -> WinResult<Vec<String>> {
+    require_elevated_admin()?;
+    let mut gone = Vec::new();
+    for account in names {
+        if !account_comment(&account)?.is_some_and(|comment| comment.starts_with(MARKER)) {
+            continue;
+        }
+        let _ = wts::logoff_account_if_present(&account);
+        let kept = sid_string(&account).filter(|sid| !delete_profile(sid));
+        delete_account(&account)?;
+        if let Some(sid) = kept {
+            delete_profile_later(&sid);
+        }
+        gone.push(account);
+    }
+    Ok(gone)
 }
 
 /// `account_not_owned` for `seat`. An adopted row's message is the console's sentence.
 fn not_ours(seat: &Seat) -> BackendError {
-    let message = match seat.adopted_sid {
+    let message = match seat.kind.sid() {
         None => format!(
             "local account '{}' is not marked for seat {}",
             seat.account, seat.id
@@ -363,8 +397,8 @@ fn not_ours(seat: &Seat) -> BackendError {
 /// Whether `seat.account` exists and is the row's own: a made row's carries the seat's comment
 /// marker, an adopted row's name resolves to the SID the row stores.
 fn identity_matches(seat: &Seat) -> WinResult<bool> {
-    Ok(match &seat.adopted_sid {
-        Some(sid) => sid_string(&seat.account).as_deref() == Some(sid.as_str()),
+    Ok(match seat.kind.sid() {
+        Some(sid) => sid_string(&seat.account).as_deref() == Some(sid),
         None => account_comment(&seat.account)?.as_deref() == Some(marker(&seat.id).as_str()),
     })
 }
@@ -569,8 +603,8 @@ fn logon_fault(account: &str, code: u32, denied: bool) -> BackendError {
             backend_error(
                 "credential_must_change",
                 format!(
-                    "Windows wants {account}'s password changed. Remove the profile, sign in to \
-                     {account} at the PC and set the new password, then add the profile again."
+                    "Windows requires a new password for {account}. Remove the profile, sign in to \
+                     {account} at the host and set a new password, then add the profile again."
                 ),
             ),
             "credential_must_change_windows_made",
@@ -579,8 +613,8 @@ fn logon_fault(account: &str, code: u32, denied: bool) -> BackendError {
             backend_error(
                 "credential_must_change",
                 format!(
-                    "Windows wants {account}'s password changed. Sign in to {account} at the PC \
-                     once and set it, then enter the new one here."
+                    "Windows requires a new password for {account}. Sign in to {account} at the host, \
+                     set a new password, then enter it here."
                 ),
             ),
             "credential_must_change_windows",
@@ -616,7 +650,7 @@ fn typed_credential(password: &Secret) -> WinResult<Credential> {
             }
             _ => (
                 "credential_invalid_control_char",
-                "The password can't hold a tab or a line break.",
+                "The password can't contain a tab or a line break.",
             ),
         };
         backend_error(&error.code, sentence).said(said)
@@ -664,9 +698,9 @@ fn network_logon_denied(account: &str) -> BackendError {
     backend_error(
         "account_policy",
         format!(
-            "Couldn't check {account}'s password — this PC's security policy denies it sign-in \
-             from the network. In Local Security Policy, remove the entry that covers it from \
-             Deny access to this computer from the network, then try again."
+            "Couldn't check {account}'s password — a security policy blocks it from signing in \
+             over the network. In Local Security Policy, remove it from Deny access to this \
+             computer from the network."
         ),
     )
     .said("account_network_denied")
@@ -1200,8 +1234,10 @@ mod tests {
     /// person to the PC at adopt, and through Remove once the console deny is in place.
     #[test]
     fn a_refused_password_answers_by_its_logon_code() {
-        const AT_PC: &str = "Windows wants Bärbel's password changed. Sign in to Bärbel at the PC";
-        const REMOVE: &str = "Windows wants Bärbel's password changed. Remove the profile, sign in";
+        const AT_PC: &str =
+            "Windows requires a new password for Bärbel. Sign in to Bärbel at the host";
+        const REMOVE: &str =
+            "Windows requires a new password for Bärbel. Remove the profile, sign in";
         for (code, denied, want, sentence) in [
             (
                 1326,

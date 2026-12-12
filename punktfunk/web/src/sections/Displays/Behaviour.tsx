@@ -1,6 +1,6 @@
 // How this host treats a device that connects (design/web-console-structure-2026-10.md §5.4).
 //
-// The presets are ON THE PAGE, one line each: hiding them behind a button hid the page's answers.
+// The presets are ON THE PAGE, one line each: behind a button they would hide the page's answers.
 // Hovering or focusing one redraws the map and the ghost; the sentence above says what is in
 // force. Customise is a dialog: the questions and a live sentence, a focused edit.
 //
@@ -127,7 +127,8 @@ export const BehaviourPicker: FC<BehaviourPickerProps> = ({
 								...policy,
 								preset: "custom",
 								...p.fields,
-								game_session: p.game_session ?? policy.game_session ?? "auto",
+								game_session:
+									p.game_session ?? policy.game_session ?? "dedicated",
 							})
 						}
 						actions={
@@ -135,7 +136,7 @@ export const BehaviourPicker: FC<BehaviourPickerProps> = ({
 								disabled={busy}
 								actions={[
 									{
-										label: m.display_preset_edit(),
+										label: m.common_rename(),
 										icon: <Pencil />,
 										iconOnly: true,
 										onSelect: () => onRenamePreset(p),
@@ -147,7 +148,7 @@ export const BehaviourPicker: FC<BehaviourPickerProps> = ({
 										onSelect: () => onUpdatePreset(p),
 									},
 									{
-										label: m.display_preset_delete(),
+										label: m.common_delete(),
 										icon: <Trash2 />,
 										iconOnly: true,
 										destructive: true,
@@ -272,7 +273,10 @@ export const CustomiseDialog: FC<{
 					<DialogTitle>{m.display_customise()}</DialogTitle>
 				</DialogHeader>
 				<PolicyQuestions
-					value={{ ...effective, game_session: policy.game_session ?? "auto" }}
+					value={{
+						...effective,
+						game_session: policy.game_session ?? "dedicated",
+					}}
 					axes={HOST_AXES.filter((a) => enforced.includes(a))}
 					onSet={set}
 					busy={busy}

@@ -1,8 +1,8 @@
 //! A Linux seat's own "Return to Gaming Mode" and "Switch to Desktop", without ending the stream.
 //!
-//! SteamOS, Bazzite and CachyOS send both through steamos-manager's `SessionManagement1` on the
-//! session bus, and Steam calls it directly wherever the name exists. On a seat that service
-//! would rewrite the box's own login. A seat host owns the name on the seat's bus instead; the
+//! SteamOS and Bazzite send both through steamos-manager's `SessionManagement1` on the session
+//! bus, and Steam calls it directly wherever the name exists. On a seat that service would
+//! rewrite the box's own login. A seat host owns the name on the seat's bus instead; the
 //! runner's `steamos-session-select` calls it too. The desktop keeps running in Game Mode, so a
 //! switch only moves each of the seat's live sessions between its KWin output and a gamescope of
 //! its own, in place. That gamescope outlives a disconnect, as the box's Game Mode keeps Steam.
@@ -35,7 +35,13 @@ pub(crate) fn in_game_mode() -> bool {
 
 /// Whether the seat has a desktop to switch to: its runner pins KWin, else gamescope only.
 fn has_desktop() -> bool {
-    pf_host_config::config().compositor.as_deref() == Some("kwin")
+    pin_names_desktop(pf_host_config::config().compositor.as_deref())
+}
+
+/// Whether the `PUNKTFUNK_COMPOSITOR` pin names KWin, in any spelling a pin takes.
+fn pin_names_desktop(pin: Option<&str>) -> bool {
+    use punktfunk_core::config::CompositorPref;
+    pin.and_then(CompositorPref::from_name) == Some(CompositorPref::Kwin)
 }
 
 /// A session's place among the followers. Dropping it, at the session's end, leaves.
@@ -60,11 +66,12 @@ pub(crate) fn follow(follower: Follower) -> (Following, bool) {
     (Following(id), GAME.load(Ordering::Relaxed))
 }
 
-/// The injector for `compositor` on a seat. Its desktop keeps the backend the runner picked.
+/// The injector for `compositor` on a seat. Its desktop keeps the backend the runner picked; a
+/// compositor the host starts itself takes its own.
 pub(crate) fn input_backend_id(compositor: crate::vdisplay::Compositor) -> String {
-    let gamescope = compositor == crate::vdisplay::Compositor::Gamescope;
+    let nested = compositor.session().is_nested();
     match DESKTOP_INPUT.get().cloned().flatten() {
-        Some(id) if pf_paths::seat::role().runs_seat_session() && !gamescope => id,
+        Some(id) if pf_paths::seat::role().runs_seat_session() && !nested => id,
         _ => crate::vdisplay::input_backend_id(compositor).to_string(),
     }
 }
@@ -226,6 +233,43 @@ mod tests {
 
     /// The mode and the followers are the process's: one test switches at a time.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A seat has a desktop only for a pin that names KWin, in any spelling a pin takes.
+    #[test]
+    fn a_seat_has_a_desktop_only_for_a_kwin_pin() {
+        let rows: &[(Option<&str>, bool)] = &[
+            (None, false),
+            (Some("kwin"), true),
+            (Some("kde"), true),
+            (Some("plasma"), true),
+            (Some("KWin"), true),
+            (Some(" kwin "), true),
+            // wanted: a seat runs KWin or gamescope, and nothing else
+            (Some("mutter"), false),
+            (Some("gnome"), false),
+            (Some("wlroots"), false),
+            (Some("sway"), false),
+            (Some("wlr"), false),
+            (Some("river"), false),
+            (Some("hyprland"), false),
+            (Some("hypr"), false),
+            (Some("niri"), false),
+            (Some("biri"), false),
+            (Some("umbriel"), false),
+            (Some("mango"), false),
+            (Some("mangowm"), false),
+            (Some("mangowc"), false),
+            (Some("gamescope"), false),
+            (Some("auto"), false),
+            (Some("detect"), false),
+            (Some("default"), false),
+            (Some("windows"), false),
+            (Some("nope"), false),
+        ];
+        for (pin, want) in rows {
+            assert_eq!(pin_names_desktop(*pin), *want, "{pin:?}");
+        }
+    }
 
     /// Two switches asked at once run one after the other: each session hears a mode while it
     /// is the mode, and the saved mode is the last one heard.

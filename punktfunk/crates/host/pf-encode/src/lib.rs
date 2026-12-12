@@ -3,7 +3,8 @@
 //! encode is one-way: this crate never depends on capture.
 //!
 //! - `open`: `open_video`, `OpenParams`, `TrackedEncoder`.
-//! - `resolve` and its `resolve/{linux,windows}` arms: `ResolveInputs`, `Resolved`, `resolve()`.
+//! - `resolve` and its `resolve/{linux,windows,macos}` arms: `ResolveInputs`, `Resolved`,
+//!   `resolve()`.
 //! - `env_knobs`: `Knobs`, every environment read. `cursor_cache`: when a bitmap uploads again.
 //! - `cpu_ingest`: the stage every CPU frame passes. `enc/sw`: openh264.
 //! - `enc/linux/nvenc_cuda` (shell), `nvenc_lane` (the lane, blend and retrieve model).
@@ -13,6 +14,7 @@
 //!   `vk_av1_encode`, `vk_valve_rgb`, `vk_intra_refresh`.
 //! - `enc/linux/pyrowave` (shell), `pyrowave_open` (open plan), `pyrowave_remote` (host half),
 //!   `worker` (the `punktfunk-encode-worker` half). `enc/linux/vaapi_native`: native VAAPI.
+//! - `enc/macos/videotoolbox`: VideoToolbox, and `vt_au`, its access units as Annex-B.
 //!
 //! Model and shell: enum state, pure `step`, fix-named table rows; a model builds on every target.
 //! Resolve once: `resolve()` per host entry, `open_video(&Resolved, ..)`; ADR 0002 in `docs/adr/`.
@@ -34,7 +36,8 @@ pub use pf_encode_win::*;
     allow(dead_code)
 )]
 mod cursor_cache;
-// The CPU-frame stage every Linux backend uploads through. Pure, so its table runs on every target.
+// The CPU-frame stage the Linux backends and VideoToolbox upload through. Pure, so its table runs
+// on every target.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod cpu_ingest;
 mod env_knobs;
@@ -73,7 +76,7 @@ pub fn chroma_idc(chroma: ChromaFormat) -> u8 {
 }
 
 /// Wire volume ([`punktfunk_core::quic::HdrMeta`]) → the encoders'
-/// [`pf_frame::HdrMeta`]. Same seven fields; both types are foreign here, so
+/// [`pf_frame::HdrMeta`]. Same six fields; both types are foreign here, so
 /// a field copy stands in for `From`. A client panel that reports zero primaries,
 /// white point or peak keeps the generic HDR10 value there: a 0-nit mastering
 /// display tone-maps to black.
@@ -124,7 +127,7 @@ mod nvenc_cuda;
 #[path = "enc/linux/nvenc_lane.rs"]
 mod nvenc_lane;
 // Software (openh264) H.264 — the GPU-less Linux path. Windows has none: the driver
-// needs a render adapter to exist at all (plan §9-1).
+// needs a render adapter to exist at all.
 #[cfg(target_os = "linux")]
 #[path = "enc/sw.rs"]
 mod sw;
@@ -146,8 +149,8 @@ mod vulkan_video;
 )]
 #[path = "enc/linux/vk_ring.rs"]
 mod vk_ring;
-// Vendored `VK_KHR_video_encode_av1` — pinned `ash` predates 1.3.290. Do not
-// bump `ash` (breaks the SDL/Vulkan client).
+// Vendored `VK_KHR_video_encode_av1` (Vulkan 1.3.302); pinned `ash` is 1.3.281. Do not bump
+// `ash`: `sdl3`'s `ash` feature binds ash 0.38 types, so the SDL/Vulkan client breaks.
 #[cfg(all(target_os = "linux", feature = "vulkan-encode"))]
 #[path = "enc/linux/vk_av1_encode.rs"]
 mod vk_av1_encode;
@@ -174,6 +177,10 @@ mod vk_intra_refresh;
 #[cfg(target_os = "linux")]
 #[path = "enc/linux/vk_util.rs"]
 mod vk_util;
+// The tiled planar picture the VAAPI modifier proof reads back.
+#[cfg(target_os = "linux")]
+#[path = "enc/linux/planar_probe.rs"]
+mod planar_probe;
 // The import cache's policy `vk_util` steps. Pure, so its table runs on every target.
 #[cfg_attr(
     not(all(
@@ -198,7 +205,7 @@ mod vk_csc;
 ))]
 #[path = "enc/linux/vk_reframe.rs"]
 mod vk_reframe;
-// PyroWave: Vulkan-compute intra wavelet. Explicit `PUNKTFUNK_ENCODER=pyrowave`.
+// PyroWave: Vulkan-compute intra wavelet, for a client that prefers it or a `pyrowave` Encoder row.
 // See `design/pyrowave-codec-plan.md`.
 #[cfg(all(target_os = "linux", feature = "pyrowave"))]
 #[path = "enc/linux/pyrowave.rs"]
@@ -232,6 +239,14 @@ mod test_frames;
 ))]
 #[path = "enc/linux/test_dmabuf.rs"]
 mod test_dmabuf;
+// VideoToolbox: H.264 and HEVC on the media engine (macOS).
+#[cfg(target_os = "macos")]
+#[path = "enc/macos/videotoolbox.rs"]
+mod videotoolbox;
+// The access unit VideoToolbox returns, as Annex-B. Pure, so its tests run on every target.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "enc/macos/vt_au.rs"]
+mod vt_au;
 // Live tests pairing a `pf_encode_win` backend with the P010 converter's real output.
 #[cfg(all(test, target_os = "windows"))]
 #[path = "enc/windows/live_tests.rs"]

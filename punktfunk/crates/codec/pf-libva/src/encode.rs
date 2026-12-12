@@ -50,6 +50,8 @@ use crate::VA_INVALID_ID;
 
 const VA_CONFIG_ATTRIB_RATE_CONTROL: u32 = 5;
 const VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS: u32 = 10;
+const VA_CONFIG_ATTRIB_ENC_QUALITY_RANGE: u32 = 21;
+const PCI_VENDOR_INTEL: u32 = 0x8086;
 /// `VASurfaceStatus`: work is still queued against the surface.
 const VA_SURFACE_RENDERING: c_int = 1;
 /// `VASurfaceStatus`: a display pipeline holds the surface.
@@ -97,8 +99,9 @@ struct Slot {
     wire: i64,
     /// HEVC's picture order count, what its reference picture set names it by.
     poc: i32,
-    /// Cleared by [`H264Encoder::distrust`]; an untrusted slot is never predicted
-    /// from again, and is replaced in its turn.
+    /// The client may not hold this picture: [`Encoder::distrust`] cleared it, or the
+    /// picture was built on an untrusted one. Never an anchor, and predicted from only
+    /// while no trusted slot is held ([`chain_reference`]).
     trusted: bool,
     /// Part-refreshed picture of an intra refresh wave: resident and predicted from by
     /// the next wave frame, never an RFI anchor. The close is stored clean.
@@ -136,9 +139,11 @@ pub struct Encoder {
     /// `VAEntrypointEncSliceLP` where the driver has it: Intel's fixed-function
     /// VDEnc, the only path under the frame budget there. AMD has only `EncSlice`.
     entrypoint: c_int,
+    /// The preset every picture asks for; `None` keeps the driver's default.
+    quality_level: Option<u32>,
     /// HDR10 static metadata, written as an SEI with every HEVC IDR.
     hdr: Option<HdrStatic>,
-    /// HEVC picture order count of the next picture; 0 after an IDR.
+    /// HEVC picture order count of the next picture; an IDR's is 0.
     poc: i32,
     config: u32,
     context: VaContextId,
@@ -180,6 +185,10 @@ pub struct Encoder {
     direct: Option<VaSurfaceId>,
     /// The first direct picture has been logged; a field log, not a per-frame one.
     direct_seen: bool,
+    /// `PF_ENC_DEBUG` is set: print each coded segment. Read once at open.
+    debug_segments: bool,
+    /// Where a picture's bytes land: a spare buffer, its contents stale ([`Self::set_au_buffers`]).
+    au_buffer: fn() -> Vec<u8>,
     params: SessionParams,
     /// Frames encoded since the last IDR; `frame_num` in the slice header.
     frame_num: u16,
@@ -214,7 +223,7 @@ impl Encoder {
         };
         // Low power where it exists and rate-controls, unless
         // `PUNKTFUNK_VAAPI_LOW_POWER=0`. VDEnc's bitrate control is HuC firmware; a
-        // box without it (the passthrough VM) offers CQP only there.
+        // box without it offers CQP only there.
         let entrypoints = display.entrypoints(profile)?;
         let allow_lp = std::env::var("PUNKTFUNK_VAAPI_LOW_POWER")
             .ok()
@@ -276,6 +285,10 @@ impl Encoder {
                 kind: vahevc::VA_CONFIG_ATTRIB_PREDICTION_DIRECTION,
                 value: 0,
             },
+            VaConfigAttrib {
+                kind: VA_CONFIG_ATTRIB_ENC_QUALITY_RANGE,
+                value: 0,
+            },
         ];
         // SAFETY: `probe` is a live array of exactly `probe.len()` entries the call
         // fills in place; profile and entrypoint are libva enum values.
@@ -292,6 +305,19 @@ impl Encoder {
 
         let supported_rc = probe[1].value;
         let supported_packed = probe[2].value;
+        let vendor = crate::node_vendor_id(std::path::Path::new(&display.path));
+        let quality_level = preset(
+            matches!(codec, CodecParams::Hevc { .. }),
+            entrypoint,
+            vendor,
+            probe[6].value,
+        );
+        if let Some(level) = quality_level {
+            tracing::info!(
+                level,
+                "VAAPI: Intel's full HEVC entrypoint runs its fastest preset"
+            );
+        }
         if supported_rc & vah::VA_RC_CBR == 0 {
             bail!("this driver offers no CBR rate control for profile {profile}");
         }
@@ -312,6 +338,7 @@ impl Encoder {
                 let direction = probe[5].value;
                 features.gpb = direction != vahevc::VA_ATTRIB_NOT_SUPPORTED
                     && direction & vahevc::VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0;
+                features.exact_size = vendor == Some(PCI_VENDOR_INTEL);
                 Codec::Hevc(HevcParams {
                     common: params,
                     ten_bit,
@@ -403,6 +430,7 @@ impl Encoder {
             display,
             codec,
             entrypoint,
+            quality_level,
             hdr: None,
             poc: 0,
             config,
@@ -421,6 +449,8 @@ impl Encoder {
             staging: None,
             direct: None,
             direct_seen: false,
+            debug_segments: std::env::var_os("PF_ENC_DEBUG").is_some(),
+            au_buffer: Vec::new,
             params,
             frame_num: 0,
             idr_pic_id: 0,
@@ -483,11 +513,6 @@ impl Encoder {
         }
     }
 
-    /// Stop predicting from every slot; the next picture is an IDR.
-    pub fn distrust_all(&mut self) {
-        self.distrust(u32::MAX);
-    }
-
     /// The surface a caller writes its picture into before [`Self::encode`].
     pub fn input_surface(&self) -> VaSurfaceId {
         self.input[self.next_surface]
@@ -502,6 +527,12 @@ impl Encoder {
     /// What the next picture is rate-controlled to.
     pub fn bitrate_bps(&self) -> u32 {
         self.params.bitrate_bps
+    }
+
+    /// Take each picture's buffer from `take`, which may hand back a spent one; its old bytes
+    /// are cleared first. A fresh `Vec` by default.
+    pub fn set_au_buffers(&mut self, take: fn() -> Vec<u8>) {
+        self.au_buffer = take;
     }
 
     /// HDR10 static metadata to carry as an SEI on every HEVC IDR; `None` stops.
@@ -663,15 +694,13 @@ impl Encoder {
     /// hands the finished picture back.
     ///
     /// `force_idr` opens a GOP: SPS and PPS are packed ahead of the slice, so a
-    /// client that joins here has parameter sets. Every other picture is a P
-    /// predicted from the newest trusted slot — or an IDR when there is none.
+    /// client that joins here has parameter sets. Every other picture is a P on
+    /// [`chain_reference`]. Only the caller opens a GOP: with no trusted slot the chain
+    /// goes on untrusted, and an IDR comes unasked only when no picture is held at all.
     pub fn encode(&mut self, force_idr: bool) -> Result<()> {
-        let newest = self
-            .slots()
-            .into_iter()
-            .max_by_key(|&(_, wire)| wire)
+        let reference = chain_reference(&self.slots)
+            .filter(|_| !force_idr)
             .map(|(slot, _)| slot);
-        let reference = if force_idr { None } else { newest };
         self.encode_with(reference, false, None, false)
     }
 
@@ -747,9 +776,13 @@ impl Encoder {
     ) -> Result<()> {
         let coded = self.acquire_coded()?;
         let is_idr = reference.is_none();
+        // A picture built on one the client may not hold is no anchor either. A wave
+        // heals as it sweeps: its pictures are held back by `dirty`, not by trust.
+        let trusted = stripe.is_some()
+            || reference.is_none_or(|r| self.slots[r].is_some_and(|s| s.trusted && !s.dirty));
         let slot_count = self.slots.len();
         // HEVC names the kept pictures in every slice header, so a distrusted
-        // picture is dropped by both sides now. H.264's long-term indices stay in
+        // picture is dropped by both sides. H.264's long-term indices stay in
         // step by replacement instead. A wave's first frame still predicts from the
         // distrusted picture before it, so that one stays.
         if matches!(self.codec, Codec::Hevc(_)) {
@@ -827,7 +860,7 @@ impl Encoder {
             surface: recon,
             wire: self.wire,
             poc,
-            trusted: true,
+            trusted,
             dirty,
         };
         if let Some(old) = self.slots[usize::from(slice.slot)].replace(held) {
@@ -1006,8 +1039,8 @@ impl Encoder {
             bail!("reference slot {:?} is not held", slice.reference_slot);
         }
         self.render(owned, vah::VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &va_slice)?;
-        // After the slice: iHD parses buffers in order and its slice parser drops a rolling
-        // refresh it has not yet seen a P slice for; Mesa stores it whenever it arrives.
+        // After the slice: iHD parses buffers in order and its picture parser zeroes the picture
+        // parameters a rolling refresh writes into; Mesa stores it whenever it arrives.
         self.render_stripe(owned, stripe)?;
 
         // Neither driver writes a slice header of its own: radeonsi templates its
@@ -1018,7 +1051,7 @@ impl Encoder {
 
     /// The HEVC picture: sequence, rate control, the packed VPS/SPS/PPS (and HDR SEI)
     /// on an IDR, then picture, slice and the packed slice header whose reference
-    /// picture set is every trusted slot, closest first, the reference marked used.
+    /// picture set is every held slot, closest first, the reference marked used.
     #[allow(clippy::too_many_arguments)]
     fn render_picture_hevc(
         &self,
@@ -1031,6 +1064,18 @@ impl Encoder {
         stripe: Option<Stripe>,
     ) -> Result<()> {
         let is_idr = slice.is_idr;
+        // Ahead of the sequence, which takes the preset as it is parsed.
+        if let Some(quality_level) = self.quality_level {
+            let preset = vah::VaEncMiscParameterQualityLevel {
+                quality_level,
+                ..Default::default()
+            };
+            self.render_misc(
+                owned,
+                vah::VA_ENC_MISC_PARAMETER_TYPE_QUALITY_LEVEL,
+                &preset,
+            )?;
+        }
         let seq = hevc.va_sequence();
         self.render(owned, vah::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, &seq)?;
         let (rc, hrd, frame_rate) = self.params.rate_control();
@@ -1053,8 +1098,8 @@ impl Encoder {
             self.render_packed(owned, vah::VA_ENC_PACKED_HEADER_TYPE_SEQUENCE, &sets, bits)?;
         }
 
-        // The DPB the decoder keeps, closest first; only trusted slots survive to
-        // here (see `encode_with`).
+        // The DPB the decoder keeps, closest first; `encode_with` has dropped every
+        // distrusted slot except a wave's reference.
         let mut kept: Vec<(u8, VaSurfaceId, i32)> = self
             .slots
             .iter()
@@ -1123,8 +1168,8 @@ impl Encoder {
             bail!("reference slot {:?} is not held", slice.reference_slot);
         }
         self.render(owned, vah::VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &va_slice)?;
-        // After the slice: iHD parses buffers in order and its slice parser drops a rolling
-        // refresh it has not yet seen a P slice for; Mesa stores it whenever it arrives.
+        // After the slice: iHD parses buffers in order and its picture parser zeroes the picture
+        // parameters a rolling refresh writes into; Mesa stores it whenever it arrives.
         self.render_stripe(owned, stripe)?;
 
         let header = hevc.slice_header(HevcSlice {
@@ -1175,7 +1220,8 @@ impl Encoder {
         Ok(())
     }
 
-    /// One `vaCreateBuffer` + `vaRenderPicture` for a plain parameter struct.
+    /// One `vaCreateBuffer` for a plain parameter struct; [`Self::render_ids`] renders
+    /// the batch.
     fn render<T>(&self, owned: &mut Vec<VaBufferId>, kind: u32, value: &T) -> Result<()> {
         let buf = self.create(
             kind,
@@ -1260,7 +1306,7 @@ impl Encoder {
         self.display.va.check("vaRenderPicture", status)
     }
 
-    /// Copy the picture out of `coded`.
+    /// Copy the picture out of `coded`, into a buffer from [`Self::set_au_buffers`].
     fn read_coded(&self, coded: VaBufferId) -> Result<Vec<u8>> {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `coded` is live on this display and `ptr` is written through.
@@ -1271,7 +1317,8 @@ impl Encoder {
         }
 
         let collected = (|| -> Result<Vec<u8>> {
-            let mut out = Vec::new();
+            let mut out = (self.au_buffer)();
+            out.clear();
             let mut seg = ptr.cast::<vah::VaCodedBufferSegment>();
             while !seg.is_null() {
                 // SAFETY: libva guarantees the mapped coded buffer begins with a
@@ -1280,7 +1327,7 @@ impl Encoder {
                 if s.buf.is_null() {
                     bail!("coded segment has no data pointer");
                 }
-                if std::env::var_os("PF_ENC_DEBUG").is_some() {
+                if self.debug_segments {
                     eprintln!(
                         "  segment: size={} bit_offset={} status={:#x}",
                         s.size, s.bit_offset, s.status
@@ -1350,10 +1397,40 @@ impl Drop for Encoder {
 }
 
 /// Open a display and an encoder on it, for callers with no display of their own.
+/// The preset a session asks for, given the driver's `range`: the fastest, on Intel's full HEVC
+/// entrypoint alone. That one searches motion in render-engine kernels, and its fastest preset
+/// halves them at the same PSNR; elsewhere a faster preset costs picture for little speed.
+fn preset(hevc: bool, entrypoint: c_int, vendor: Option<u32>, range: u32) -> Option<u32> {
+    (hevc
+        && entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE
+        && vendor == Some(PCI_VENDOR_INTEL)
+        && range != vahevc::VA_ATTRIB_NOT_SUPPORTED
+        && range > 1)
+        .then_some(range)
+}
+
 pub fn open(params: SessionParams, codec: CodecParams) -> Result<Encoder> {
     let va = crate::Libva::load().context("libva")?;
     let display = Display::open(va).context("no VAAPI display")?;
     Encoder::new(display, params, codec).map_err(|e| anyhow!("{e:#}"))
+}
+
+/// The slot a plain P-frame predicts from, and whether its picture is trusted: the newest
+/// trusted, fully refreshed slot, else the newest of any kind, which the client may not
+/// hold. `None` with no picture held.
+fn chain_reference(slots: &[Option<Slot>]) -> Option<(usize, bool)> {
+    let newest = |trusted: bool| {
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                s.filter(|s| !trusted || (s.trusted && !s.dirty))
+                    .map(|s| (i, s.wire))
+            })
+            .max_by_key(|&(_, wire)| wire)
+            .map(|(slot, _)| (slot, trusted))
+    };
+    newest(true).or_else(|| newest(false))
 }
 
 /// The slot the next P-frame's picture replaces, given the wire each slot holds. Round robin
@@ -1408,6 +1485,24 @@ mod direct_ingest_tests {
     use super::*;
 
     #[test]
+    fn only_intels_full_hevc_entrypoint_runs_the_fastest_preset() {
+        let (full, lp) = (
+            vah::VA_ENTRYPOINT_ENC_SLICE,
+            vah::VA_ENTRYPOINT_ENC_SLICE_LP,
+        );
+        let intel = Some(PCI_VENDOR_INTEL);
+        assert_eq!(preset(true, full, intel, 7), Some(7));
+        assert_eq!(preset(true, lp, intel, 7), None);
+        assert_eq!(preset(false, full, intel, 7), None);
+        assert_eq!(preset(true, full, Some(0x1002), 7), None);
+        assert_eq!(preset(true, full, None, 7), None);
+        assert_eq!(
+            preset(true, full, intel, vahevc::VA_ATTRIB_NOT_SUPPORTED),
+            None
+        );
+    }
+
+    #[test]
     fn only_a_matching_yuv_source_skips_the_vpp_pass() {
         let s = (1920, 1080);
         assert!(direct_ingest(VA_RT_FORMAT_YUV420, s, s, false, false));
@@ -1437,6 +1532,30 @@ mod pick_slot_tests {
         wire: i64,
     ) -> usize {
         pick_slot(held.iter().copied(), kept, reference, wire)
+    }
+
+    /// A plain P-frame takes the newest trusted, fully refreshed slot. With none the chain
+    /// goes on from the newest picture of any kind, untrusted, and no IDR comes unasked.
+    #[test]
+    fn the_chain_goes_on_untrusted_when_no_slot_is_trusted() {
+        let slot = |wire, trusted, dirty| {
+            Some(Slot {
+                surface: 0,
+                wire,
+                poc: 0,
+                trusted,
+                dirty,
+            })
+        };
+        assert_eq!(chain_reference(&[None, None]), None);
+        let ring = [
+            slot(5, true, false),
+            slot(7, false, false),
+            slot(6, true, true),
+        ];
+        assert_eq!(chain_reference(&ring), Some((0, true)));
+        let ring = [slot(5, false, false), None, slot(6, true, true)];
+        assert_eq!(chain_reference(&ring), Some((2, false)));
     }
 
     /// A ring of three slots, no acks: wire 0 is the candidate, rotates to the

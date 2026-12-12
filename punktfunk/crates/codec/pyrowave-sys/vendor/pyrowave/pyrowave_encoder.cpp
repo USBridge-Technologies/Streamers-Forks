@@ -88,7 +88,7 @@ struct Encoder::Impl final : public WaveletBuffers
 	float get_quant_resolution(int level, int component, int band) const;
 	float get_quant_rdo_distortion_scale(int level, int component, int band) const;
 
-	void init_block_meta() override;
+	bool init_block_meta() override;
 
 	size_t compute_num_packets(const void *meta, size_t packet_boundary, size_t padding_space) const;
 	size_t compute_num_critical_packets(int bands, const void *meta, size_t packet_boundary, size_t padding_space) const;
@@ -175,7 +175,8 @@ float Encoder::Impl::get_noise_power_normalized_quant_resolution(int level, int 
 	return float(1 << bits);
 }
 
-void Encoder::Impl::init_block_meta()
+// PUNKTFUNK (patch 0016): false on a null buffer.
+bool Encoder::Impl::init_block_meta()
 {
 	WaveletBuffers::init_block_meta();
 
@@ -185,10 +186,14 @@ void Encoder::Impl::init_block_meta()
 
 	info.size = block_count_8x8 * sizeof(BlockStats);
 	block_stat_buffer = device->create_buffer(info);
+	if (!block_stat_buffer)
+		return false;
 	device->set_name(*block_stat_buffer, "block-stat-buffer");
 
 	info.size = block_count_8x8 * sizeof(BlockMeta);
 	meta_buffer = device->create_buffer(info);
+	if (!meta_buffer)
+		return false;
 	device->set_name(*meta_buffer, "meta-buffer");
 
 	// Worst case estimate. PUNKTFUNK PATCH (patches/0001-payload-data-444-sizing.patch):
@@ -199,10 +204,14 @@ void Encoder::Impl::init_block_meta()
 	info.size = VkDeviceSize(aligned_width) * aligned_height *
 	            (chroma == ChromaSubsampling::Chroma444 ? 4 : 2);
 	payload_data = device->create_buffer(info);
+	if (!payload_data)
+		return false;
 	device->set_name(*payload_data, "payload-data");
 
 	info.size = block_count_32x32 * sizeof(uint32_t);
 	quant_buffer = device->create_buffer(info);
+	if (!quant_buffer)
+		return false;
 	device->set_name(*quant_buffer, "quant-buffer");
 
 	info.size = RDOBucketOffset;
@@ -210,7 +219,10 @@ void Encoder::Impl::init_block_meta()
 	info.size += NumRDOBuckets * compute_block_count_per_subdivision(block_count_32x32) *
 	             BlockSpaceSubdivision * sizeof(RDOperation);
 	bucket_buffer = device->create_buffer(info);
+	if (!bucket_buffer)
+		return false;
 	device->set_name(*bucket_buffer, "bucket-buffer");
+	return true;
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -510,8 +522,9 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
 
 	// Only need simple 2-lane swaps.
 	cmd.set_subgroup_size_log2(true, 2, 7);
-	cmd.set_specialization_constant_mask(1);
+	cmd.set_specialization_constant_mask(3);
 	cmd.set_specialization_constant(0, false);
+	cmd.set_specialization_constant(1, 1.0f);
 
 	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
@@ -537,6 +550,7 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
 		if (output_level == 0)
 		{
 			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, views.range_scale);
 
 			if (chroma == ChromaSubsampling::Chroma444)
 			{
@@ -574,6 +588,7 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
 					cmd.push_constants(&push, 0, sizeof(push));
 					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
 					cmd.set_specialization_constant(0, true);
+					cmd.set_specialization_constant(1, views.range_scale);
 				}
 				else
 				{
@@ -594,6 +609,7 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
 		cmd.set_specialization_constant(0, false);
+		cmd.set_specialization_constant(1, 1.0f);
 	}
 
 	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

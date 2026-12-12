@@ -68,9 +68,9 @@ import io.unom.punktfunk.kit.SlotId
 /*
  * The companion panel (design/android-dual-screen.md §6): what the lower screen of a dual-screen
  * handheld shows while the picture has the other one. A rail on the physical left flips between
- * pages — the stats, the quick actions, a trackpad, the virtual controller — under a header that
- * says where this stream is. One composable for both shapes: the lower half of a hinge, and a
- * second display's Presentation.
+ * pages — the stats, the quick actions, a keyboard, a trackpad, the virtual controller — under a
+ * header that says where this stream is. One composable for both shapes: the lower half of a
+ * hinge, and a second display's Presentation.
  */
 
 internal enum class CompanionPage(@StringRes val label: Int, val icon: ImageVector) {
@@ -156,7 +156,7 @@ internal object CompanionMemory {
         prefs(context).edit().putString(STATS_VIEW, view.name).apply()
     }
 
-    /** The layout the pair [screen] names last had. A swap kept before layouts existed is the picture below. */
+    /** The layout the pair [screen] names last had. A legacy `swap:` flag reads as SWAPPED. */
     fun layout(context: Context, screen: String): ScreenLayout {
         val p = prefs(context)
         val name = p.getString("layout:$screen", null)
@@ -184,8 +184,11 @@ private val SESSION_SLOTS = listOf(
 )
 private val EXIT_SLOTS = listOf(SlotId.DisconnectLinger, SlotId.EndStream)
 
-/** From this width a page lays out in two columns: the add-on's 768 dp, a fold half; never a Thor's 472. */
-private val WIDE: Dp = 560.dp
+/**
+ * From this width a page lays out in two columns and the keyboard is a desktop one: the add-on's
+ * 768 dp, a fold half; never a Thor's 472.
+ */
+internal val WIDE: Dp = 560.dp
 
 /** The content's side padding: the rail carries its own on the left. */
 private val PAGE_PADDING = PaddingValues(start = 4.dp, end = 16.dp)
@@ -398,7 +401,7 @@ private class ActionGroup(val id: String, @StringRes val title: Int, val slots: 
 @Composable
 private fun ActionTile(spec: SlotSpec, armed: Boolean, onTap: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val armedState = stringResource(R.string.android_companion_armed_a11y)
+    val armedState = stringResource(R.string.ring_armed_a11y)
     val (fill, tint) = when {
         armed -> scheme.errorContainer to scheme.onErrorContainer
         !spec.enabled -> scheme.surfaceVariant.copy(alpha = 0.45f) to scheme.onSurface.copy(alpha = 0.38f)

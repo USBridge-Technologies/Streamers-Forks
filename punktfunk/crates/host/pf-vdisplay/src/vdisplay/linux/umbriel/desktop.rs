@@ -7,8 +7,9 @@
 //! output; window moves and full-screen act on the focused window, so they focus it first.
 
 use super::ipc::{self, Action, Output, Window, Workspace};
-use super::{focus_output, list_monitors, output_mgmt};
+use super::{focus_output, list_monitors};
 use crate::monitors::DISABLE_BUDGET;
+use crate::output_mgmt;
 use crate::toplevels::{Toplevel, WindowVerb};
 use crate::topology_journal::{self as journal, Head, Undo};
 use anyhow::{bail, Context, Result};
@@ -190,8 +191,9 @@ fn wait_head(name: &str, want: bool) -> bool {
 
 /// Turn off the heads an `exclusive` session darkens ([`crate::monitors::disable_for_exclusive`]),
 /// journaling each with its mode onto `pending` before the first goes dark: a monitor switched
-/// off meanwhile comes back with none. `keep_monitors` stays lit and a managed sibling is never
-/// touched. A config reload re-enables them; that is not watched.
+/// off meanwhile comes back with none. A head that reads powered off is journaled as asleep.
+/// `keep_monitors` stays lit and a managed sibling is never touched. A config reload re-enables
+/// them; that is not watched.
 pub(crate) fn disable_other_heads(ours: &str, pending: &mut Vec<u64>) {
     let keep = crate::policy::prefs().get().keep_monitors;
     let listed = list_monitors();
@@ -209,9 +211,14 @@ pub(crate) fn disable_other_heads(ours: &str, pending: &mut Vec<u64>) {
                     .iter()
                     .find(|(n, _)| n == name)
                     .map(|(_, m)| m.clone()),
+                at: None,
+                asleep: head_powered(name) == Some(false),
             })
             .collect();
-        pending.push(journal::push("umbriel", Undo::EnableHeads { heads }))
+        pending.push(journal::push(
+            crate::Compositor::Umbriel.id(),
+            Undo::EnableHeads { heads },
+        ))
     };
     crate::monitors::disable_for_exclusive(
         "umbriel",
@@ -239,7 +246,7 @@ fn disable_head(name: &str) -> Result<()> {
 /// meanwhile.
 fn restore_heads(heads: &[Head]) -> Vec<String> {
     let mut dark = Vec::new();
-    for Head { name, mode } in heads {
+    for Head { name, mode, .. } in heads {
         let Ok(outputs) = ipc::outputs() else {
             dark.push(name.clone());
             continue;
@@ -289,7 +296,12 @@ pub(crate) fn undo(undo: &Undo) -> Result<()> {
             )
         }
         Undo::RemoveOutput { name, instance } => {
-            if journal::foreign_output("umbriel", name, instance, &ipc::instance()) {
+            if journal::foreign_output(
+                crate::Compositor::Umbriel.id(),
+                name,
+                instance,
+                &ipc::instance(),
+            ) {
                 return Ok(());
             }
             if head(&ipc::outputs()?, name).is_none() {
@@ -303,11 +315,16 @@ pub(crate) fn undo(undo: &Undo) -> Result<()> {
 
 /// DPMS for one head; `Ok(false)` when it already was in that state, so the darken never
 /// records a head the operator had off.
-fn set_dpms(name: &str, on: bool) -> Result<bool> {
+pub(crate) fn set_dpms(name: &str, on: bool) -> Result<bool> {
     if head(&ipc::outputs()?, name).is_some_and(|h| h.powered == on) {
         return Ok(false);
     }
     ipc::msg(&dpms_action(on, name)).map(|()| true)
+}
+
+/// Whether Umbriel reports `name` powered. `None` when unlisted or the IPC does not answer.
+pub(crate) fn head_powered(name: &str) -> Option<bool> {
+    head(&ipc::outputs().ok()?, name).map(|h| h.powered)
 }
 
 /// DPMS off every head but a sibling's for a **gamescope** `exclusive` stream
@@ -433,7 +450,8 @@ mod tests {
             scale: 1.0,
             primary: false,
             enabled,
-            managed: crate::hyprland::is_managed_output(connector),
+            extent: None,
+            managed: crate::output_name::is_managed_output(connector),
         }
     }
 

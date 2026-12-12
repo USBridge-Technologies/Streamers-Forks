@@ -1,7 +1,7 @@
 // POST /_auth/login {password} — verify the shared password against its stored argon2id hash,
 // then seal an authenticated session cookie. Public (allowlisted in the gate) so an
 // unauthenticated user can actually log in. Brute force is bounded by an in-memory per-IP
-// throttle (loginThrottle); the argon2 verify costs ~50 ms, which that throttle already covers.
+// throttle (loginThrottle); the argon2 verify costs ~60 ms or more, which the throttle covers.
 import {
 	createError,
 	defineEventHandler,
@@ -17,7 +17,12 @@ import {
 	sessionEpoch,
 	verifyUiPassword,
 } from "../../util/auth";
-import { recordLoginSuccess, takeAttempt } from "../../util/loginThrottle";
+import {
+	logWrongPassword,
+	recordLoginSuccess,
+	signInLogOn,
+	takeAttempt,
+} from "../../util/loginThrottle";
 import { endSession } from "../../util/person";
 
 export default defineEventHandler(async (event) => {
@@ -45,9 +50,11 @@ export default defineEventHandler(async (event) => {
 	const body = await readBody<{ password?: string }>(event);
 	const password = String(body?.password ?? "");
 	if (!(await verifyUiPassword(password))) {
+		logWrongPassword(ip, "console sign-in");
 		throw createError({ statusCode: 401, statusMessage: "invalid password" });
 	}
 	recordLoginSuccess(ip);
+	if (signInLogOn()) console.info(`[punktfunk-web] console sign-in from ${ip}`);
 	const session = await useSession<SessionData>(event, sessionConfig());
 	await session.update({ authenticated: true, epoch: sessionEpoch() });
 	// The operator signed in: a person's console in this browser ends rather than outranking them.

@@ -1,9 +1,9 @@
-# Input injection (plan §W6): the per-OS injector backends (wlroots virtual-input, KWin fake_input,
-# libei/reis, gamescope-EI on Linux; SendInput on Windows) + the virtual-gamepad HID stack (DualSense/
-# DualShock4/Switch Pro/Steam Controller/Deck over uhid/usbip and the Windows UMDF drivers), extracted
-# into a subsystem crate. Consumes punktfunk_core::input (the neutral GamepadEvent/InputEvent vocabulary,
-# moved to core in W5) and the pf-driver-proto wire contract; NEVER reaches the orchestrator (the one
-# gamescope-EI socket path is the shared pf-paths contract, not a vdisplay reach-in).
+# Input injection: the per-OS injector backends (wlroots virtual-input, KWin fake_input,
+# libei/reis, gamescope-EI on Linux; SendInput on Windows) + the virtual-gamepad HID stack
+# (uinput/uhid/usbip on Linux, the UMDF drivers on Windows). Consumes punktfunk_core::input (the
+# neutral GamepadEvent/InputEvent vocabulary) and the pf-driver-proto wire contract; NEVER reaches
+# the orchestrator (the one gamescope-EI socket path is the shared pf-paths contract, not a
+# vdisplay reach-in).
 [package]
 name = "pf-inject"
 version.workspace = true
@@ -25,7 +25,7 @@ tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 # The RemoteDesktop portal for the libei injector on KWin/GNOME (headless grant via kde-authorized).
 # `screencast` too: ashpd 0.13's `remote_desktop` names `screencast::Stream` without enabling it.
 ashpd = { version = "0.13", features = ["remote_desktop", "screencast"] }
@@ -43,20 +43,19 @@ wayland-backend = "0.3"
 # libei (EI sender) for the portable input path on KWin/GNOME (RemoteDesktop portal) + gamescope-EI.
 reis = { version = "0.7.1", features = ["tokio"] }
 futures-util = "0.3"
-# `macros` is for the `tokio::select!` in the libei and usbip worker loops. It used to be
-# absent and compile anyway, borrowed from punktfunk-core's `quic` feature via unification — i.e. an
-# unrelated crate dropping it would have broken this one.
+# `macros` is for the `tokio::select!` in the libei and usbip worker loops. Declared here, not
+# borrowed through feature unification from another crate that may drop it.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 # Builds/validates the xkb keymap uploaded to the virtual keyboard + tracks modifier state.
 xkbcommon = "0.9"
-# KWin's active keyboard layout, one blocking session-bus call per typed character on a
-# multi-layout keymap. The zbus ashpd already pulls, on its tokio backend.
+# KWin's typed text, over blocking session-bus calls: the active keyboard layout, the input
+# method's state and the EIS text device. The zbus ashpd already pulls, on its tokio backend.
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
-# Vendored + trimmed usbip server core — presents a virtual Steam Deck over USB/IP for Steam Input.
+# Vendored + trimmed usbip server core — presents every `*_usbip` virtual pad over USB/IP.
 usbip-sim = { path = "vendor/usbip-sim" }
 # The seat pad broker's relay (`pad_broker`): fd passing over its socket, the relay's poll, and
-# whether a pad node is writable here.
-rustix = { version = "1", features = ["net", "event", "fs"] }
+# whether a pad node is writable here. The desk watch's own uid (`uinput_reach`).
+rustix = { version = "1", features = ["net", "event", "fs", "process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 pf-paths-win = { path = "../pf-paths-win" }
@@ -75,10 +74,14 @@ windows = { version = "0.62", features = [
     # The channel proof: HidD_GetIndexedString + GUID_DEVINTERFACE_HID (the pads/mouse leg) and
     # CreateFileW to open the device interface the proof is asked over.
     "Win32_Devices_HumanInterfaceDevice",
+    # The desk fence cycles a lent controller's hub port.
+    "Win32_Devices_Usb",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
     # The xinputhid service probe: a filter service PnP cannot resolve kills the devnode.
     "Win32_System_Registry",
+    # The session user's token, whose hive holds their touchpad settings.
+    "Win32_System_RemoteDesktop",
     "Win32_System_IO",
     # The HID selftest's hidden window and low-level hooks.
     "Win32_System_LibraryLoader",
@@ -103,6 +106,16 @@ serde_json = "1"
 # Walks the pad tables' report descriptors: a seat may never send a report the kernel makes a
 # keyboard or pointer of.
 hidreport = { version = "0.6", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# CGEvent keyboard and mouse, and IOHIDUserDevice virtual pads.
+objc2 = { workspace = true }
+block2 = { workspace = true }
+dispatch2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-core-graphics = { workspace = true }
+objc2-io-kit = { workspace = true }
 
 [lints]
 workspace = true

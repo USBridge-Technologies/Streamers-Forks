@@ -14,6 +14,179 @@ short; the version-bump commit retitles it. Older sections stay as they are.
 
 ---
 
+## v0.49.0
+
+932 commits since v0.48.0. ALPN `pkf2` stays; driver protocol 11 with floor 9; **C ABI 85**. The
+transition release of #2664: hosts and clients mint ML-DSA-87 identities beside P-256 and roll a
+paired pin over without a PIN, inside one connect or pairing; 1.0.0 refuses P-256. Punktfunk peers offer SecP384r1MLKEM1024. A
+client sends the picture's physical size, each further screen's place and panel, and a new size
+with a mode request. Clients watch the host's library. gamescope moves to `+pfhdr45`.
+Deep dive: `git log v0.48.0..v0.49.0`
+
+### Versions
+
+| | v0.48.0 | v0.49.0 | Notes |
+|---|---|---|---|
+| Wire protocol | punktfunk/2 | **punktfunk/2** | ALPN unchanged. ClientHello 34 picture size in millimetres, 35 platform id, 36 each further screen's area and panel (Screens field 3 mid-session), 37 the client's ML-DSA-87 fingerprint offer, 38 and 39 that certificate and its signature over the client's P-256 fingerprint; ServerHello 32 and Redirect 9 answer with the host's or seat host's. A host holds only an offer that verifies, then sends `Rollover` (message `0x08`) in place of ServerHello and the client dials again on ML-DSA-87. PairRequest 4 offers the fingerprint and 5 signs a browser's device key; PairResult 3 names the host by its P-256 certificate and 4 gives the pin the device proves on an access-only dial. PairRequest takes 8 KiB. Close codes `0x75` pair again and `0x76` host needs update. Reconfigure 5 says what became of the picture size. `AuthResponse` takes 8 KB, for an ML-DSA-87 proof. Pen roll runs clockwise seen from the cap end. A virtual Switch Pro Controller's rumble report goes out as a raw output report beside the level pair. Buttons gain `BTN_LS_TOUCH` and `BTN_RS_TOUCH`. GameStream timing `0xCF` gains `ready_us`. A host serves P-256 to a client that offers ECDSA P-256 and ML-DSA-87 otherwise. TLS between Punktfunk peers offers SecP384r1MLKEM1024 first; an older host costs one HelloRetryRequest. Old peers skip all of it |
+| C ABI | 75 | **85** | 76 `PunktfunkConnectOpts.display_width_mm`, `display_height_mm` (from `reserved7`); 77 `PunktfunkLibraryWatch`, `punktfunk_library_watch_{open,next,cursor,close}`; 78 `PUNKTFUNK_BTN_LS_TOUCH`, `PUNKTFUNK_BTN_RS_TOUCH`; 79 `PunktfunkScreenArea`, `PunktfunkConnectOpts.screen_areas`, `punktfunk_connection_request_screens_areas`; 80 `punktfunk_generate_identity_mldsa87`, `punktfunk_https_request`, `punktfunk_connection_pq_pin`, `PUNKTFUNK_PQ_PIN_{NONE,PENDING,CONFIRMED}`, `PunktfunkConnectOpts.pq_{cert_pem,key_pem,pin_sha256,pin_confirmed}`; 81 `punktfunk_connection_set_wave_heals`; 82 `punktfunk_connection_request_mode_sized`; 83 `punktfunk_connection_hud_rendered`; 84 `PunktfunkPairIdentity`, `punktfunk_pair_pq`, `punktfunk_request_access_pq`; 85 `PUNKTFUNK_STATUS_REJECTED_PAIR_AGAIN`, `PUNKTFUNK_STATUS_REJECTED_HOST_NEEDS_UPDATE`. New option fields sit past the old `struct_size` |
+| Rust edition / MSRV | 2024 / 1.85 | **2024 / 1.85** | unchanged |
+| Workspace crate dirs | 47 | **47** | unchanged |
+| Virtual-display driver protocol | 11 | **11** | floor stays 9. `AddRequest` carries `display_mm` in its old tail padding. The AU section header carries the reference floor and confirmations, and the virtual mouse a doorbell stamp, in reserved bytes; an older side reads zeros and keeps the old path |
+| Windows virtual-gamepad channel | 3 | **3** | unchanged |
+| Plugin index schema | 1 | **1** | unchanged; the official index also needs `index.json.mldsa65.sig`. An SLH-DSA-SHA2-256s verifier is in, no key pinned |
+| Host event schema | 1 | **1** | unchanged; new event `host.sleeping`, which a hook can hold. A box host raises `library.changed` with source `box` |
+| `api/openapi.json` | 0.48.0 | **0.49.0** | New: `GET /library/changes` (event stream, paired devices and the operator), `GET /plugin-access/net/tree`, `GET`/`PUT /plugin-access/net/file`, `POST /plugin-access/net/change`. Devices gain `platform`, `last_seen_unix` and `key_algorithm`, a plain string; device sign-in takes a `NextKey`. Errors `client_update_required` and `device_key_retired`; a device key that signed and is refused hears `device_key_moved` or `device_access_expired`; the library page documents its 404. `/stats/capture/live` takes `tail`. Nothing removed |
+| gamescope patch level (`+pfhdrN`) | 41 | **45** | 42 Proton's fullscreen-hack views; 43 modifiers for keys injected over EIS; 44 a headless output's physical size (`--output-size-mm`, `GAMESCOPE_SET_OUTPUT_SIZE_MM`); 45 Steam's Xwayland kept at a virtual output's size |
+| `@punktfunk/host` (SDK) | 0.6.0 | **0.8.0** | 0.7.0 the device credential signs with P-256, P-384 or ML-DSA-87 and offers a next key; an error without a JSON body is a `StatusCodeError` that keeps the response. 0.8.0 a refused device exchange carries the host's code, and `device_key_moved` retries once with the next key; `KeyAlgorithm` is no longer exported |
+| `@punktfunk/plugin-kit` | 0.15.0 | **0.17.0** | 0.16.0 `folderFor(outcome)` and `FolderFs` for a local or network-share folder; 0.16.1 reads folder patterns as the host does; 0.17.0 `watchDirs` takes `{ path, recursive: false }` |
+
+### Breaking
+
+- **C ABI 85.** Re-pin and rebuild against the new header.
+- **Pairing calls** move a device to ML-DSA-87 themselves. `NativeClient::pair` and
+  `request_access` take the device's ML-DSA-87 identity and return `PairedHost`: save its `pq`
+  with the record. In C, `punktfunk_pair_pq` and `punktfunk_request_access_pq` do the same.
+- **SDK 0.8.0** no longer exports `KeyAlgorithm`. Read `key_algorithm` as a string.
+- **A paired browser pairs again** only with a request its device key signed. A page built on
+  an older core hears that it must update; a new browser still pairs unsigned.
+- **Pen roll** is clockwise on the wire. An Apple app and a macOS host on different sides of
+  0.49.0 turn an Apple Pencil Pro's roll the wrong way; Windows and Linux hosts are right with
+  a 0.49.0 app.
+- **`punktfunk_core::quic::Reconfigure`** gains `display_mm`. A struct literal names it,
+  `DisplaySize::Kept` for another mode on the same screen. `client::ConnectParams` and
+  `SessionParams` gain `display_mm`, and `ConnectParams` gains `pq`.
+- **Match window** sends the window's own size with each resize. A host before 0.49.0 keeps the
+  size of the connect, so its desktop scale fits the window as it was then.
+- **A confirmed ML-DSA-87 pin** is the only certificate a client dials that host on. A host taken
+  back below 0.49.0 is told apart as `host needs update` and needs those devices paired again. An embedder that keeps its own host store
+  saves `pq_pin` with the record and matches a host by name or pin; the shared vectors list the
+  cases.
+- **Desktop management calls** need a saved pin; without one they fail as not paired.
+- **Plugins.** An exec program and its working folder lie outside every declared write and on a
+  local disk. Shortcut art from a device or network path is refused. On Windows a network path is
+  judged by its spelling until the operator allows it. A plugin's bare JSON string answer goes out
+  as `application/json`, and an answer that redirects is an error. On macOS a plugin may create
+  only a socket at its page socket's name, and a state folder that is a link is refused. Only an
+  absolute `XDG_DATA_HOME` or `XDG_CONFIG_HOME` passes into the sandbox.
+- **Grant 128 (Manage host)** lets a device start a host update through the `host.update` action.
+- **Console crate:** push phase codes 5 and 7 are retired; `SettingsStore::presets` returns
+  `PresetEntry`; the kit's `anim`, `grid`, `input`, `library`, `platform`, `pointer` and `store`
+  modules are crate-private.
+
+### Packaging
+
+- **openSUSE Tumbleweed:** signed RPMs in the `opensuse-tumbleweed` group, install marker
+  `zypper`. No install page yet.
+- **Fedora:** an SELinux CIL module lets pasta take its one no-new-privileges transition; the
+  scripting package and the sysext load it. RPMs build with the pinned toolchain.
+- **Linux packages** no longer ship `run-headless-sway.sh`. The tray's **Start at sign-in** enables
+  or disables `punktfunk-host.service`.
+- **The door's units** see the file system read-only outside their state folder and run under
+  `@system-service`; the seat supervisor sets `LimitCORE=0`. Each plugin runner starts through
+  `punktfunk-scripting-apparmor-confined`.
+- **Windows:** the client MSIX declares its firewall rules and signs the five binaries inside it.
+  The installer and portable zip ship the Windows App Runtime bootstrap DLL again, for Windows 10.
+- **macOS:** the client disk image is signed and stapled.
+- **Android:** the identity files stay out of a device-to-device transfer
+  (`data_extraction_rules.xml`).
+- **Update manifest:** CI signs `manifest.json.mldsa65.sig` and `.slhdsa256s.sig` when
+  `UPDATE_MANIFEST_MLDSA65_KEY` or `UPDATE_MANIFEST_SLHDSA256S_KEY` is set (OpenSSL 3.5 or
+  later). A host fetches a signature only for an algorithm it pins, and pins Ed25519 alone.
+- **Release record:** announce attaches `punktfunk-<version>-checks.json`, the result of every
+  check on the release commit.
+- `platforms.json` moves to `packaging/`.
+
+### Knobs
+
+- New: `PUNKTFUNK_SEAT_LIMIT` (row `seat_limit`, 1 to 8, default 6). `PUNKTFUNK_UI_SIGNIN_LOG=0`
+  stops the console's sign-in lines. Mac client: `PUNKTFUNK_DISPLAY_SYNC=0|1` forces present sync.
+- CLI: `punktfunk hosts list --json` names each host's `pq_pin`. `ctl stop-session` returns once
+  the display stops streaming. `punktfunk-seats node-owner` and `mount-share`. The probe's
+  `--display-mm WxH` states a size, `--screens` sends each further screen's area, `--pad-kind`
+  declares the pad.
+- C console header: `punktfunk_console_wants_frame`; `punktfunk_console_drain_cmds` returns NULL
+  when nothing is queued; `PUNKTFUNK_CONSOLE_PUSH_{LAUNCH_REFUSED,DEVICE_CODE,DIAL_END,SEAT_WAKE}`.
+- JNI: `nativeHttpsRequest`, the ML-DSA-87 identity and pin in a connect, a library watch, and
+  `nativeConsolePush` (kind plus JSON) in place of 23 per-kind push calls.
+- Hooks: `on: host.sleeping` with `hold`.
+- Host files: `password-failures.json` under the seat ledger's root; `seat-redirects.json` in the
+  door's config dir. Known hosts gain `pq_pin` and `pq_confirmed`.
+
+## v0.48.0
+
+595 commits since v0.47.0. ALPN `pkf2` stays; driver protocol 11 with floor 9; **C ABI 75**. The
+host runs on macOS. A mode carries its exact rate in millihertz, a client's fingers reach a host
+touchpad, and a relative move can carry a mouse's own counts. A client on the host's own machine
+starts games there with no stream. The native plane serves IPv6 behind a setting. gamescope moves
+to `+pfhdr41`.
+Deep dive: `git log v0.47.0..v0.48.0`
+
+### Versions
+
+| | v0.47.0 | v0.48.0 | Notes |
+|---|---|---|---|
+| Wire protocol | punktfunk/2 | **punktfunk/2** | ALPN unchanged. A mode's exact rate rides its own tag: ClientHello 33, ServerHello 31, Reconfigure and Reconfigured 4, StreamConfig 13; left out for a whole rate. Touchpad frames on the `0xCC/0x06` rich-input datagram; feature bits 45 (host presents a touchpad) and 46 (its tap clicks). Lossless frames in `0xD5` parts under one seq, feature bit 44. `MouseMove.flags` bit 31 marks a mouse's counts, bit 30 a capture time in the low 16 bits. Feedback carries a no-wave level; a host before it answers with a wave. The client asks for ACK_FREQUENCY 2 ms. A host serves IPv6 from a second, v6-only endpoint on the same port. Old peers skip all of it |
+| C ABI | 72 | **75** | 73 `PunktfunkTouchpadFrame`, `PunktfunkTouchpadContact`, `PunktfunkSurfaceTouch`, `punktfunk_connection_send_touchpad{,_pinch}`, `punktfunk_connection_touchpad_surface`, `punktfunk_connection_host_touchpad{,_taps}`, `PUNKTFUNK_TOUCHPAD_*`, `PUNKTFUNK_PINCH_*`; 74 `PunktfunkConnectOpts.refresh_mhz`, `punktfunk_connection_request_mode_exact`, `punktfunk_connection_refresh_mhz`; 75 `PUNKTFUNK_MOUSE_MOVE_COUNTS`, `PUNKTFUNK_MOUSE_MOVE_TIMED` |
+| Rust edition / MSRV | 2024 / 1.85 | **2024 / 1.85** | unchanged |
+| Workspace crate dirs | 47 | **47** | unchanged; macOS backends live in the existing crates |
+| Virtual-display driver protocol | 10 | **11** | floor stays 9. `AddRequest` and `UpdateModesRequest` gain `refresh_mhz`; a driver below 11 runs whole hertz, which the host reads back. Encode control op 11 `SET_WAVE_HEALS`; an older driver keeps its waves. New UMDF2 driver `pf-touchpad`, a Precision Touchpad |
+| Windows virtual-gamepad channel | 3 | **3** | unchanged |
+| Plugin index schema | 1 | **1** | unchanged; a catalog entry may name macOS probes |
+| Host event schema | 1 | **1** | unchanged; a desk launch's events carry plane `local` and no device |
+| `api/openapi.json` | 0.47.0 | **0.48.0** | New: `POST /game/launch` (desk launch: launch grant and a loopback peer), `POST /game/handoff{,/{token}}` (admin lane, one-use token), `GET`/`PUT /steam/entries`, `GET /profiles/pads`, `PUT /profiles/pads/{key}{,/label}`. `SessionPlayerRequest` gains `share`. Nothing removed |
+| gamescope patch level (`+pfhdrN`) | 35 | **41** | 36 WSI surface extent; 37 decimal `-r` and a limiter on the display's cycle; 38 Intel LINEAR capture declared exported; 39 Intel planar height on 16 rows; 40 Intel tiled planar modifiers; 41 HDR P010 at full range |
+| `@punktfunk/host` (SDK) | 0.6.0 | **0.6.0** | unchanged; main's client gains the routes above |
+| `@punktfunk/plugin-kit` | 0.15.0 | **0.15.0** | unchanged; `reachServer(url)` is on main, not yet published. The 0.4 line gained 0.4.13 (Steam.app on macOS) |
+
+### Breaking
+
+- **C ABI 75.** Re-pin and rebuild against the new header.
+- **`punktfunk_core::Mode`** gains `refresh_mhz`. A struct literal names it, `0` for a whole rate,
+  or builds with `Mode::exact`.
+- **Dedicated game sessions** is the default where no `display-settings.json` names a value: a
+  library launch on KDE or GNOME opens in its own gamescope. Seats, Game Mode and a box without
+  gamescope keep their route. Pick **Auto** to keep launches on the desktop.
+- **Linux network plugins** run under `unshare --net` with `pasta`, and reach this computer's
+  loopback only on ports the operator granted (`ports` on the access request, or
+  `plugins grant <plugin> 127.0.0.1:<port>`). The runner refuses a network plugin without
+  `unshare` or `pasta`; packages depend on `passt` and `util-linux`. Ports 47980 to 48010 are
+  never granted. macOS plugins run under `sandbox-exec` with the same policy.
+- **A Windows plugin outside a container** reaches the host over loopback TLS pinned to the host's
+  certificate; only a container keeps the named pipe.
+- **A client on its host's own machine** plays that host's games there and refuses to stream to it.
+  `PUNKTFUNK_ALLOW_SELF_STREAM=1` keeps loopback rigs streaming.
+- **NixOS:** the encode-worker wrapper runs for group `punktfunk`, or `punktfunk-games` with seats.
+  An account gains it at its next login.
+- **ufw:** the `punktfunk-gamestream` profile opens UDP 47998 to 48000. Run
+  `ufw app update punktfunk-gamestream` to narrow an allowed one.
+
+### Packaging
+
+- **macOS host:** `Punktfunk-Host-<ver>.dmg`, `Punktfunk Host.app`, bundle id and LaunchAgent label
+  `io.unom.punktfunk.host`, macOS 15 on Apple silicon. The signed update manifest gains an
+  optional macOS leg (URL and SHA-256); older manifests still parse.
+- **winget:** `unom.PunktfunkClient` beside `unom.PunktfunkHost`.
+- **tvOS:** each release attaches an unsigned `.ipa` for sideloading.
+
+### Knobs
+
+- New: `PUNKTFUNK_MOUSE=0` keeps a Linux host moving the pointer one pixel a count; `=1` uses the
+  uinput mouse where the desktop's check answered no. `PUNKTFUNK_TOUCHPAD=0` turns the touchpad
+  plane off on either end. `PUNKTFUNK_IPV6` (row `ipv6`, off) binds the IPv6 endpoint;
+  `PUNKTFUNK_IPV6_PUBLIC=1` admits public IPv6 peers. macOS: `PUNKTFUNK_HID_INPUT=1` opens the
+  virtual HID mouse and keyboard; `PUNKTFUNK_HOST_UI` names the menu bar library, `off` for none.
+- CLI: `punktfunk-host launch <ID>` starts a title at the desk; `punktfunk launch <host> --game
+  <id> [--exec]`. `punktfunk-host play` is a synced Steam entry's target. `punktfunk-host plugins
+  grant <plugin> 127.0.0.1:<port>` and `revoke`. `ctl console-url` works on macOS, and `--open`
+  opens it there and on Windows. The probe's `--remode` takes a mode step per ask, `--mode` a
+  fraction, `--cursor-watch` reads pointer datagrams without sending input.
+- JNI: `nativeSendMouseCounts`, `nativeHostPresentsTouchpad`, `nativeHostTapsClick`,
+  `nativeTouchpadSurface`, `nativeLogCaps`. Android `debug.punktfunk.au_tail=fill|aud` (a
+  Realtek decoder gets the delimiter by default) and `debug.punktfunk.low_latency_key=rtk-lowdelay`;
+  a Xiaomi TV Box S opens HEVC with no low-latency key unless that property names one.
+- Host files: `desk-pad-labels.json` keeps controller names; `library-seat-shortcuts.json` lists
+  the owner's shortcuts each seat's Steam carries.
+
 ## v0.47.0
 
 1530 commits since v0.46.0. ALPN `pkf2` stays; driver protocol 10 with floor 9; **C ABI 72**. A

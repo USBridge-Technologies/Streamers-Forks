@@ -10,7 +10,7 @@
 //! native plane they are the two certificate fingerprints. A browser presents no certificate, so
 //! `client_fp` has to come from a key it holds and `host_fp` from the certificate hash it pinned
 //! to connect (`design/web-client-implementation-plan.md`, Phase 3). Resolving them here, from a
-//! connection, is what would have forced a second ceremony.
+//! connection, would force a second ceremony.
 //!
 //! A lapsed or re-armed window mints nothing (`consume_window`; tests at the
 //! foot). Protocol: `punktfunk_core::quic::pake`. Access stored via
@@ -70,6 +70,19 @@ where
     }
 }
 
+/// What a pairing's result tells the device beside its outcome.
+#[derive(Clone, Copy)]
+pub(crate) enum Tells<'a> {
+    Nothing,
+    /// The host's ML-DSA-87 fingerprint, to a device that offered a pin:
+    /// [`PairRequest::rollover`]. Pairing holds no pin; the device offers it again, with proof,
+    /// on an access-only dial ([`PairResult::prove`]).
+    Pin(&'a [u8; 32]),
+    /// The host's name, to a device that paired on ML-DSA-87 and saw no certificate that
+    /// names the host.
+    Name(&'a [u8; 32]),
+}
+
 /// Host SPAKE2 (role B). Consumes the armed PIN before the challenge write, so a
 /// client that stalls or resets that write still spends its one online guess.
 /// Both stream writes time out.
@@ -77,7 +90,10 @@ where
 /// `client_fp` and `host_fp` are the SPAKE2 identities: whatever the caller binds this pairing
 /// to. Getting them wrong does not fail loudly — it yields a different key and a MAC mismatch,
 /// which is indistinguishable from a wrong PIN, so the caller owns that decision deliberately.
-// Eight orthogonal inputs, not a struct waiting to happen: the two identities are the whole
+///
+/// `tells` is what the result carries on a carrier where the device's certificate is its
+/// credential ([`Tells`]). A pairing with an ML-DSA-87 certificate is noted on the record.
+// Seven orthogonal inputs, not a struct waiting to happen: the two identities are the whole
 // point of the signature, and grouping them would hide the decision the caller has to make.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pair_ceremony<W, R>(
@@ -85,7 +101,7 @@ pub(crate) async fn pair_ceremony<W, R>(
     mut wire: PairWire<W, R>,
     req: PairRequest,
     client_fp: &[u8; 32],
-    host_fp: &[u8; 32],
+    (host_fp, tells): (&[u8; 32], Tells<'_>),
     np: &NativePairing,
     pin: &str,
 ) -> Result<()>
@@ -103,7 +119,7 @@ where
     tracing::info!(
         name = %name,
         client = %client_fp_hex,
-        "PAIRING REQUEST — verifying against the armed PIN"
+        "pairing request — verifying against the armed PIN"
     );
 
     // `false` = SPAKE2 role B. Identities are the cert we presented and the cert we received.
@@ -133,6 +149,7 @@ where
     let ok = verified
         && match np.add_with_access(&req.name, &hex::encode(client_fp), access) {
             Ok(()) => {
+                np.note_mldsa87(conn, &client_fp_hex);
                 tracing::info!(name = %name, "pairing complete — client trusted");
                 true
             }
@@ -144,13 +161,25 @@ where
     if !verified {
         tracing::warn!(name = %name, "pairing rejected (wrong PIN) — fingerprint not stored");
     }
+    let result = PairResult {
+        ok,
+        rollover: None,
+        name: match tells {
+            Tells::Name(name) if ok => Some(*name),
+            _ => None,
+        },
+        prove: match tells {
+            Tells::Pin(host_pq) if ok && req.rollover.is_some() => Some(*host_pq),
+            _ => None,
+        },
+    };
     // Same flow-control trap as the challenge write.
-    tokio::time::timeout(PAIRING_TIMEOUT, wire.send_result(&PairResult { ok }))
+    tokio::time::timeout(PAIRING_TIMEOUT, wire.send_result(&result))
         .await
         .map_err(|_| anyhow!("pairing timed out sending the result"))??;
     wire.shutdown().await;
     // 5 s: wait for the client to ACK PairResult before we close. A vanished
-    // peer must not occupy the sequential host.
+    // peer holds this connection no longer than that.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await;
     conn.close(0, b"pairing done");
     anyhow::ensure!(verified, "pairing rejected (wrong PIN)");

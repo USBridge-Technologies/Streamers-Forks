@@ -24,7 +24,7 @@ final class HideForMeTests: XCTestCase {
     }
 
     /// The library's "Hidden for <name>" button exists exactly where the offer does: a host or
-    /// profile without the flag keeps today's toolbar.
+    /// profile without the flag keeps the plain toolbar.
     func testTheHiddenButtonFollowsTheOffer() throws {
         let cases = try XCTUnwrap(SharedVector.load("hide-for-me-vectors.json")["offer"] as? [[String: Any]])
         for c in cases {
@@ -73,11 +73,10 @@ final class HideForMeTests: XCTestCase {
             let shown = try? await HideForMe.fetchHidden(profile: c["profile"] as? String ?? "") {
                 asked.append($0)
                 guard let answer = host[$0] else {
-                    return HTTPResponse(status: 404, headers: [:], body: Data())
+                    return HTTPResponse(status: 404, body: Data())
                 }
                 return HTTPResponse(
-                    status: answer["status"] as? Int ?? 0, headers: [:],
-                    body: try self.json(answer["body"]))
+                    status: answer["status"] as? Int ?? 0, body: try self.json(answer["body"]))
             }
             XCTAssertEqual(asked, c["asked"] as? [String], "\(name): asked")
             XCTAssertEqual(shown?.map(\.id), c["ids"] as? [String], "\(name): ids")
@@ -95,14 +94,14 @@ final class HideForMeTests: XCTestCase {
             "Dota 2 is hidden for Kid")
         XCTAssertEqual(
             HideForMe.Outcome.done.notice(hidden: false, title: "Dota 2", name: "Kid"),
-            "Dota 2 is back for Kid")
+            "Dota 2 is back in Kid's library")
         XCTAssertEqual(
             HideForMe.Outcome.failed("no answer").notice(hidden: false, title: "Dota 2", name: "Kid"),
             "Couldn't show Dota 2 — no answer")
     }
 
     /// A row with no `person` is an old host's: it reads false and crosses the console bridge
-    /// without the key, as before. One that says so carries it across.
+    /// without the key. One that says so carries it across.
     func testAnOldHostsRowCrossesTheBridgeUnchanged() throws {
         let old = #"{"id": "a1", "display_name": "Kid", "owner": false, "unlock": "none"}"#
         let row = try JSONDecoder().decode(ListedProfile.self, from: Data(old.utf8))
@@ -123,7 +122,7 @@ final class HideForMeTests: XCTestCase {
     }
 
     /// The entry follows Favorite, only where a profile is named, never on the desktop tile; with
-    /// none the menu is today's.
+    /// none the menu has no hide entry.
     func testTheTitleMenuOffersHideOnlyWhereTheHostSaysSo() {
         func acts(_ id: String, _ hides: String?) -> [LibraryShelf.Act] {
             LibraryShelf.acts(

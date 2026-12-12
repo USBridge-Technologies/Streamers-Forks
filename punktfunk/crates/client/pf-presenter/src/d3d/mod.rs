@@ -433,7 +433,7 @@ impl Presenter {
     }
 
     /// Let go of the stream's picture: the planes go, the held slice goes back to the
-    /// decoder with the pool's views, and a `Redraw` clears to black.
+    /// decoder, the cached pool views are cleared, and a `Redraw` clears to black.
     pub(crate) fn drop_video(&mut self) {
         self.planes = None;
         self.shown = None;
@@ -702,6 +702,7 @@ fn decode_facts(device: &ID3D11Device5, desc: &DXGI_ADAPTER_DESC1) -> VulkanDeco
         f_synchronization2: false,
         f_shader_int16: false,
         f_storage_buffer8: false,
+        f_storage_buffer16: false,
         f_subgroup_size_control: false,
         f_compute_full_subgroups: false,
         f_shader_float16: false,

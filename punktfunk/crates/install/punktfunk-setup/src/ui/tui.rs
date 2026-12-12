@@ -43,7 +43,7 @@ const FORBIDDEN: &str = "\"'\\`$";
 pub struct Tui<'a> {
     term: RefCell<&'a mut dyn Terminal>,
     caps: Caps,
-    /// 0 in tests and under `--demo --fast`, so nothing waits on wall-clock time.
+    /// Delay between intro frames; 0 in tests, so nothing waits on wall-clock time.
     frame_ms: u64,
     /// `Some` while the run is collapsed to one live line; `None` under `-v`.
     progress: RefCell<Option<Progress>>,
@@ -429,7 +429,7 @@ impl<'a> Tui<'a> {
     }
 
     /// Where the console listens. Asked, not derived: the answer decides who on the network can
-    /// reach the pairing screen, and until now nobody was ever told it was every device.
+    /// reach the pairing screen.
     ///
     /// `None` on Esc leaves `current` standing, so backing out of a re-run never moves a console
     /// someone already placed. "Any address" is deliberately not an option: a console on the open
@@ -468,6 +468,19 @@ impl<'a> Tui<'a> {
                 )
             }
         }
+    }
+
+    /// Whether an uninstall also deletes the data. The cursor starts on keeping it, and Esc
+    /// keeps it too.
+    pub fn delete_data(&self) -> bool {
+        let prompt = format!(
+            "{}\n{} {}",
+            t::setup_delete_data_prompt(),
+            t::setup_delete_data_prompt_body(),
+            t::setup_delete_data_accounts()
+        );
+        let options = [t::setup_delete_data_keep(), t::wizard_delete_data()];
+        self.choose(&prompt, &options, 0) == Some(1)
     }
 
     /// Inline text entry for the console password. `None` on Esc — the caller reads that as
@@ -571,7 +584,7 @@ impl<'a> Tui<'a> {
                 }
                 Key::Down | Key::Char('j') => cursor = (cursor + 1) % options.len(),
                 Key::Enter | Key::Space => {
-                    // No collapsed transcript line: the row below already holds the answer.
+                    // The prompt is cleared, not collapsed to an answer line.
                     self.term.borrow_mut().clear_last_lines(drawn);
                     return Some(cursor);
                 }

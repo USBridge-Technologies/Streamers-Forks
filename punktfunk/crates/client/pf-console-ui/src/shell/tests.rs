@@ -30,15 +30,16 @@ use punktfunk_core::config::GamepadPref;
 /// The `#[ignore]` screenshot harnesses and their art.
 mod shots;
 
+mod dial_end;
 mod launch_hold;
+mod legend;
 mod profile_gate;
 mod pseudo;
+mod takeover;
 mod unlock_gate;
 
-/// Pins `motion_spring` (vectors v2). v1 `motion` still exists for other clients; this
-/// transition is a spring, not that ease-out, so sampling v1 would pass a curve we do not run.
-///
-/// The redesign's motion table vs `motion_springs` in `console-vectors.json`.
+/// The redesign's motion table against `motion_springs` in `console-vectors.json`: each
+/// spring's response and damping, and the press, tab-slide and entrance numbers.
 #[test]
 fn the_motion_table_matches_the_shared_vectors() {
     use crate::anim::springs;
@@ -115,8 +116,8 @@ fn tabs_match_the_shared_vectors() {
     assert_eq!(have, want);
 }
 
-/// Shared throwaway config dir. Settings SAVE on adjust; a second `OnceLock` here
-/// would pick a second directory and the other test's loads would miss its writes.
+/// Shared throwaway config dir. One `OnceLock` for the binary: a second copy races the env
+/// write.
 use crate::screens::settings::tests::fake_home;
 
 fn hosts() -> Vec<HostRow> {
@@ -312,8 +313,8 @@ fn back_climbs_from_settings_rows_to_the_exit_question() {
 
     let apple = |tv| {
         let mut opts = test_options();
-        opts.platform = Platform::Apple;
-        opts.tv = tv;
+        opts.device.platform = Platform::Apple;
+        opts.device.tv = tv;
         let (console, library) = (ConsoleShared::default(), LibraryShared::default());
         let home = vec![Screen::Home(HomeScreen::new())];
         let mut s = Shell::new(console, library, ConsoleBus::default(), opts, home).unwrap();
@@ -465,7 +466,7 @@ fn connect_flow_raises_launch_and_cancel() {
         s.connect.card().is_none(),
         "cancel drops the takeover itself"
     );
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     assert!(s.connect.card().is_none());
 }
 
@@ -523,17 +524,7 @@ fn down_from_a_card_lands_on_its_games_and_launches_there() {
             id: "steam:570".into(),
             title: "Dota 2".into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }],
     );
     frame(&mut s);
@@ -565,17 +556,7 @@ fn a_fetch_clears_the_previous_hosts_list() {
             id: "steam:570".into(),
             title: "Dota 2".into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }],
     );
     s.sync();
@@ -643,7 +624,11 @@ fn a_pairing_result_stays_with_its_own_host() {
     let (a, b) = (rows[0].clone(), rows[1].clone());
     let (mut s, console, _library) = shell(vec![
         Screen::Home(HomeScreen::new()),
-        Screen::Pair(crate::screens::pair::PairScreen::new(&b, "deck")),
+        Screen::Pair(crate::screens::pair::PairScreen::new(
+            &b,
+            "deck",
+            crate::screens::pair::Offer::Any,
+        )),
     ]);
     let paired = |req, key: &str| PairStatus {
         req,
@@ -712,17 +697,7 @@ fn a_pinned_cards_library_launches_with_its_preset() {
             id: "steam:570".into(),
             title: "Dota 2".into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }],
     );
     // Down past the Desktops band, which arrives focused and launches nothing.
@@ -754,17 +729,7 @@ fn a_primary_tiles_library_leaves_the_preset_to_the_binding() {
             id: "steam:570".into(),
             title: "Dota 2".into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }],
     );
     s.handle_menu(MenuEvent::Confirm);
@@ -787,7 +752,7 @@ fn wake_gates_input_in_the_same_press() {
         .expect("Waking card raised in the SAME call as the A press");
     assert_eq!(w.name, "Office Tower");
     assert!(!w.online);
-    // Gate the next input. `sync` (first in handle_menu) must not clear the
+    // Gate the next input. `sync` (first in `menu_event`) must not clear the
     // placeholder before the service thread reports a real status.
     assert!(s.handle_menu(MenuEvent::Move(MenuDir::Right)).is_none());
     assert!(
@@ -797,6 +762,29 @@ fn wake_gates_input_in_the_same_press() {
     s.handle_menu(MenuEvent::Back);
     assert!(s.wake.is_none());
     assert!(s.handle_menu(MenuEvent::Move(MenuDir::Left)).is_some());
+}
+
+/// With Auto-wake off, OK on a sleeping host dials at once: no wake card is raised and the
+/// service is asked for no wake.
+#[test]
+fn ok_on_a_sleeping_host_dials_with_auto_wake_off() {
+    let (mut s, console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
+    let mut rows = hosts();
+    rows[1].auto_wake_off = true;
+    console.set_hosts(rows);
+    s.sync();
+    s.handle_menu(MenuEvent::Move(MenuDir::Right));
+    s.handle_menu(MenuEvent::Confirm);
+    assert!(s.wake.is_none(), "no wake card");
+    assert!(matches!(
+        s.take_action(),
+        Some(OverlayAction::Launch { launch: None, .. })
+    ));
+    let asked = s.bus.drain();
+    assert!(
+        !asked.iter().any(|c| matches!(c, ConsoleCmd::Wake { .. })),
+        "no wake asked of the service"
+    );
 }
 
 /// A on the wake card's Try Again acts on the card: the tab hidden under it does not dip.
@@ -939,11 +927,32 @@ fn y_opens_a_menu_on_every_host_card_and_none_on_the_action_tiles() {
     );
 }
 
+/// Presses `ev` until `reached` holds, and panics naming `target` when it never does.
+/// 64 presses cross the longest list a test walks: General's rows in Settings.
+fn press_until(
+    s: &mut Shell,
+    ev: MenuEvent,
+    target: &str,
+    mut reached: impl FnMut(&mut Shell) -> bool,
+) {
+    for _ in 0..64 {
+        if reached(s) {
+            return;
+        }
+        s.handle_menu(ev);
+    }
+    assert!(reached(s), "{ev:?} never reached {target}");
+}
+
 /// The next Settings section the remote's way: up onto the section strip, right, down.
 fn next_section(s: &mut Shell) {
-    while !matches!(s.stack.last(), Some(Screen::Settings(st)) if st.strip_focus_for_test()) {
-        s.handle_menu(MenuEvent::Move(MenuDir::Up));
-    }
+    let up = MenuEvent::Move(MenuDir::Up);
+    press_until(
+        s,
+        up,
+        "the Settings section strip",
+        |s| matches!(s.stack.last(), Some(Screen::Settings(st)) if st.strip_focus_for_test()),
+    );
     s.handle_menu(MenuEvent::Move(MenuDir::Right));
     s.handle_menu(MenuEvent::Move(MenuDir::Down));
 }
@@ -1035,6 +1044,7 @@ fn a_recording_shortcut_takes_the_pad_and_saves_its_chord() {
         console.set_pad_test(PadTestState {
             held: held.iter().map(|h| h.to_string()).collect(),
             axes: Vec::new(),
+            ..PadTestState::default()
         });
         frame(&mut s);
     }
@@ -1071,6 +1081,7 @@ fn the_input_test_turns_the_hosts_test_mode_on_and_off() {
         console.set_pad_test(PadTestState {
             held: vec!["B".into()],
             axes: vec![("LX".into(), 0.5)],
+            ..PadTestState::default()
         });
         frame(&mut s);
     }
@@ -1406,7 +1417,7 @@ fn a_long_press_is_secondary_on_the_row_under_the_finger() {
     use pf_client_core::console::{PointerButton, PointerInput};
     let (mut s, _) = rendered_settings();
     let bitrate = match s.stack.last() {
-        Some(Screen::Settings(scr)) => scr.row_rect_for_test(4).expect("Bitrate drew"),
+        Some(Screen::Settings(scr)) => scr.row_rect_for_test(5).expect("Bitrate drew"),
         _ => panic!("settings is not on top"),
     };
     let (x, y) = (bitrate.center_x(), bitrate.center_y());
@@ -1640,9 +1651,9 @@ fn frame(s: &mut Shell) {
     s.render(surface.canvas(), 480, 300, &fonts, None, None, &pads);
 }
 
-/// The shape of a double-card report: a tab switch into Games, Down onto the Desktops
-/// tile, and the plate a shift off the tile it rests on. Through the shell, with its clock,
-/// its tab slide and a TV's scale, the library tree's plate must sit on that tile.
+/// A tab switch into Games, then Down onto the Desktops tile: the library tree's plate must
+/// sit on that tile, not a shift off it. Through the shell, with its clock, its tab slide
+/// and a TV's scale.
 #[test]
 fn the_plate_sits_on_the_desktops_tile_after_a_tab_switch() {
     let fonts = crate::theme::build_fonts().unwrap();
@@ -1684,16 +1695,8 @@ fn mixed_library(library: &LibraryShared) {
             title: title.into(),
             store: store.into(),
             launcher,
-            icon: String::new(),
             platform: platform.map(str::to_string),
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }
     };
     library.set_games(
@@ -2155,6 +2158,103 @@ fn glyphs_draw_through_the_one_weight() {
     );
 }
 
+/// Every layer takes `theme::layer_flags`. A 10-bit surface has two bits of alpha, and a
+/// layer that inherits that colour type fades in four steps.
+#[test]
+fn layers_take_the_themes_flags() {
+    let per_file = |needle: &str| {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for hit in source_offenders(&[needle], &[]) {
+            let name = hit.split(':').next().unwrap_or_default().to_string();
+            *counts.entry(name).or_default() += 1;
+        }
+        counts
+    };
+    let raw = per_file(concat!(".save_", "layer("));
+    let flagged = per_file(concat!("layer_", "flags("));
+    let bare: Vec<_> = raw
+        .iter()
+        .filter(|(file, n)| flagged.get(*file).copied().unwrap_or(0) < **n)
+        .map(|(file, n)| format!("{file}: {n} layers"))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "these open a layer without `theme::layer_flags` — use `theme::save_layer_alpha`, \
+         or pass the flags:\n  {}",
+        bare.join("\n  ")
+    );
+    let alpha = source_offenders(&[concat!("canvas.save_", "layer_alpha")], &[]);
+    assert!(
+        alpha.is_empty(),
+        "Skia's own alpha layer takes no flags — use `theme::save_layer_alpha`:\n  {}",
+        alpha.join("\n  ")
+    );
+}
+
+/// No text is tracked: the console sets every label at the face's own spacing.
+#[test]
+fn no_text_is_letter_spaced() {
+    let needles = [concat!("letter_", "spacing")];
+    let offenders = source_offenders(&needles, &[]);
+    assert!(
+        offenders.is_empty(),
+        "these space their letters — the console tracks no text:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+/// `theme.rs` builds the one font collection, so every label is set in the same faces.
+#[test]
+fn fonts_are_built_by_the_theme() {
+    let needles = [
+        concat!("Font", "Mgr::"),
+        concat!("Font", "Collection::"),
+        concat!("Typeface", "FontProvider::"),
+    ];
+    let offenders = source_offenders(&needles, &["theme.rs"]);
+    assert!(
+        offenders.is_empty(),
+        "these build fonts of their own — take `theme::Fonts`:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+/// What a platform offers is one `PlatformFacts` literal in `platform.rs`, so a new platform
+/// weighs every answer there. Elsewhere no code matches on a `Platform`: a pattern of one, an
+/// arm or a `matches!`. A row's list in `RowId::facts` names platforms as data, and tests walk
+/// them freely.
+#[test]
+fn platforms_are_matched_only_in_their_table() {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    // A `Platform::` path that is an alternative, an arm or a guarded arm, or any in a
+    // `matches!` line. `RingPlatform::` is another enum; `||` is not a pattern.
+    let matches_one = |hit: &String| {
+        let code = hit.split_once(": ").map_or("", |(_, code)| code);
+        let code = code.replace("crate::platform::Platform::", "Platform::");
+        code.match_indices("Platform::").any(|(i, path)| {
+            let before = code[..i].trim_end();
+            let after = code[i + path.len()..]
+                .trim_start_matches(ident)
+                .trim_start();
+            !code[..i].ends_with(ident)
+                && (code.contains("matches!(")
+                    || (before.ends_with('|') && !before.ends_with("||"))
+                    || (after.starts_with('|') && !after.starts_with("||"))
+                    || after.starts_with("=>")
+                    || after.starts_with("if "))
+        })
+    };
+    let offenders: Vec<String> = source_offenders(&["Platform::"], &["platform.rs", "tests.rs"])
+        .into_iter()
+        .filter(matches_one)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these decide by a platform — give `PlatformFacts` the field and read it:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
 /// The console writes the GLOBAL bitrate and has no preset editor, so a measurement is only
 /// applicable when the tested host actually resolves bitrate from that layer. A preset that
 /// PINS one makes the answer read-only; a preset that inherits does not.
@@ -2356,8 +2456,8 @@ fn the_announcement_carries_a_settings_value() {
     assert_eq!(s.focus_announcement().as_deref(), Some("General section"));
 }
 
-/// Silence, not the wrong row: a screen this driver does not describe, and a takeover that
-/// owns the input, both say nothing.
+/// Silence, not the wrong row: a list not drawn yet, and a takeover that owns the input, both
+/// say nothing. Drawn, Add host names its focused field and the value in it.
 #[test]
 fn the_announcement_stays_quiet_where_it_cannot_name_the_focus() {
     let (mut s, _console, _library) = shell(vec![Screen::AddHost(
@@ -2365,6 +2465,12 @@ fn the_announcement_stays_quiet_where_it_cannot_name_the_focus() {
     )]);
     s.sync();
     assert!(s.focus_announcement().is_none());
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    let name = pf_l10n::client::hosts_field_name();
+    let empty = pf_l10n::client::hosts_field_name_placeholder();
+    assert_eq!(s.focus_announcement(), Some(format!("{name}, {empty}")));
 
     let (mut s, _console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
     s.sync();
@@ -2374,6 +2480,183 @@ fn the_announcement_stays_quiet_where_it_cannot_name_the_focus() {
         s.focus_announcement().is_none(),
         "a takeover owns the input"
     );
+}
+
+/// A `Screen` variant's name. No arm is a wildcard, so a new variant fails to build until
+/// [`every_screen_speaks_its_focus`] lists it.
+fn variant(s: &Screen) -> &'static str {
+    match s {
+        Screen::Home(_) => "Home",
+        Screen::Library(_) => "Library",
+        Screen::Settings(_) => "Settings",
+        Screen::AddHost(_) => "AddHost",
+        Screen::Pair(_) => "Pair",
+        Screen::PinHosts(_) => "PinHosts",
+        Screen::BindPreset(_) => "BindPreset",
+        Screen::Players(_) => "Players",
+        Screen::RingEditor(_) => "RingEditor",
+        Screen::KeyComboEditor(_) => "KeyComboEditor",
+        Screen::CardMenu(_) => "CardMenu",
+        Screen::Customize(_) => "Customize",
+        Screen::Palette(_) => "Palette",
+        Screen::Grants(_) => "Grants",
+        Screen::PadMenu(_) => "PadMenu",
+        Screen::Prompt(_) => "Prompt",
+        Screen::Shortcuts(_) => "Shortcuts",
+        Screen::ShortcutRow(_) => "ShortcutRow",
+        Screen::Licenses(_) => "Licenses",
+        Screen::Search(_) => "Search",
+        Screen::PresetMenu(_) => "PresetMenu",
+        Screen::PresetStarter(_) => "PresetStarter",
+        Screen::PresetName(_) => "PresetName",
+        Screen::PresetEdit(_) => "PresetEdit",
+        Screen::InputTest(_) => "InputTest",
+        Screen::Profiles(_) => "Profiles",
+        Screen::Unlock(_) => "Unlock",
+    }
+}
+
+/// Every screen, drawn once, speaks what it has focused to a screen reader, unless it is one
+/// of the few with no row or card to name.
+#[test]
+fn every_screen_speaks_its_focus() {
+    use crate::screens as sc;
+    let quiet = [
+        (
+            "InputTest",
+            "a live drawing of the pad in hand, with nothing to step through",
+        ),
+        (
+            "Licenses",
+            "one page of text that scrolls, with nothing to step through",
+        ),
+    ];
+    let host = hosts()[0].clone();
+    let mut settings = pf_client_core::trust::Settings::default();
+    let library = LibraryShared::default();
+    let ctx = sc::Ctx::test(&mut settings, &library);
+    let mut fx = sc::Outbox::default();
+    let pad = PadInfo {
+        name: "Xbox Wireless Controller".into(),
+        key: "045e:0b13:xbox".into(),
+        pref: GamepadPref::XboxOne,
+        steam_virtual: false,
+        battery: None,
+        detail: String::new(),
+        forwarded: true,
+        rumble: true,
+        audio: false,
+    };
+    let game = crate::library::LibraryGame {
+        id: "steam:570".into(),
+        title: "Dota 2".into(),
+        store: "steam".into(),
+        ..Default::default()
+    };
+    let prompt = crate::Prompt {
+        id: "q".into(),
+        title: "Delete preset".into(),
+        message: "This cannot be undone.".into(),
+        choices: vec!["Remove it".into(), "Keep".into()],
+    };
+    let unlock = sc::ConnectIntent::to_host(&host, None);
+    let screens = vec![
+        Screen::Home(HomeScreen::new()),
+        Screen::Library(LibraryScreen::new(&host)),
+        Screen::Settings(sc::settings::SettingsScreen::new(ctx.store)),
+        Screen::AddHost(sc::add_host::AddHostScreen::new()),
+        Screen::Pair(sc::pair::PairScreen::new(
+            &hosts()[2],
+            "deck",
+            sc::pair::Offer::Any,
+        )),
+        Screen::PinHosts(sc::pin_hosts::PinHostsScreen::new(
+            "p1".into(),
+            "Couch".into(),
+        )),
+        Screen::BindPreset(sc::bind_preset::BindPresetScreen::new(
+            host.key.clone(),
+            host.name.clone(),
+            vec![crate::store::PresetEntry::named("p1", "Couch")],
+        )),
+        Screen::Players(sc::players::PlayersScreen::new()),
+        Screen::RingEditor(Box::new(sc::ring_editor::RingEditorScreen::new(
+            &ctx,
+            Default::default(),
+        ))),
+        Screen::KeyComboEditor(sc::key_combo_editor::KeyComboEditorScreen::new(
+            &ctx,
+            None,
+            Default::default(),
+        )),
+        Screen::CardMenu(sc::card_menu::CardMenu::connect_with(&host)),
+        Screen::Customize(sc::library::CustomizeScreen::new()),
+        Screen::Palette(sc::palette::PaletteScreen::new("violet")),
+        Screen::Grants(sc::grants::GrantsScreen::new()),
+        Screen::PadMenu(sc::pad_menu::PadMenuScreen::new(&pad, true, true, true)),
+        Screen::Prompt(sc::prompt::PromptScreen::new(prompt)),
+        Screen::Shortcuts(sc::shortcuts::ShortcutsScreen::new(
+            &ctx,
+            Default::default(),
+        )),
+        Screen::ShortcutRow(Box::new(sc::shortcuts::ShortcutRowScreen::edit(
+            &ctx,
+            Default::default(),
+            sc::shortcuts::client(ctx.device.platform),
+            0,
+        ))),
+        Screen::Licenses(sc::licenses::LicensesScreen::new(&mut fx)),
+        Screen::Search(sc::search::SearchScreen::new(&host, &Default::default())),
+        Screen::PresetMenu(sc::preset::PresetMenu::new("p1".into(), "Couch".into())),
+        Screen::PresetStarter(sc::preset::PresetStarter::new()),
+        Screen::PresetName(sc::preset::PresetName::new()),
+        Screen::PresetEdit(sc::preset::PresetEdit::new(
+            "p1".into(),
+            "Couch".into(),
+            Default::default(),
+        )),
+        Screen::InputTest(sc::input_test::InputTestScreen::new()),
+        Screen::Profiles(sc::profiles::ProfilesScreen::games(
+            &host,
+            &hosts(),
+            &sc::profiles::NO_PROFILES,
+        )),
+        Screen::Unlock(sc::unlock::UnlockScreen::new(
+            unlock,
+            ("Ben".into(), host.name.clone()),
+            false,
+            None,
+        )),
+    ];
+    let names: std::collections::BTreeSet<_> = screens.iter().map(variant).collect();
+    assert_eq!(names.len(), 27, "one of each variant");
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    for screen in screens {
+        let name = variant(&screen);
+        let (mut s, _console, shelf) = shell(vec![Screen::Home(HomeScreen::new()), screen]);
+        shelf.set_games(&shelf.req(), vec![game.clone()]);
+        s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+        // A screen that opens on something other than its list is walked onto the list: the
+        // ring editor's ring, Down to six o'clock and on down; a keyboard tray, put away.
+        let down = MenuEvent::Move(MenuDir::Down);
+        let onto_list: &[MenuEvent] = match name {
+            "RingEditor" => &[down, down],
+            "Search" | "PresetName" => &[MenuEvent::Back],
+            _ => &[],
+        };
+        if !onto_list.is_empty() {
+            for ev in onto_list {
+                s.handle_menu(*ev);
+            }
+            s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+        }
+        let said = s.focus_announcement();
+        match quiet.iter().find(|(q, _)| *q == name) {
+            Some((_, why)) => assert_eq!(said, None, "{name}: {why}"),
+            None => assert!(said.is_some_and(|t| !t.is_empty()), "{name} says nothing"),
+        }
+    }
 }
 
 /// Mean red of each column over the top `rows`, where the takeover draws its field and
@@ -2396,10 +2679,9 @@ fn column_means(surface: &mut skia_safe::Surface, w: i32, h: i32, rows: i32) -> 
         .collect()
 }
 
-/// The takeover's backdrop covers the surface, not the safe rect. It used to paint at the
-/// inset size under the layout translate, so the cutout strip kept the frame's first aurora
-/// with no vignette over it and seamed down the inset edge — barely visible in a capture,
-/// obvious on the glass.
+/// The takeover's backdrop covers the surface, not the safe rect. Painted at the inset size
+/// under the layout translate, the cutout strip would keep the frame's first aurora with no
+/// vignette over it and seam down the inset edge.
 #[test]
 fn the_takeover_field_reaches_past_a_side_cutout() {
     let (mut s, _console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
@@ -2494,17 +2776,7 @@ fn dump_phone_home() {
             ][i]
                 .into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         })
         .collect();
     library.set_games(&library.req(), games);
@@ -2810,17 +3082,8 @@ fn a_toast_clears_the_focused_titles_band() {
         id: "steam:570".into(),
         title: "Dota 2".into(),
         store: "steam".into(),
-        launcher: false,
-        icon: String::new(),
         platform: Some("PC".into()),
-        developer: None,
-        year: None,
-        genres: Vec::new(),
-        stats: None,
-        running: false,
-        endable: false,
-        install: None,
-        overrides: None,
+        ..Default::default()
     };
     library.set_games(&library.req(), vec![game]);
     s.show_toast("Dota 2 is hidden for Kid".into());

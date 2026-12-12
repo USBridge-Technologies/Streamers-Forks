@@ -21,7 +21,6 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # --- options ---------------------------------------------------------------
-BOX_IMAGE="${PUNKTFUNK_BOX_IMAGE:-docker.io/library/debian:trixie}"
 MGMT_PORT="${PUNKTFUNK_MGMT_PORT:-}" # empty keeps host.env's port
 WEB_PORT="${PUNKTFUNK_WEB_PORT:-47992}"
 # Where the console listens. Your network by default, since a Deck in Game Mode has no browser;
@@ -81,37 +80,8 @@ if [ "$SUDO_OK" != 1 ]; then
 fi
 
 # --- 1. build container + toolchain ---------------------------------------
-log "Build container '$BOX' ($BOX_IMAGE)"
-if distrobox list 2>/dev/null | awk -F'|' '{gsub(/ /,"",$2); print $2}' | grep -qx "$BOX"; then
-    ok "container '$BOX' exists"
-else
-    log "creating '$BOX' (first time — pulls the image)…"
-    distrobox create --yes --name "$BOX" --image "$BOX_IMAGE" --home "$HOME"
-    ok "created '$BOX'"
-fi
-bash "$SRC/scripts/steamdeck/heal-box.sh" "$BOX"
-
-log "Provisioning build dependencies in '$BOX' (idempotent; apt + rustup + bun)"
-# One non-interactive provisioning pass. APT deps mirror the Linux host build (PipeWire/DRM/EGL/
-# VAAPI dev libs). rustup + bun are per-user under the shared $HOME.
-distrobox enter "$BOX" -- bash -lc '
-set -e
-export DEBIAN_FRONTEND=noninteractive
-sudo apt-get update -qq
-sudo apt-get install -y -qq --no-install-recommends \
-    build-essential pkg-config clang cmake curl git ca-certificates \
-    libpipewire-0.3-dev libspa-0.2-dev \
-    libgbm-dev libegl-dev libgl-dev libdrm-dev libva-dev \
-    libxkbcommon-dev libudev-dev libssl-dev libopus-dev libsdl2-dev \
-    nodejs >/dev/null
-command -v rustc >/dev/null 2>&1 || command -v ~/.cargo/bin/rustc >/dev/null 2>&1 || \
-    curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path >/dev/null
-# bun builds AND runs the web console now (the Nitro `bun` preset + our Bun.serve TLS entry —
-# bun-native output, so the old srvx mis-resolution that forced node no longer applies).
-command -v bun >/dev/null 2>&1 || command -v ~/.bun/bin/bun >/dev/null 2>&1 || \
-    curl -fsSL https://bun.sh/install | bash >/dev/null
-'
-ok "build deps ready"
+ensure_box
+provision_box
 
 # --- 2. build host (+ web) -------------------------------------------------
 log "Building punktfunk-host (release) — first build is slow (~15 min)"
@@ -143,7 +113,7 @@ MISSING="$({ ldd "$BIN" 2>/dev/null || true; } | awk '/not found/ {print $1}' | 
      report it with 'cat /etc/os-release': https://punktfunk.unom.io/community#bugs"
 ok "host binary: $BIN"
 # Not fatal if it is missing — an absent worker just means the in-process encoder at default GPU
-# priority, which is what every 0.26.x Deck already runs.
+# priority.
 if [ -x "$WORKER" ]; then
     ok "encode worker: $WORKER"
 else
@@ -201,9 +171,9 @@ PUNKTFUNK_SRC="$SRC" PUNKTFUNK_BOX="$BOX" bash "$SRC/scripts/steamdeck/install-t
 log "Configuration ($CONFIG)"
 mkdir -p "$CONFIG"
 # Owner-only: this directory holds web.env (console password + session secret), the mgmt token and
-# the host key. A plain `mkdir -p` leaves it 0755 at the Deck's default umask, so the secrets below
-# sat in a world-TRAVERSABLE directory (2026-08-05 review L-19). Matches what the host itself does
-# via `pf_paths::create_private_dir`, and is idempotent on an existing dir.
+# the host key. A plain `mkdir -p` leaves it 0755 at the Deck's default umask, a world-TRAVERSABLE
+# directory. Matches what the host itself does via `pf_paths::create_private_dir`, and is
+# idempotent on an existing dir.
 chmod 700 "$CONFIG" 2>/dev/null || true
 if [ ! -f "$CONFIG/host.env" ]; then
     cat > "$CONFIG/host.env" <<'EOF'
@@ -267,7 +237,7 @@ if [ "$WITH_WEB" = 1 ] && [ ! -f "$CONFIG/web.env" ]; then
     WEB_SECRET="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 32 || true)"
     # `umask 077` around the redirect, not `chmod 600` after it: the heredoc CREATES the file at
     # the ambient umask (0022 on a Deck ⇒ world-readable), so the console password and session
-    # secret existed group/world-readable for the window between the redirect and the chmod.
+    # secret would be group/world-readable between the redirect and the chmod.
     # Setting the mask first means the file is never readable at all. The chmod stays as the
     # idempotent belt for a pre-existing file. The console swaps the clear password for a salted
     # hash in this same file on the first sign-in, keeping PUNKTFUNK_UI_SECRET beside it.
@@ -283,11 +253,10 @@ EOF
     ok "wrote web.env (login password — read it before your first sign-in)"
     ok "console bind: $WEB_BIND"
 elif [ "$WITH_WEB" = 1 ] && [ -f "$CONFIG/web.env" ]; then
-    # THE belt the comment above promises. It used to live inside the create-only branch, so it
-    # only ever ran on files that had just been written 0600 anyway — every install that predates
-    # the L-19 fix still has its console password and session secret on disk at the Deck's ambient
-    # umask (0644, world-readable). Tighten it here, and say so out loud: a chmod does not un-leak
-    # a secret that was already readable by every local account, so the password needs rotating.
+    # The chmod belt for an existing web.env: an install from before the umask above may still
+    # have its console password and session secret at the Deck's ambient umask (0644,
+    # world-readable). Tighten it here, and say so out loud: a chmod does not un-leak a secret
+    # that was already readable by every local account, so the password needs rotating.
     if find "$CONFIG/web.env" -maxdepth 0 -perm /0077 2>/dev/null | grep -q .; then
         chmod 600 "$CONFIG/web.env"
         warn "web.env was group/world-readable — an older install wrote it at the default umask."
@@ -381,12 +350,13 @@ EOF
     ok "punktfunk-web.service (port $WEB_PORT)"
 fi
 
-# The runner's user unit (OPT-IN, matching the .deb: installed but NOT enabled — the runner is
-# inert until you add scripts/plugins). ExecStart is rewritten from the packaged /usr wrapper to
-# the user-scoped one section 2b installed.
+# The runner's user unit. Like the packages it is turned on at the first install only (below), so
+# a player who turned it off keeps it off. ExecStart is rewritten from the packaged /usr wrapper
+# to the user-scoped one section 2b installed.
+[ -e "$UNITS/punktfunk-scripting.service" ] && RUNNER_FRESH=0 || RUNNER_FRESH=1
 sed 's|^ExecStart=.*|ExecStart=%h/.local/bin/punktfunk-scripting|' \
     "$SRC/scripts/punktfunk-scripting.service" > "$UNITS/punktfunk-scripting.service"
-ok "punktfunk-scripting.service (opt-in: systemctl --user enable --now punktfunk-scripting)"
+ok "punktfunk-scripting.service (started on a first install; a re-run leaves it as it is)"
 
 # Post-OS-update self-heal: SteamOS A/B updates can bump library sonames the host binary links
 # (PipeWire, libva, …) — this oneshot probes the binary with ldd before punktfunk-host starts
@@ -424,11 +394,18 @@ if [ "$WITH_WEB" = 1 ]; then
     systemctl --user restart punktfunk-web.service
     ok "punktfunk-web started"
 fi
-# A re-run rebuilds the runner (§2b); try-restart leaves an opted-out runner off.
-systemctl --user try-restart punktfunk-scripting.service 2>/dev/null || true
+# After the daemon-reload, so the unit written above is the one enabled. A re-run rebuilds the
+# runner (§2b); try-restart leaves a runner the player turned off, off.
+if [ "$RUNNER_FRESH" = 1 ]; then
+    systemctl --user enable --now punktfunk-scripting.service 2>/dev/null \
+        && ok "punktfunk-scripting started" \
+        || warn "couldn't start the plugin runner — systemctl --user enable --now punktfunk-scripting"
+else
+    systemctl --user try-restart punktfunk-scripting.service 2>/dev/null || true
+fi
 
 # --- 6. summary ------------------------------------------------------------
-IP="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)"
+IP="$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)"
 echo
 log "Done — punktfunk host is running on this Steam Deck"
 echo "  • Host status:   systemctl --user status punktfunk-host"

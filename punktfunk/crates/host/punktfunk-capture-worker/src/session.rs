@@ -46,7 +46,7 @@ pub struct EncodeThread {
 
 impl EncodeThread {
     /// How long a stop waits. A healthy thread is between two backend calls within one frame;
-    /// 250 ms is ten of them at 60 Hz.
+    /// 250 ms is 15 frames at 60 Hz.
     const STOP_BOUND: Duration = Duration::from_millis(250);
 
     /// Start the thread. `None` when the OS refused a thread or an event.
@@ -97,7 +97,12 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
     let fail = |status, f| {
         let _ = ctx.opened.send(fail_reply(status, f));
     };
-    let opened = open_listed(&session.request, &source.adapter, &source.device, &knob);
+    let opened = open_listed(
+        &session.open_request(),
+        &source.adapter,
+        &source.device,
+        &knob,
+    );
     let (mut enc, spec, reply) = match opened {
         Ok(x) => x,
         Err(reply) => {
@@ -149,13 +154,14 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
         source.detach(&pool);
         return;
     }
+    let panel_hz = if source.refresh_hz == 0 {
+        spec.fps
+    } else {
+        source.refresh_hz
+    };
     let rates = Rates {
-        fps: spec.fps,
-        panel_hz: if source.refresh_hz == 0 {
-            spec.fps
-        } else {
-            source.refresh_hz
-        },
+        fps_mhz: spec.fps.saturating_mul(1000),
+        panel_mhz: panel_hz.saturating_mul(1000),
     };
     // This thread is never detached: a stop that fails ends the process.
     let live = AtomicBool::new(true);

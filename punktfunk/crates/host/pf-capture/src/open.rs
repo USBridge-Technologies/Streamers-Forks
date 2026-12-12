@@ -12,10 +12,81 @@ use crate::{CursorChannelSender, CursorForwardSender, EncodeCtlSender, SetEncode
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 
+/// What [`open_display`] captures and how. Named fields, as [`VirtualOutputOpts`].
+#[cfg(target_os = "macos")]
+pub struct DisplayCaptureOpts {
+    /// The `CGDirectDisplayID` to capture.
+    pub display_id: u32,
+    /// The size frames arrive at. The display's own pixel size captures it unscaled; any
+    /// other size scales the whole display into it, with bars where the shape differs.
+    pub width: u32,
+    pub height: u32,
+    /// The wire rate. The capture delivers no faster.
+    pub stream_hz: u32,
+    /// The session's negotiated format: `hdr`, `ten_bit_sdr`, `chroma_444`, `full_range`.
+    pub output: pf_frame::OutputFormat,
+    /// The session forwards the pointer: [`crate::CursorSource`] reports it, and frames leave
+    /// it out while the client draws it.
+    pub metadata_cursor: bool,
+    /// Held for the capture's life: the display's lease.
+    pub keepalive: Box<dyn Send>,
+}
+
+/// ScreenCaptureKit capture of one display. Frames are [`pf_frame::FramePayload::PixelBuffer`].
+#[cfg(target_os = "macos")]
+pub fn open_display(opts: DisplayCaptureOpts) -> anyhow::Result<Box<dyn crate::Capturer>> {
+    crate::macos::open(opts)
+}
+
+/// Whether the system reports the pointer's image now, so a capture can leave the pointer out
+/// of its frames for the client to draw.
+#[cfg(target_os = "macos")]
+pub fn pointer_image_readable() -> bool {
+    crate::macos::pointer_image_readable()
+}
+
+/// Whether this process holds the Screen Recording grant. Never prompts.
+#[cfg(target_os = "macos")]
+pub fn screen_capture_access() -> bool {
+    objc2_core_graphics::CGPreflightScreenCaptureAccess()
+}
+
+/// [`open_display`] without the Screen Recording grant. A grant takes effect only after the host
+/// restarts, so a retry can't help.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct NoScreenRecording;
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for NoScreenRecording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this process has no Screen Recording grant")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::error::Error for NoScreenRecording {}
+
+#[cfg(target_os = "macos")]
+impl NoScreenRecording {
+    /// The sentence the client shows.
+    pub fn user_message(&self) -> &'static str {
+        "The host isn't allowed to record its screen. Its owner can allow it in System Settings \
+         on the host. The web console shows how."
+    }
+}
+
+/// Ask for the Screen Recording grant. The system prompts at most once per process identity;
+/// `true` only when the grant is already in place.
+#[cfg(target_os = "macos")]
+pub fn request_screen_capture_access() -> bool {
+    objc2_core_graphics::CGRequestScreenCaptureAccess()
+}
+
 /// Least zero-copy pool depth asked of a compositor. 2 is what every producer already
 /// serves; the negotiated depth minus the hold reserve is the deferred-requeue budget.
 pub const POOL_MIN: i32 = 2;
-/// KWin ≥ 6.2 offers `Range(3, 2, 4)` as a driver stream, so its default 3 wins any
+/// KWin ≥ 6.0.3 offers `Range(3, 2, 4)` as a driver stream, so its default 3 wins any
 /// intersection that contains it, and a pool of 3 spares one hold while the encoder keeps
 /// two frames in flight. A minimum of 4 is the only ask that moves it.
 pub const KWIN_POOL_MIN: i32 = 4;
@@ -29,25 +100,25 @@ pub const KWIN_POOL_MAX: i32 = 4;
 #[derive(Clone, Default, PartialEq)]
 pub struct ZeroCopyPolicy {
     /// VAAPI (AMD/Intel): hand raw dmabufs through instead of the EGL→CUDA
-    /// import (`encode::linux_zero_copy_is_vaapi`).
+    /// import (`pf_encode` `Resolved::zero_copy_is_vaapi`).
     pub backend_is_vaapi: bool,
     /// GPU-resident frames (everything but software). Phrases the CPU-fallback
-    /// warning (`encode::resolved_backend_is_gpu`).
+    /// warning (`pf_encode` `Resolved::is_gpu`).
     pub backend_is_gpu: bool,
     /// This session encodes PyroWave: the wavelet encoder's Vulkan device
     /// imports raw dmabufs on any vendor, so take raw-dmabuf passthrough.
     /// Per-session, unlike `backend_is_vaapi`.
     pub pyrowave_session: bool,
-    /// Encoder can ingest producer-native NV12 (`pf_encode::linux_native_nv12_ok`:
+    /// Encoder can ingest producer-native NV12 (`pf_encode` `Resolved::native_nv12_ok`:
     /// the AMD/Intel passthrough or NVENC's raw lane). Every other arm takes
     /// packed RGB; PyroWave must never see NV12.
     pub native_nv12_session: bool,
-    /// Encoder can ingest packed 10-bit PQ CUDA (`pf_encode::linux_hdr_cuda_ok`,
+    /// Encoder can ingest packed 10-bit PQ CUDA (`pf_encode` `Resolved::hdr_cuda_ok`,
     /// direct-SDK NVENC only). No other arm reads those 2:10:10:10 words as
     /// anything but garbage, so do not produce them unless this holds.
     pub hdr_cuda_ok: bool,
     /// The NVENC encoder takes held dmabufs and lets its zero-copy worker convert them
-    /// straight into its input slots (`pf_encode::linux_nvenc_raw_dmabuf_ok`). The capture
+    /// straight into its input slots (`pf_encode` `Resolved::nvenc_raw_dmabuf_ok`). The capture
     /// then imports nothing; a producer that cannot be held keeps the import path.
     pub nvenc_raw_dmabuf: bool,
     /// The gamescope producer fixates a tiled modifier (`pf_vdisplay::gamescope_tiled_capture`).
@@ -55,6 +126,10 @@ pub struct ZeroCopyPolicy {
     pub gamescope_tiled: bool,
     /// Per-fourcc modifiers the session's direct encoder import proved. Empty keeps LINEAR.
     pub encoder_modifiers: Vec<(u32, Vec<u64>)>,
+    /// The whole offer for a producer's own NV12/P010, LINEAR (0) included, as the session's
+    /// encoder reads them (`pf_encode` `Resolved::planar_capture_modifiers`). `None` keeps
+    /// LINEAR; an empty list offers no planar format.
+    pub planar_modifiers: Option<Vec<u64>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -79,7 +154,13 @@ pub fn capturer_supports_hdr() -> bool {
 pub fn capturer_supports_hdr() -> bool {
     true
 }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS: ScreenCaptureKit composes 10-bit BT.2100 PQ for a canonical HDR10 display; checked on
+/// macOS 27.0.
+#[cfg(target_os = "macos")]
+pub fn capturer_supports_hdr() -> bool {
+    true
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn capturer_supports_hdr() -> bool {
     false
 }
@@ -103,7 +184,12 @@ pub fn capturer_supports_444(encoder_ingests_rgb_444: bool) -> bool {
     // full-chroma, so Welcome chroma is real regardless of HDR.
     encoder_ingests_rgb_444
 }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS: ScreenCaptureKit delivers `BGRA` for 4:4:4, so the encoder converts RGB itself.
+#[cfg(target_os = "macos")]
+pub fn capturer_supports_444(encoder_ingests_rgb_444: bool) -> bool {
+    encoder_ingests_rgb_444
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn capturer_supports_444(_encoder_ingests_rgb_444: bool) -> bool {
     false
 }
@@ -147,6 +233,22 @@ pub enum Producer {
     /// Mutter and every other producer.
     #[default]
     Other,
+}
+
+#[cfg(target_os = "linux")]
+impl Producer {
+    /// The producer of a display on `compositor`; a mirror counts as its compositor. No
+    /// wildcard: a new compositor names its producer here.
+    pub fn of(compositor: pf_vdisplay::Compositor) -> Producer {
+        use pf_vdisplay::Compositor as C;
+        match compositor {
+            C::Kwin => Producer::Kwin,
+            C::Gamescope => Producer::Gamescope,
+            C::Mutter | C::Wlroots | C::Hyprland | C::Niri | C::Umbriel | C::Mango | C::Windows => {
+                Producer::Other
+            }
+        }
+    }
 }
 
 /// A compositor output [`open_virtual_output`] captures with `ext-image-copy-capture-v1`
@@ -199,7 +301,20 @@ pub struct VirtualOutputOpts {
     /// Capture this output directly first. Skipped without zero-copy (it delivers dmabufs
     /// only) or under `PUNKTFUNK_DIRECT_CAPTURE=0`.
     pub direct: Option<DirectOutput>,
+    /// Asks the compositor to render the output once. The wait for the node's first frame
+    /// calls it every half second until one arrives: an idle output never sends one on
+    /// Hyprland up to 0.53.
+    pub render_request: Option<Box<dyn Fn() + Send>>,
+    /// The cast that gives a node-less output its node when direct capture refuses.
+    pub deferred_cast: Option<DeferredCast>,
 }
+
+/// A ScreenCast started on request: its PipeWire node, remote fd and closer. The host steers
+/// Hyprland's and sway's portals through the user's config, so they start only when direct
+/// capture refuses.
+#[cfg(target_os = "linux")]
+pub type DeferredCast =
+    Box<dyn FnOnce() -> Result<(u32, Option<std::os::fd::OwnedFd>, Box<dyn Send>)> + Send>;
 
 /// A virtual output with no PipeWire node (`node_id` 0, no remote) that direct capture could
 /// not open. Retrying cannot help: the backend has nothing else to offer.
@@ -233,7 +348,7 @@ impl std::fmt::Display for SharedCaptureTaken {
 /// encoder imports) and hands the keepalive back for it. `want_hdr` there needs the output lit
 /// in BT.2020 PQ; on the node, a [`Producer::Gamescope`]. `policy` is the node's zero-copy
 /// facts, resolved only when it opens: the encoder's modifier probe is not free. An output
-/// with no node fails here as [`NoPipeWireNode`].
+/// with no node starts its [`DeferredCast`], or fails here as [`NoPipeWireNode`].
 #[cfg(target_os = "linux")]
 pub fn open_virtual_output(
     remote_fd: Option<std::os::fd::OwnedFd>,
@@ -245,8 +360,9 @@ pub fn open_virtual_output(
 ) -> Result<Box<dyn Capturer>> {
     let knobs = Knobs::from_env();
     let try_direct = opts.allow_zerocopy && knobs.direct_capture;
-    let mut refused =
-        anyhow::anyhow!("direct capture off (software encoder or PUNKTFUNK_DIRECT_CAPTURE=0)");
+    let mut refused = anyhow::anyhow!(
+        "direct capture off (software encoder, or the direct_capture setting is off)"
+    );
     if let Some(direct) = opts.direct.take().filter(|_| try_direct) {
         let name = direct.output_name;
         let policy = (direct.policy)();
@@ -272,6 +388,14 @@ pub fn open_virtual_output(
             }
         }
     }
+    let (remote_fd, node_id, keepalive) = match opts.deferred_cast.take() {
+        Some(start) if node_id == 0 && remote_fd.is_none() => {
+            let (node_id, fd, cast) = start()?;
+            // A tuple drops in field order: the cast closes before the output goes.
+            (fd, node_id, Box::new((cast, keepalive)) as Box<dyn Send>)
+        }
+        _ => (remote_fd, node_id, keepalive),
+    };
     if node_id == 0 && remote_fd.is_none() {
         return Err(refused.context(NoPipeWireNode));
     }
@@ -336,28 +460,6 @@ pub struct IddPushOpts {
     pub encode_ctl: EncodeCtlSender,
 }
 
-/// USBridge: DXGI Desktop Duplication capturer on an existing monitor (the MttVDD virtual
-/// monitor, a target with `wudf_pid == 0`). BGRA frames for the host encoders. On failure
-/// `keepalive` is handed back.
-#[cfg(target_os = "windows")]
-pub fn open_dxgi_dup(
-    target: pf_frame::dxgi::WinCaptureTarget,
-    keepalive: Box<dyn Send>,
-) -> std::result::Result<Box<dyn Capturer>, (anyhow::Error, Box<dyn Send>)> {
-    // `open` consumes the keepalive only on success; keep a way to hand it back.
-    let mut keep = Some(keepalive);
-    let target_c = target.clone();
-    match crate::windows::dxgi_dup::DxgiDupCapturer::open(target, Box::new(())) {
-        Ok(mut c) => {
-            // Swap the placeholder for the real lease now that the capture is open.
-            let _ = c.take_keepalive();
-            c.set_keepalive(keep.take().unwrap());
-            Ok(Box::new(c) as Box<dyn Capturer>)
-        }
-        Err(e) => Err((e.context(format!("DXGI duplication of {}", target_c.gdi_name)), keep.take().unwrap())),
-    }
-}
-
 /// Windows IDD direct-push capturer on a pf-vdisplay target. On failure `keepalive` is handed
 /// back so the caller can retire the display.
 #[cfg(target_os = "windows")]
@@ -369,4 +471,60 @@ pub fn open_idd_push(
 ) -> std::result::Result<Box<dyn Capturer>, (anyhow::Error, Box<dyn Send>)> {
     crate::windows::idd_push::IddPushCapturer::open(target, preferred, keepalive, opts)
         .map(|c| Box::new(c) as Box<dyn Capturer>)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn open(deferred_cast: Option<DeferredCast>) -> anyhow::Error {
+        let opts = VirtualOutputOpts {
+            deferred_cast,
+            ..Default::default()
+        };
+        let opened =
+            open_virtual_output(None, 0, None, Box::new(()), opts, ZeroCopyPolicy::default);
+        opened
+            .err()
+            .expect("a node-less output with no working cast opens nothing")
+    }
+
+    /// Without zero-copy there is no direct capture: a node-less output starts its deferred
+    /// cast, and fails as [`NoPipeWireNode`] only without one.
+    #[test]
+    fn a_node_less_output_starts_its_deferred_cast() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let start: DeferredCast = Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            anyhow::bail!("scripted: the portal refused")
+        });
+        let e = open(Some(start));
+        assert!(started.load(Ordering::SeqCst), "the cast started");
+        assert!(e.downcast_ref::<NoPipeWireNode>().is_none(), "{e:#}");
+
+        let e = open(None);
+        assert!(e.downcast_ref::<NoPipeWireNode>().is_some(), "{e:#}");
+    }
+
+    #[test]
+    fn every_linux_compositor_names_its_producer() {
+        use pf_vdisplay::Compositor as C;
+        let rows = [
+            (C::Kwin, Producer::Kwin),
+            (C::Gamescope, Producer::Gamescope),
+            (C::Mutter, Producer::Other),
+            (C::Wlroots, Producer::Other),
+            (C::Hyprland, Producer::Other),
+            (C::Niri, Producer::Other),
+            (C::Umbriel, Producer::Other),
+            (C::Mango, Producer::Other),
+        ];
+        assert_eq!(rows.len(), C::all().len(), "a row per Linux compositor");
+        for (c, want) in rows {
+            assert_eq!(Producer::of(c), want, "{c:?}");
+        }
+    }
 }

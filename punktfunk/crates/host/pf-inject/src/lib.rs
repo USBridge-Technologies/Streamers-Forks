@@ -1,11 +1,11 @@
 //! Host-side input injection: [`punktfunk_core::input::InputEvent`] → compositor or OS input.
 //!
-//! Headless Sway sets `WLR_LIBINPUT_NO_DEVICES=1`, so kernel `uinput` is never a seat device.
-//! Injection uses wlroots virtual-input (`zwlr_virtual_pointer_manager_v1` +
-//! `zwp_virtual_keyboard_manager_v1`) as an ordinary Wayland client on Sway's
-//! `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`. Keyboard codes are Linux evdev; the keymap is the
-//! box layout (`pf_host_config::layout` — `XKB_DEFAULT_*`, then `localectl`) and modifiers
-//! are tracked so the compositor resolves shifted keysyms.
+//! Backends are the [`Backend`] variants. Headless Sway sets `WLR_LIBINPUT_NO_DEVICES=1`, so
+//! kernel `uinput` is never a seat device there; the wlroots backend uses virtual-input
+//! (`zwlr_virtual_pointer_manager_v1` + `zwp_virtual_keyboard_manager_v1`) as an ordinary
+//! Wayland client on Sway's `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`. Its keyboard codes are Linux
+//! evdev; the keymap is the box layout (`pf_host_config::layout` — `XKB_DEFAULT_*`, then
+//! `localectl`) and modifiers are tracked so the compositor resolves shifted keysyms.
 //!
 //! Consumes `punktfunk_core::input` and `pf-driver-proto`. Not the orchestrator.
 
@@ -45,10 +45,17 @@ mod head_pick;
 #[path = "inject/plan.rs"]
 mod plan;
 
-/// Host-session injector. Not `Send`: owns compositor resources and stays on the control
-/// thread that created it.
+/// Host-session injector. Not `Send`: owns compositor resources and stays on the thread that
+/// opened it, the [`InjectorService`] thread.
 pub trait InputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<()>;
+
+    /// [`Self::inject`] for an event that carries its session's end flag. A backend that
+    /// queues events tests [`Queued::admitted`] again where it injects them; a wrapper
+    /// forwards this call to the injector it wraps.
+    fn inject_queued(&mut self, queued: &Queued) -> Result<()> {
+        self.inject(&queued.ev)
+    }
 
     /// When the injector next needs [`InputInjector::on_deadline`] with no event arriving
     /// (a held scroll stop).
@@ -58,6 +65,12 @@ pub trait InputInjector {
 
     fn on_deadline(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// How many moves a backlog of adjacent relative motion stays. 1 sums it into one. A
+    /// backend whose OS reads each report's size for its pointer curve keeps them apart.
+    fn motion_reports(&self) -> usize {
+        1
     }
 }
 
@@ -88,8 +101,15 @@ pub enum Backend {
     SendInput,
 }
 
+/// Preferred injection backend. macOS has only CoreGraphics events.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    CgEvent,
+}
+
 /// Preferred injection backend. [`open`] rejects it.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// Placeholder so the host still builds.
@@ -100,19 +120,18 @@ pub enum Backend {
 /// target has.
 #[cfg(target_os = "linux")]
 pub fn open(backend: Backend) -> Result<Box<dyn InputInjector>> {
-    match backend {
-        Backend::WlrVirtual => Ok(Box::new(wlr::WlrootsInjector::open(false)?)),
-        Backend::WlrLayout => Ok(Box::new(wlr::WlrootsInjector::open(true)?)),
-        Backend::KwinFakeInput => Ok(Box::new(kwin_fake_input::KwinFakeInjector::open()?)),
-        Backend::Libei => Ok(Box::new(
-            libei::LibeiInjector::open_with(libei_ei_source())?,
-        )),
-        Backend::GamescopeEi => Ok(Box::new(libei::LibeiInjector::open_with(
+    let injector: Box<dyn InputInjector> = match backend {
+        Backend::WlrVirtual => Box::new(wlr::WlrootsInjector::open(false)?),
+        Backend::WlrLayout => Box::new(wlr::WlrootsInjector::open(true)?),
+        Backend::KwinFakeInput => Box::new(kwin_fake_input::KwinFakeInjector::open()?),
+        Backend::Libei => Box::new(libei::LibeiInjector::open_with(libei_ei_source())?),
+        Backend::GamescopeEi => Box::new(libei::LibeiInjector::open_with(
             libei::EiSource::SocketPathFile(pf_paths::gamescope_ei_socket_file(
                 pf_host_config::session::runtime_dir().as_deref(),
             )),
-        )?)),
-    }
+        )?),
+    };
+    Ok(mouse::layered(injector, backend))
 }
 
 /// libei injector pinned to this session's gamescope EIS relay file.
@@ -135,7 +154,14 @@ pub fn open(backend: Backend) -> Result<Box<dyn InputInjector>> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+pub fn open(backend: Backend) -> Result<Box<dyn InputInjector>> {
+    match backend {
+        Backend::CgEvent => Ok(Box::new(cgevent::CgEventInjector::open()?)),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn open(_backend: Backend) -> Result<Box<dyn InputInjector>> {
     anyhow::bail!("no input-injection backend on this platform")
 }
@@ -195,6 +221,25 @@ static AIM: std::sync::RwLock<AimState> = std::sync::RwLock::new(AimState {
 /// The aim in one read.
 pub(crate) fn aim() -> AimState {
     AIM.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The aim's generation and first head's extent in one read, without cloning its names: the
+/// injector service reads them on every wake.
+pub(crate) fn aim_head() -> (u64, Option<(u16, u16)>) {
+    let aim = AIM.read().unwrap_or_else(|e| e.into_inner());
+    (aim.generation, aim.target.extent)
+}
+
+/// Capture bring-ups so far: a new one may stream another head.
+pub fn aim_generation() -> u64 {
+    AIM.read().unwrap_or_else(|e| e.into_inner()).generation
+}
+
+/// `f` on the aim under its read lock: a reader on every motion takes the fields it needs
+/// without cloning the rest.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_aim<R>(f: impl FnOnce(&AimState) -> R) -> R {
+    f(&AIM.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Write the aim under its lock. A capture bring-up bumps the generation after its head is in
@@ -342,6 +387,12 @@ fn backend_from_id(id: &str) -> Option<Backend> {
     })
 }
 
+/// Whether `id` names an input backend, in a spelling [`set_backend_id`] takes.
+#[cfg(target_os = "linux")]
+pub fn knows_backend_id(id: &str) -> bool {
+    backend_from_id(id).is_some()
+}
+
 /// Point input at the backend this session's video resolved to; the two must not diverge.
 /// `id` is `pf_vdisplay::input_backend_id` (`gamescope`/`kwin`/`libei`/`wlr`/`wlr-layout`).
 ///
@@ -390,32 +441,32 @@ pub fn default_backend() -> Backend {
             ),
         }
     }
-    // Explicit compositor pick (per connect / mid-stream) outranks the desktop sniff.
     let compositor = pf_host_config::config().compositor.clone();
-    if let Some(c) = compositor.as_deref() {
-        let c = c.trim();
-        if c.eq_ignore_ascii_case("gamescope") {
-            return Backend::GamescopeEi;
+    backend_for_pin_or_desktop(compositor.as_deref(), || {
+        let desktop = pf_host_config::session::current_desktop().unwrap_or_default();
+        desktop.to_ascii_uppercase()
+    })
+}
+
+/// The backend the `PUNKTFUNK_COMPOSITOR` pin names, else the one the session's uppercased
+/// desktop name implies. `desktop` is read only when the pin names no backend.
+#[cfg(target_os = "linux")]
+fn backend_for_pin_or_desktop(pin: Option<&str>, desktop: impl FnOnce() -> String) -> Backend {
+    use punktfunk_core::CompositorPref as C;
+    // Explicit compositor pick (per connect / mid-stream) outranks the desktop sniff.
+    if let Some(pref) = pin.and_then(C::from_name) {
+        match pref {
+            C::Gamescope => return Backend::GamescopeEi,
+            C::Kwin => return Backend::KwinFakeInput,
+            // Hyprland, niri and mango serve the wlr virtual-input protocols, as sway and river
+            // do.
+            C::Wlroots | C::Hyprland | C::Niri | C::Mango => return Backend::WlrVirtual,
+            C::Umbriel => return Backend::WlrLayout,
+            // Mutter reads the desktop below, as a pin that names no backend does.
+            C::Mutter | C::Auto | C::Windows => {}
         }
-        if c.eq_ignore_ascii_case("kwin") {
-            return Backend::KwinFakeInput;
-        }
-        if c.eq_ignore_ascii_case("wlroots")
-            || c.eq_ignore_ascii_case("sway")
-            // Hyprland and niri serve the wlr virtual-input protocols; same backend as sway/river.
-            || c.eq_ignore_ascii_case("hyprland")
-            || c.eq_ignore_ascii_case("niri")
-            || c.eq_ignore_ascii_case("biri")
-        {
-            return Backend::WlrVirtual;
-        }
-        if c.eq_ignore_ascii_case("umbriel") {
-            return Backend::WlrLayout;
-        }
-        // mutter (GNOME) falls through to the desktop check below.
     }
-    let desktop = pf_host_config::session::current_desktop().unwrap_or_default();
-    let d = desktop.to_ascii_uppercase();
+    let d = desktop();
     if d.contains("KDE") {
         Backend::KwinFakeInput
     } else if d.contains("UMBRIEL") {
@@ -435,31 +486,43 @@ pub fn default_backend() -> Backend {
     Backend::SendInput
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+pub fn default_backend() -> Backend {
+    Backend::CgEvent
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn default_backend() -> Backend {
     Backend::Unsupported
 }
 
 /// Whether this backend can type committed text ([`InputKind::TextInput`], `HOST_CAP_TEXT_INPUT`).
-/// Windows always (`KEYEVENTF_UNICODE`). Linux on wlroots (Unicode virtual keyboard) and on KWin
-/// with `keyboard_keysym`; libei and gamescope can only press host-layout keycodes. Welcome-time
-/// cap; a mid-session switch away from a capable backend drops text events (input is lossy).
+/// Windows always (`KEYEVENTF_UNICODE`). Linux on wlroots (Unicode virtual keyboard), on KWin
+/// with `keyboard_keysym`, and in gamescope through its input method; GNOME's libei can only
+/// press host-layout keycodes. Welcome-time cap; a mid-session switch to libei drops text.
 #[cfg(target_os = "windows")]
 pub fn text_input_supported() -> bool {
     true
 }
 
-/// Linux types text through the wlroots virtual keyboard and KWin 6.5+ keysyms.
+/// Linux types text through the wlroots virtual keyboard, KWin 6.5+ keysyms and gamescope's
+/// input method.
 #[cfg(target_os = "linux")]
 pub fn text_input_supported() -> bool {
     match default_backend() {
-        Backend::WlrVirtual | Backend::WlrLayout => true,
+        Backend::WlrVirtual | Backend::WlrLayout | Backend::GamescopeEi => true,
         Backend::KwinFakeInput => kwin_fake_input::keysym_supported(),
-        Backend::Libei | Backend::GamescopeEi => false,
+        Backend::Libei => false,
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS types any scalar as the Unicode string of a key event.
+#[cfg(target_os = "macos")]
+pub fn text_input_supported() -> bool {
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn text_input_supported() -> bool {
     false
 }
@@ -479,7 +542,14 @@ pub fn touch_supported() -> bool {
     pen::synthetic_pen_available()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// Contacts land as the pointer, scroll and gestures macOS emulates touch with
+/// (`touch_plan`).
+#[cfg(target_os = "macos")]
+pub fn touch_supported() -> bool {
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn touch_supported() -> bool {
     false
 }
@@ -488,17 +558,17 @@ pub fn touch_supported() -> bool {
 /// `HOST_CAP2_SCROLL`). Every shipped backend does — the mapper lowers it onto
 /// each one's own primitives. Welcome-time; a host without the bit only sees
 /// the legacy `MouseScroll` wire.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub fn scroll_supported() -> bool {
     true
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn scroll_supported() -> bool {
     false
 }
 
-/// Full-fidelity stylus (`HOST_CAP_PEN`). Linux only: [`pen::VirtualPen`] uinput tablet.
+/// Full-fidelity stylus (`HOST_CAP_PEN`). Linux: [`pen::VirtualPen`] uinput tablet.
 /// Probe is "can we open the kernel's /dev/uinput" (same permission as virtual gamepads) plus
 /// the `PUNKTFUNK_PEN` row. A seat's proxy there refuses a tablet. Welcome-time; clients
 /// without the bit fold pen into touch/pointer.
@@ -522,9 +592,72 @@ pub fn pen_supported() -> bool {
     pen::synthetic_pen_available()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// CoreGraphics tablet events, offered with the Accessibility grant the pen's create needs,
+/// read at each offer, and under the same `PUNKTFUNK_PEN` kill-switch.
+#[cfg(target_os = "macos")]
+pub fn pen_supported() -> bool {
+    pf_host_config::row_bool("PUNKTFUNK_PEN") && post_event_access()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn pen_supported() -> bool {
     false
+}
+
+/// Whether this host presents touchpad frames on a virtual touchpad (`FEATURE_TOUCHPAD`).
+/// Welcome-time; the backend decides ([`touchpad::supported`]).
+pub fn touchpad_supported() -> bool {
+    touchpad::supported()
+}
+
+/// Whether the host OS turns a tap on that touchpad into a click (`FEATURE_TOUCHPAD_TAPS`).
+pub fn touchpad_taps() -> bool {
+    touchpad::taps()
+}
+
+/// Whether the session's compositor reads the uinput devices this crate makes: the pen, the
+/// touchpad and the mouse. A headless compositor reads none. The first call for a compositor
+/// process asks it and blocks up to two seconds; call it off the async path.
+#[cfg(target_os = "linux")]
+pub fn uinput_reaches() -> bool {
+    uinput_reach::reaches()
+}
+
+/// What [`uinput_reaches`] last heard, without asking: `false` before the first answer.
+#[cfg(target_os = "linux")]
+pub fn uinput_reach_known() -> bool {
+    uinput_reach::known()
+}
+
+/// No uinput off Linux: each device's own probe decides.
+#[cfg(not(target_os = "linux"))]
+pub fn uinput_reaches() -> bool {
+    true
+}
+
+/// As [`uinput_reaches`].
+#[cfg(not(target_os = "linux"))]
+pub fn uinput_reach_known() -> bool {
+    true
+}
+
+/// Whether the box-wide devices this crate makes reach this process's own user: seat0's active
+/// session is this uid's ([`uinput_reach::desk_is_ours`]). Yes where nobody can tell.
+#[cfg(target_os = "linux")]
+pub fn desk_is_ours() -> bool {
+    uinput_reach::desk_is_ours()
+}
+
+/// Whether this login session is on the console, where the virtual HID devices land.
+#[cfg(target_os = "macos")]
+pub fn desk_is_ours() -> bool {
+    hid_input::on_console()
+}
+
+/// The Windows host follows the console session: the box is the principal.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn desk_is_ours() -> bool {
+    true
 }
 
 /// Result of [`uinput_probe`].
@@ -726,8 +859,7 @@ mod pad_driver_verdict_tests {
         );
     }
 
-    /// A failed start on a devnode whose ids carry no pf_* token is the driver's refusal; the
-    /// ids as the devnode reported them on .173.
+    /// A failed start on a devnode whose ids carry no pf_* token is the driver's refusal.
     #[test]
     fn a_failed_pad_with_no_pf_id_reads_as_refused() {
         let unknown =
@@ -756,9 +888,44 @@ mod pad_driver_verdict_tests {
     }
 }
 
+/// Whether this process may create virtual pads on macOS — [`hid_device_probe`].
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidDeviceVerdict {
+    /// The host's signature carries the HID virtual device entitlement.
+    Ready,
+    /// It does not, as in an unsigned or ad hoc build: the system refuses every pad.
+    Refused,
+}
+
+/// Reads this process's signature; creates no device, so a running game never sees a pad.
+#[cfg(target_os = "macos")]
+pub fn hid_device_probe() -> HidDeviceVerdict {
+    if hid_user_device::entitled() {
+        HidDeviceVerdict::Ready
+    } else {
+        HidDeviceVerdict::Refused
+    }
+}
+
+static THREAD_BOOST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Install the call this crate's input threads make first to raise their own priority: input
+/// waits on them. First caller wins; later calls are ignored.
+pub fn set_thread_boost(boost: fn()) {
+    let _ = THREAD_BOOST.set(boost);
+}
+
+/// Run the [`set_thread_boost`] hook on the calling thread, if one is installed.
+pub(crate) fn boost_this_thread() {
+    if let Some(boost) = THREAD_BOOST.get() {
+        boost();
+    }
+}
+
 #[path = "inject/service.rs"]
 mod service;
-pub use service::InjectorService;
+pub use service::{InjectorService, InputSender, Queued};
 
 /// The compositor a libei connection goes to, as far as its EIS route goes.
 #[cfg(target_os = "linux")]
@@ -785,24 +952,37 @@ fn ei_source_for(seat_host: bool, compositor: EisCompositor) -> libei::EiSource 
 /// [`ei_source_for`] this host: the compositor the host pinned, else the session's desktop.
 #[cfg(target_os = "linux")]
 fn libei_ei_source() -> libei::EiSource {
-    let config = pf_host_config::config();
-    let pinned = |name: &str| {
-        config
-            .compositor
-            .as_deref()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case(name))
-    };
     let desktop = pf_host_config::session::current_desktop()
         .unwrap_or_default()
         .to_ascii_uppercase();
-    let compositor = if pinned("mutter") || desktop.contains("GNOME") {
+    let compositor = eis_compositor_for(pf_host_config::config().compositor.as_deref(), &desktop);
+    ei_source_for(pf_paths::seat::role().is_seat_host(), compositor)
+}
+
+/// The [`EisCompositor`] for the `PUNKTFUNK_COMPOSITOR` pin and the uppercased desktop name.
+/// A pin or a desktop that names Mutter wins over one that names KWin.
+#[cfg(target_os = "linux")]
+fn eis_compositor_for(pin: Option<&str>, desktop: &str) -> EisCompositor {
+    use punktfunk_core::CompositorPref as C;
+    let pinned = pin.and_then(C::from_name).map(|pref| match pref {
+        C::Mutter => EisCompositor::Mutter,
+        C::Kwin => EisCompositor::Kwin,
+        C::Auto
+        | C::Gamescope
+        | C::Wlroots
+        | C::Hyprland
+        | C::Niri
+        | C::Umbriel
+        | C::Mango
+        | C::Windows => EisCompositor::Other,
+    });
+    if pinned == Some(EisCompositor::Mutter) || desktop.contains("GNOME") {
         EisCompositor::Mutter
-    } else if pinned("kwin") || desktop.contains("KDE") {
+    } else if pinned == Some(EisCompositor::Kwin) || desktop.contains("KDE") {
         EisCompositor::Kwin
     } else {
         EisCompositor::Other
-    };
-    ei_source_for(pf_paths::seat::role().is_seat_host(), compositor)
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -821,6 +1001,211 @@ mod ei_source_tests {
         }
         assert_eq!(ei_source_for(true, EisCompositor::Kwin), EiSource::KwinEis);
         assert_eq!(ei_source_for(false, EisCompositor::Kwin), EiSource::Portal);
+    }
+}
+
+/// The compositor pin and the desktop name, as the injector reads them.
+#[cfg(all(test, target_os = "linux"))]
+mod pin_tests {
+    use super::*;
+
+    /// The desktop names the sniff and the EIS pick are asked about.
+    const DESKTOPS: &[&str] = &[
+        "KDE",
+        "GNOME",
+        "ubuntu:GNOME",
+        "niri:GNOME",
+        "X-Cinnamon",
+        "X-Cinnamon:GNOME-Flashback",
+        "sway",
+        "scroll",
+        "Hyprland",
+        "niri",
+        "umbriel",
+        "mango",
+        "gamescope",
+        "XFCE",
+        "kde",
+    ];
+
+    /// The backend a pin and a desktop pick; the caller uppercases the desktop.
+    fn backend(pin: Option<&str>, desktop: &str) -> Backend {
+        backend_for_pin_or_desktop(pin, || desktop.to_ascii_uppercase())
+    }
+
+    /// Every spelling the pin ladder answers for: the backend it names, or `None` where the pin
+    /// falls through to the desktop sniff.
+    #[test]
+    fn the_pin_ladder_answers_every_spelling_as_it_does_today() {
+        use Backend::*;
+        let rows: &[(&str, Option<Backend>)] = &[
+            ("kwin", Some(KwinFakeInput)),
+            ("kde", Some(KwinFakeInput)),
+            ("plasma", Some(KwinFakeInput)),
+            // wanted: a mutter pin and its alias fall through, so the GNOME desktop picks libei
+            ("mutter", None),
+            ("gnome", None),
+            ("wlroots", Some(WlrVirtual)),
+            ("sway", Some(WlrVirtual)),
+            ("wlr", Some(WlrVirtual)),
+            ("river", Some(WlrVirtual)),
+            ("hyprland", Some(WlrVirtual)),
+            ("hypr", Some(WlrVirtual)),
+            ("niri", Some(WlrVirtual)),
+            ("biri", Some(WlrVirtual)),
+            ("umbriel", Some(WlrLayout)),
+            ("mango", Some(WlrVirtual)),
+            ("mangowm", Some(WlrVirtual)),
+            ("mangowc", Some(WlrVirtual)),
+            ("gamescope", Some(GamescopeEi)),
+            // wanted: these four are wire values; a pin names a backend or nothing
+            ("auto", None),
+            ("detect", None),
+            ("default", None),
+            ("windows", None),
+            ("KWin", Some(KwinFakeInput)),
+            (" kwin ", Some(KwinFakeInput)),
+            ("nope", None),
+        ];
+        for (spelling, want) in rows {
+            for desktop in DESKTOPS {
+                let got = backend(Some(spelling), desktop);
+                match want {
+                    Some(named) => assert_eq!(got, *named, "{spelling:?} on {desktop:?}"),
+                    None => assert_eq!(got, backend(None, desktop), "{spelling:?} on {desktop:?}"),
+                }
+            }
+        }
+    }
+
+    /// The desktop sniff, for a session whose pin names no backend.
+    #[test]
+    fn the_desktop_sniff_answers_every_desktop_name_as_it_does_today() {
+        use Backend::*;
+        let rows: &[(&str, Backend)] = &[
+            ("KDE", KwinFakeInput),
+            ("GNOME", Libei),
+            ("ubuntu:GNOME", Libei),
+            // wanted: niri is read before GNOME, as a niri session may say both
+            ("niri:GNOME", WlrVirtual),
+            ("X-Cinnamon", WlrVirtual),
+            // accident: this sniff has no Cinnamon guard, so a desktop that also says GNOME reads
+            // as GNOME and the other sniff refuses it
+            ("X-Cinnamon:GNOME-Flashback", Libei),
+            ("sway", WlrVirtual),
+            ("scroll", WlrVirtual),
+            ("Hyprland", WlrVirtual),
+            ("niri", WlrVirtual),
+            ("umbriel", WlrLayout),
+            ("mango", WlrVirtual),
+            // accident: detection stores `gamescope` for a Game Mode session and no arm reads it
+            ("gamescope", WlrVirtual),
+            ("XFCE", WlrVirtual),
+            ("kde", KwinFakeInput),
+        ];
+        assert_eq!(rows.len(), DESKTOPS.len());
+        for (desktop, want) in rows {
+            assert_eq!(backend(None, desktop), *want, "{desktop:?}");
+        }
+    }
+
+    /// The sniff reads names in a fixed order. A desktop that names two takes the one it reads
+    /// first, wherever that one stands in the name.
+    #[test]
+    fn a_desktop_that_names_two_takes_the_one_the_sniff_reads_first() {
+        assert_eq!(backend(None, "KDE:umbriel"), Backend::KwinFakeInput);
+        assert_eq!(backend(None, "umbriel:KDE"), Backend::KwinFakeInput);
+        assert_eq!(backend(None, "umbriel:niri"), Backend::WlrLayout);
+        assert_eq!(backend(None, "niri:umbriel"), Backend::WlrLayout);
+    }
+
+    /// A pin outranks the desktop, and the desktop is read only when the pin names no backend.
+    #[test]
+    fn a_pin_that_names_a_backend_skips_the_desktop() {
+        let got = backend_for_pin_or_desktop(Some("kwin"), || unreachable!("the pin decided"));
+        assert_eq!(got, Backend::KwinFakeInput);
+    }
+
+    fn eis(pin: Option<&str>, desktop: &str) -> EisCompositor {
+        eis_compositor_for(pin, &desktop.to_ascii_uppercase())
+    }
+
+    /// Every spelling the libei pick answers for, on a desktop that names neither KWin nor Mutter.
+    #[test]
+    fn the_eis_pick_answers_every_pin_spelling_as_it_does_today() {
+        use EisCompositor::*;
+        let rows: &[(&str, EisCompositor)] = &[
+            ("kwin", Kwin),
+            ("kde", Kwin),
+            ("plasma", Kwin),
+            ("mutter", Mutter),
+            ("gnome", Mutter),
+            ("wlroots", Other),
+            ("sway", Other),
+            ("wlr", Other),
+            ("river", Other),
+            ("hyprland", Other),
+            ("hypr", Other),
+            ("niri", Other),
+            ("biri", Other),
+            ("umbriel", Other),
+            ("mango", Other),
+            ("mangowm", Other),
+            ("mangowc", Other),
+            ("gamescope", Other),
+            ("auto", Other),
+            ("detect", Other),
+            ("default", Other),
+            ("windows", Other),
+            ("KWin", Kwin),
+            (" kwin ", Kwin),
+            ("nope", Other),
+        ];
+        for (spelling, want) in rows {
+            assert_eq!(eis(Some(spelling), "XFCE"), *want, "{spelling:?}");
+        }
+    }
+
+    /// The desktop half of the libei pick, with no pin.
+    #[test]
+    fn the_eis_pick_answers_every_desktop_name_as_it_does_today() {
+        use EisCompositor::*;
+        let rows: &[(&str, EisCompositor)] = &[
+            ("KDE", Kwin),
+            ("GNOME", Mutter),
+            ("ubuntu:GNOME", Mutter),
+            // accident: this pick has no niri guard, so a niri session that also says GNOME reads
+            // as GNOME and the other sniffs read it as niri
+            ("niri:GNOME", Mutter),
+            ("X-Cinnamon", Other),
+            // accident: this pick has no Cinnamon guard, as the pin ladder's sniff has none
+            ("X-Cinnamon:GNOME-Flashback", Mutter),
+            ("sway", Other),
+            ("scroll", Other),
+            ("Hyprland", Other),
+            ("niri", Other),
+            ("umbriel", Other),
+            ("mango", Other),
+            ("gamescope", Other),
+            ("XFCE", Other),
+            ("kde", Kwin),
+        ];
+        assert_eq!(rows.len(), DESKTOPS.len());
+        for (desktop, want) in rows {
+            assert_eq!(eis(None, desktop), *want, "{desktop:?}");
+        }
+    }
+
+    /// Mutter is checked before KWin, so a desktop or a pin that names Mutter wins.
+    #[test]
+    fn a_mutter_desktop_outranks_a_kwin_pin_in_the_eis_pick() {
+        use EisCompositor::*;
+        // accident: the pin ladder lets a pin outrank the desktop, and here GNOME outranks a
+        // kwin pin
+        assert_eq!(eis(Some("kwin"), "GNOME"), Mutter);
+        assert_eq!(eis(Some("mutter"), "KDE"), Mutter);
+        assert_eq!(eis(Some("kwin"), "KDE"), Kwin);
+        assert_eq!(eis(Some("mutter"), "GNOME"), Mutter);
     }
 }
 
@@ -896,10 +1281,23 @@ pub mod gamepad;
 mod gamepad_raii;
 #[cfg(target_os = "windows")]
 pub use gamepad_raii::set_pad_session;
+/// Virtual DualSense and DualSense Edge on macOS.
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/dualsense_macos.rs"]
+pub mod dualsense_macos;
+/// Virtual DualShock 4 on macOS.
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/dualshock4_macos.rs"]
+pub mod dualshock4_macos;
 /// `vmouse-spike --selftest`: checks the device's input reads as hardware.
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/hid_selftest.rs"]
 pub mod hid_selftest;
+/// `IOHIDUserDevice` and [`hid_user_device::HidUserDevice`], the one device every macOS pad
+/// drives.
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/hid_user_device.rs"]
+pub mod hid_user_device;
 /// HORIPAD for Steam codec. Not cfg-gated, like [`eightbitdo_proto`].
 #[path = "inject/proto/hori_proto.rs"]
 pub mod hori_proto;
@@ -922,6 +1320,10 @@ pub mod mouse_windows;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/pad_broker.rs"]
 pub mod pad_broker;
+/// Buddy pads ([`pad_buddy::BuddyHub`]): sessions sharing one OS slot. Pure state, built on
+/// every target like [`pad_pool`].
+#[path = "inject/pad_buddy.rs"]
+pub mod pad_buddy;
 /// Virtual-pad creation-retry ([`pad_gate::PadGate`]), driven by [`pad_slots`]. Replaces a
 /// per-backend permanent `broken` latch with capped-backoff retry.
 ///
@@ -960,6 +1362,11 @@ mod pad_shm_ring;
 /// everywhere or nowhere.
 #[path = "inject/pad_slots.rs"]
 pub mod pad_slots;
+/// Wakes a session's input thread when one of its pads has a request waiting
+/// ([`pad_wake::PadWake`]).
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/pad_wake.rs"]
+pub mod pad_wake;
 /// The IMU clock virtual pads stamp into their input reports ([`sensor_clock::SensorClock`]):
 /// elapsed time in DualSense 1/3 µs, DualShock 4 5.33 µs, and µs for 8BitDo and HORIPAD.
 #[path = "inject/sensor_clock.rs"]
@@ -983,8 +1390,8 @@ pub mod steam_controller_windows;
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/steam_deck_windows.rs"]
 pub mod steam_deck_windows;
-/// Virtual Steam Deck via USB gadget (`raw_gadget` + `dummy_hcd`). Only virtual-Deck
-/// transport Steam Input promotes (controller on USB interface 2). SteamOS-host only.
+/// Virtual Steam Deck via USB gadget (`raw_gadget` + `dummy_hcd`), controller on USB interface
+/// 2 so Steam Input promotes it. On by default on SteamOS only; [`steam_usbip`] is the other.
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/steam_gadget.rs"]
 pub mod steam_gadget;
@@ -1014,6 +1421,10 @@ pub mod switch2_usbip;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/switch_pro.rs"]
 pub mod switch_pro;
+/// Virtual Switch Pro Controller on macOS.
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/switch_pro_macos.rs"]
+pub mod switch_pro_macos;
 /// Virtual Switch Pro Controller (`057E:2009`) via UMDF + shm (device-type 8). The driver
 /// answers the handshake; the host publishes `0x30` state and reads rumble and player lights.
 #[cfg(target_os = "windows")]
@@ -1080,9 +1491,14 @@ pub mod usbip_relay;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/usbip_trace.rs"]
 pub mod usbip_trace;
+/// Virtual Xbox Wireless, One S and Elite Series 2 pads on macOS.
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/xbox_macos.rs"]
+pub mod xbox_macos;
 /// Xbox HID codec — report `pf-gamepad` serves as device-types 4/5/6 (Wireless / One S /
-/// Elite Series 2). Same descriptor, VID/PID differ. Gives HID footing `pf-xusb` never had:
-/// Steam / WGI / GameInput / DirectInput cannot see an XUSB-interface-only device.
+/// Elite Series 2). Wireless has Share; One S and Elite serve the descriptor cut without it.
+/// Gives HID footing `pf-xusb` never had: Steam / WGI / GameInput / DirectInput cannot see an
+/// XUSB-interface-only device.
 ///
 /// Not cfg-gated: pure byte-packing, so layout tests run on any host — including machines
 /// that cannot build the Windows backends.
@@ -1090,13 +1506,19 @@ pub mod usbip_trace;
 pub mod xbox_proto;
 /// Virtual Xbox pads via UMDF — Wireless (device-type 4), One S (5), Elite Series 2 (6).
 /// HID-visible alternative to [`gamepad`]'s XUSB companion, which Steam / WGI / GameInput
-/// / DirectInput cannot enumerate (XUSB interface only). Three identities share one
-/// descriptor; VID/PID, product string, and INF model line differ.
+/// / DirectInput cannot enumerate (XUSB interface only). VID/PID, product string, and INF
+/// model line differ per identity; One S and Elite share the descriptor without Share.
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/xbox_windows.rs"]
 pub mod xbox_windows;
-/// Stub — virtual gamepads need Linux uinput or Windows UMDF; events are dropped elsewhere.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// The macOS default pad is the Xbox Wireless `0B13`: macOS has no XInput, and `045E:028E` is
+/// not allowed virtual.
+#[cfg(target_os = "macos")]
+pub mod gamepad {
+    pub use crate::xbox_macos::XboxMacManager as GamepadManager;
+}
+/// Stub — no virtual gamepad backend on this platform; events are dropped.
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub mod gamepad {
     #[derive(Default)]
     pub struct GamepadManager;
@@ -1118,6 +1540,13 @@ pub mod pen;
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/pointer_windows.rs"]
 pub mod pen;
+/// The Linux pen's transitions → evdev events. Pure, so its tests run on any OS.
+#[cfg(any(target_os = "linux", test))]
+#[path = "inject/linux/pen_frames.rs"]
+mod pen_frames;
+#[cfg(any(target_os = "windows", test))]
+#[path = "inject/windows/pointer_plan.rs"]
+mod pointer_plan;
 /// Streamed output's desktop rect that every absolute coordinate (pen, touch, absolute
 /// mouse) maps into — published at capture bring-up, resolved through the CCD source rect
 /// (cursor-readback poller's resolver, so both directions agree). Mapping over the whole
@@ -1135,9 +1564,34 @@ pub use stream_target::{set_screen_target, set_stream_target};
 pub mod stream_output;
 #[cfg(target_os = "linux")]
 pub use stream_output::{set_stream_output, stream_output};
-/// Stub — pen injection needs the Linux uinput tablet or Windows synthetic pointers.
-/// `pen_supported()` is false here, so no host advertises the cap and no batches arrive.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+#[path = "inject/macos/cgevent.rs"]
+mod cgevent;
+#[cfg(any(target_os = "macos", test))]
+#[path = "inject/macos/cgevent_plan.rs"]
+mod cgevent_plan;
+/// The virtual HID mouse and keyboard in front of CGEvent, behind `PUNKTFUNK_HID_INPUT=1`.
+#[cfg(any(target_os = "macos", test))]
+#[path = "inject/macos/hid_input.rs"]
+mod hid_input;
+#[cfg(any(target_os = "macos", test))]
+#[path = "inject/macos/pen_plan.rs"]
+mod pen_plan;
+#[cfg(any(target_os = "macos", test))]
+#[path = "inject/macos/touch_plan.rs"]
+mod touch_plan;
+#[cfg(target_os = "macos")]
+pub use cgevent::{
+    post_event_access, request_post_event_access, set_screen_display, set_stream_display,
+};
+/// The session's stylus as CoreGraphics tablet events.
+#[cfg(target_os = "macos")]
+pub mod pen {
+    pub use crate::cgevent::VirtualPen;
+}
+/// Stub — no pen injection backend on this platform. `pen_supported()` is false here, so no
+/// host advertises the cap and no batches arrive.
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub mod pen {
     use anyhow::{bail, Result};
     pub struct VirtualPen;
@@ -1148,6 +1602,37 @@ pub mod pen {
         pub fn apply_batch(&mut self, _transitions: &[punktfunk_core::quic::PenTransition]) {}
     }
 }
+/// Per-session uinput multitouch touchpad the native touchpad plane presents frames on.
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/touchpad.rs"]
+pub mod touchpad;
+/// Per-session Precision Touchpad (HID) the native touchpad plane presents frames on.
+#[cfg(target_os = "windows")]
+#[path = "inject/windows/touchpad_windows.rs"]
+pub mod touchpad;
+/// Stub — no virtual touchpad elsewhere. `supported()` is false, so no host offers the feature
+/// and no frames arrive.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub mod touchpad {
+    use anyhow::{bail, Result};
+    use punktfunk_core::quic::PadState;
+    pub fn supported() -> bool {
+        false
+    }
+    pub fn taps() -> bool {
+        false
+    }
+    pub struct VirtualTouchpad;
+    impl VirtualTouchpad {
+        pub fn create() -> Result<VirtualTouchpad> {
+            bail!("no virtual touchpad backend on this platform")
+        }
+        pub fn apply(&mut self, _pad: &PadState) {}
+    }
+}
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/gamescope_text.rs"]
+mod gamescope_text;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/kwin_fake_input.rs"]
 mod kwin_fake_input;
@@ -1157,9 +1642,17 @@ mod kwin_text;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/libei.rs"]
 mod libei;
+/// Injector-lifetime uinput mouse a client's own mouse lands on.
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/mouse.rs"]
+mod mouse;
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/sendinput.rs"]
 mod sendinput;
+/// Whether the session's compositor reads this crate's uinput devices.
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/uinput_reach.rs"]
+mod uinput_reach;
 #[cfg(target_os = "linux")]
 #[path = "inject/linux/wlr.rs"]
 mod wlr;
@@ -1203,9 +1696,9 @@ mod backend_select_tests {
     use super::*;
 
     /// Session backend is a published value ([`set_backend_id`]) and outranks every env
-    /// rung. [`default_backend`] runs per input batch; a `getenv` there raced connect-path
-    /// `setenv`. Makes no claim about the environment: nothing needs to write it, so the
-    /// test does not.
+    /// rung. [`default_backend`] runs per input batch, so a `getenv` there would race a
+    /// connect-path `setenv`. Makes no claim about the environment: nothing needs to write it,
+    /// so the test does not.
     #[test]
     fn the_session_backend_threads_through_instead_of_the_process_env() {
         set_backend_id("gamescope");
@@ -1237,4 +1730,14 @@ mod backend_select_tests {
         }
         assert_eq!(backend_from_id("not-a-backend"), None);
     }
+}
+
+/// A file by its path from the repository root, in the checkout the test runs in. CI reuses a
+/// test binary across checkouts, so a baked `env!("CARGO_MANIFEST_DIR")` can name one that is
+/// gone; cargo sets the variable again for every test run.
+#[cfg(all(test, windows))]
+pub(crate) fn repo_file(rel: &str) -> std::path::PathBuf {
+    let dir =
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    std::path::Path::new(&dir).join("../../..").join(rel)
 }

@@ -8,9 +8,9 @@
 //! stays an ordinary `async fn`: a `dyn`-compatible trait would box a future on `closed()`, which
 //! is on the per-session path. Datagrams carry a kind on both.
 //!
-//! Most of this delegates rather than branches: WebTransport *is* QUIC, and `wtransport` hands
-//! out the `quinn::Connection` underneath, so path and lifecycle questions have one answer for
-//! both. Only the two genuinely carrier-shaped questions branch.
+//! Path questions and `close` delegate rather than branch: WebTransport *is* QUIC, and
+//! `wtransport` hands out the `quinn::Connection` underneath ([`SessionLink::quic`]), so they
+//! have one answer for both.
 
 use punktfunk_core::quic::v2::clock::SessionClock;
 use std::net::{IpAddr, SocketAddr};
@@ -149,15 +149,44 @@ pub(crate) struct V2Link {
     /// A clone of the endpoint's socket: media leaves from the address the client dialed.
     pub media_socket: Arc<std::net::UdpSocket>,
     pub s: Arc<V2Session>,
+    /// The key the session is keyed by ([`SessionLink::peer_fingerprint`]). The presented
+    /// certificate's fingerprint until [`Self::keyed_by`] names the record.
+    device: Option<[u8; 32]>,
 }
 
 impl V2Link {
     pub(crate) fn new(conn: quinn::Connection, media_socket: Arc<std::net::UdpSocket>) -> V2Link {
         V2Link {
+            device: punktfunk_core::quic::endpoint::peer_fingerprint(&conn),
             conn,
             media_socket,
             s: Arc::new(V2Session::new()),
         }
+    }
+
+    /// Key the session by the name of the record the presented certificate names or pins
+    /// ([`crate::native_pairing::NativePairing::device_name`]). An ML-DSA-87 certificate is
+    /// noted on that record, so a record approved after its device left still lists it.
+    pub(crate) fn keyed_by(self, np: &crate::native_pairing::NativePairing) -> V2Link {
+        let mldsa87 = Some(crate::https::KeyAlgorithm::MlDsa87);
+        let alg = super::presented_key(&self.conn).filter(|k| Some(*k) == mldsa87);
+        let device = self.device.and_then(|fp| np.device_name(&fp, alg));
+        V2Link { device, ..self }
+    }
+
+    /// [`Self::keyed_by`] on a seat host for an ML-DSA-87 certificate: waits up to `wait` for
+    /// the box's copy to show the record the certificate pins
+    /// ([`crate::native_pairing::NativePairing::pinned_name_within`]).
+    pub(crate) async fn keyed_within(
+        self,
+        np: &crate::native_pairing::NativePairing,
+        wait: std::time::Duration,
+    ) -> V2Link {
+        let device = match self.device {
+            Some(fp) => np.pinned_name_within(&fp, wait).await,
+            None => None,
+        };
+        V2Link { device, ..self }
     }
 }
 
@@ -260,6 +289,15 @@ impl SessionLink {
         }
     }
 
+    /// Free bytes in the outgoing datagram buffer, which evicts its oldest datagram once
+    /// full. `None` on the browser plane, which does not say.
+    pub(crate) fn datagram_space(&self) -> Option<usize> {
+        match self {
+            SessionLink::QuicV2(c, _) => Some(c.datagram_send_buffer_space()),
+            SessionLink::Web(..) => None,
+        }
+    }
+
     pub(crate) fn remote_address(&self) -> SocketAddr {
         self.quic().remote_address()
     }
@@ -299,12 +337,17 @@ impl SessionLink {
         self.refuse_said(code, &super::Said::new("", reason)).await;
     }
 
-    /// [`Self::refuse`] with words a browser also reads by their message id.
+    /// [`Self::refuse`] with words a client also reads by their message id, from a `Refused`
+    /// frame sent before the close. A browser always gets one. A native client gets one when
+    /// the words say more than the code ([`super::Said::says_more`]).
     pub(crate) async fn refuse_said(&self, code: u32, said: &super::Said) {
-        if let SessionLink::Web(c, ..) = self {
-            crate::webtransport::refuse(c, said.refused(code)).await;
+        match self {
+            SessionLink::Web(c, ..) => {
+                crate::webtransport::refuse(c, said.refused(code)).await;
+                self.close(code, said.text.as_bytes());
+            }
+            SessionLink::QuicV2(c, _) => refuse_native(c, code, said).await,
         }
-        self.close(code, said.text.as_bytes());
     }
 
     /// Resolves when the peer is gone.
@@ -383,9 +426,29 @@ impl SessionLink {
         }
     }
 
-    /// The device this session is keyed by: the client certificate's fingerprint on the native
-    /// plane, the admitted device key's on the browser plane. `None` for an anonymous client.
+    /// The device this session is keyed by: on the native plane the paired record's name, which
+    /// stays the fingerprint of the certificate it paired with after its pin moved; the admitted
+    /// device key's on the browser plane. `None` for an anonymous client.
     pub(crate) fn peer_fingerprint(&self) -> Option<[u8; 32]> {
+        match self {
+            SessionLink::QuicV2(_, v2) => v2.device,
+            SessionLink::Web(_, fp, ..) => *fp,
+        }
+    }
+
+    /// The client dialed on the ML-DSA-87 certificates. A client presents its ML-DSA-87
+    /// identity exactly when it offers the host only ML-DSA-87, so the host showed its own.
+    pub(crate) fn on_mldsa87(&self) -> bool {
+        let mldsa87 = Some(crate::https::KeyAlgorithm::MlDsa87);
+        match self {
+            SessionLink::QuicV2(c, _) => super::presented_key(c) == mldsa87,
+            SessionLink::Web(..) => false,
+        }
+    }
+
+    /// The fingerprint of the certificate the client presented on this connection: the record's
+    /// name or its pin. Pairing binds to it, and the rollover reads it.
+    pub(crate) fn presented_fingerprint(&self) -> Option<[u8; 32]> {
         match self {
             SessionLink::QuicV2(c, _) => punktfunk_core::quic::endpoint::peer_fingerprint(c),
             SessionLink::Web(_, fp, ..) => *fp,
@@ -406,6 +469,32 @@ impl SessionLink {
     pub(crate) fn is_web(&self) -> bool {
         matches!(self, SessionLink::Web(..))
     }
+}
+
+/// [`SessionLink::refuse_said`] on a native connection.
+pub(crate) async fn refuse_native(conn: &quinn::Connection, code: u32, said: &super::Said) {
+    if said.says_more(code) {
+        say_refusal(conn, &said.refused(code)).await;
+    }
+    conn.close(code.into(), said.text.as_bytes());
+}
+
+/// Sends `refused` on a [`STREAM_REFUSAL`] stream, then waits until the client's transport has
+/// acknowledged it, 300 ms at most: the close that follows carries no retransmit. A client
+/// that never accepts the stream still acknowledges it.
+///
+/// [`STREAM_REFUSAL`]: punktfunk_core::quic::v2::registry::STREAM_REFUSAL
+async fn say_refusal(conn: &quinn::Connection, refused: &punktfunk_core::quic::Refused) {
+    use punktfunk_core::quic::v2::{io, msg::V2Message, registry};
+    let said = async {
+        let mut uni = conn.open_uni().await?;
+        io::write_stream_type(&mut uni, registry::STREAM_REFUSAL).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut uni, &refused.encode_v2()).await?;
+        uni.finish()?;
+        let _ = uni.stopped().await;
+        anyhow::Ok(())
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), said).await;
 }
 
 /// What became of one datagram.

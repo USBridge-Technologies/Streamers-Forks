@@ -25,10 +25,22 @@ pub struct Member {
     /// Width in the same coordinate space as the resulting [`Placement`].
     /// Clamped at 0 so a negative never shifts a sibling left.
     ///
-    /// Fill sites pass mode pixels. That matches Windows CCD; KWin
-    /// `config.position()` is logical, so a scaled output is too wide unless
-    /// the fill site divides by applied scale. This type stays unit-agnostic.
+    /// Fill sites pass desktop units ([`desktop_extent`]): a Linux compositor positions in
+    /// logical units, Windows CCD in pixels (scale 1).
     pub width: i32,
+}
+
+/// `px` pixels at the compositor's `scale`, in the desktop units outputs are positioned
+/// in. Rounded down, so two outputs placed edge to edge overlap by under a unit rather than
+/// leave a gap the pointer cannot cross. A scale that is not a positive number counts as 1.
+pub fn desktop_extent(px: i64, scale: f64) -> i32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // 1e-6 keeps an exact quotient (2560 / 1.6) from flooring one unit short.
+    (px as f64 / scale + 1e-6).floor() as i32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +65,13 @@ fn pin_of(m: &Member, layout: &Layout) -> Option<Placement> {
         .map(|p| Placement { x: p.x, y: p.y })
 }
 
-/// One [`Placement`] per member, same order. Shared by the state readout and
-/// (KWin) the per-backend position apply.
+/// The console pin `layout` holds `m` on: a manual layout's pin for its slot.
+pub fn pin(m: &Member, layout: &Layout) -> Option<Placement> {
+    pin_of(m, layout).filter(|_| matches!(layout.mode, LayoutMode::Manual))
+}
+
+/// One [`Placement`] per member, same order: the Windows group layout, and the state readout
+/// for a display no Linux pass has placed.
 pub fn arrange(members: &[Member], layout: &Layout) -> Vec<Placement> {
     match layout.mode {
         LayoutMode::AutoRow => (0..members.len())
@@ -70,10 +87,9 @@ pub fn arrange(members: &[Member], layout: &Layout) -> Vec<Placement> {
 /// Pins verbatim; unpinned members row out past the rightmost pinned edge.
 ///
 /// The cursor is seeded from every pin, so an already-placed unpinned `x`
-/// shifts when a pinned sibling arrives later in acquire order. Nothing here
-/// re-applies: `registry::position_for_new` takes only `.last()` and moves the
-/// new display. The registry must re-apply the whole group on a Manual
-/// membership change (`windows/manager.rs` `arrange_slots` already does).
+/// shifts when a pinned sibling arrives later in acquire order. Linux reads only the pins
+/// ([`pin`]): its registry arranges the rest ([`crate::arrangement`]). Windows'
+/// `apply_group_layout` (`windows/manager.rs`) re-applies the whole group.
 /// Seeding from preceding pins only restores incremental stability by
 /// bringing the overlap back — the wrong trade.
 fn arrange_manual(members: &[Member], layout: &Layout) -> Vec<Placement> {
@@ -98,7 +114,7 @@ fn arrange_manual(members: &[Member], layout: &Layout) -> Vec<Placement> {
 }
 
 /// One lit output in compositor-logical space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -115,9 +131,10 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// (`lit`) and its own current rect. `None` keeps the compositor's arrangement.
 ///
 /// Alone it takes the desktop origin: a compositor appends a new output to the
-/// right of the row and need not re-normalize when the row goes dark, and a lone
-/// screen whose origin is not zero makes KDE place popups off it. Beside a lit
-/// screen the arrangement stands — unless a stored origin sits us on top of one.
+/// right of the row and need not re-normalize when the row goes dark. KWin before
+/// 6.7 hands clients that offset, and Plasma then places popups off the screen.
+/// Beside a lit screen the arrangement stands — unless a stored origin sits us on
+/// top of one.
 pub fn origin_for(lit: &[Rect], ours: Option<Rect>) -> Option<Placement> {
     if lit.is_empty() {
         return Some(Placement { x: 0, y: 0 });
@@ -180,6 +197,16 @@ mod tests {
     }
 
     #[test]
+    fn desktop_extent_is_pixels_over_scale_rounded_down() {
+        assert_eq!(desktop_extent(2560, 1.5), 1706);
+        assert_eq!(desktop_extent(2560, 1.6), 1600);
+        assert_eq!(desktop_extent(1920, 1.0), 1920);
+        assert_eq!(desktop_extent(-2560, 1.5), -1707);
+        assert_eq!(desktop_extent(1920, 0.0), 1920);
+        assert_eq!(desktop_extent(1920, f64::NAN), 1920);
+    }
+
+    #[test]
     fn touching_edges_do_not_count_as_overlap() {
         assert!(!overlaps(r(0, 1920), r(1920, 1280)));
         assert!(overlaps(r(0, 1920), r(1919, 1280)));
@@ -225,6 +252,26 @@ mod tests {
         let out = arrange(&members, &layout);
         assert_eq!(out[0], Placement { x: 1920, y: 0 });
         assert_eq!(out[1], Placement { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn only_a_manual_layout_pins() {
+        let layout = manual(&[("1", 1920, 0)]);
+        assert_eq!(
+            pin(&m(Some(1), 2560), &layout),
+            Some(Placement { x: 1920, y: 0 })
+        );
+        assert_eq!(pin(&m(Some(7), 2560), &layout), None);
+        assert_eq!(pin(&m(None, 2560), &layout), None);
+        let auto = Layout {
+            mode: LayoutMode::AutoRow,
+            ..layout
+        };
+        assert_eq!(
+            pin(&m(Some(1), 2560), &auto),
+            None,
+            "a stored pin waits for manual"
+        );
     }
 
     #[test]
@@ -292,7 +339,7 @@ mod tests {
     /// No height, so "share space" is x-only.
     #[test]
     fn no_unpinned_member_overlaps_a_sibling_under_any_layout() {
-        // Numerical Recipes LCG — reproducible, no crate.
+        // Knuth MMIX LCG — reproducible, no crate.
         let mut rng: u64 = 0x0bad_f00d_dead_beef;
         let mut next = || {
             rng = rng

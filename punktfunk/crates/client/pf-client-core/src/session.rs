@@ -1,6 +1,6 @@
 //! Session controller: connect, then pump video + stats on a worker thread while a
 //! dedicated audio thread pulls and decodes the audio plane. Audio never waits behind
-//! a video decode. Both feed the UI / PipeWire over channels.
+//! a video decode. Both feed the UI / the audio device over channels.
 //!
 //! The UI keeps the `Arc<NativeClient>` from `Connected` and sends input on it
 //! directly — `NativeClient` is `Sync`. Planes stay one-consumer-per-thread: video
@@ -10,6 +10,8 @@
 //! audio plane in `audio` / `design/hi-res-audio.md`.
 
 use crate::audio;
+pub use crate::host_text::launch_refusal;
+use crate::host_text::{launch_notice, start_line};
 use crate::video::{DecodedFrame, DecodedImage, Decoder};
 use punktfunk_core::client::{ConnectParams, Decoded, NativeClient};
 use punktfunk_core::config::{CompositorPref, GamepadPref, Mode};
@@ -29,6 +31,12 @@ pub struct SessionParams {
     pub mode: Mode,
     /// The size the picture is shown at when `mode` is larger ([`ConnectParams::view`]).
     pub view: Option<(u32, u32)>,
+    /// The size the picture has on the glass, in millimetres ([`ConnectParams::display_mm`]).
+    /// `None` is unknown. [`Self::from_plan`] leaves it so; the presenter fills it from the window.
+    pub display_mm: Option<(u16, u16)>,
+    /// The size of the whole monitor the picture is on ([`ConnectParams::monitor_mm`]), filled
+    /// as `display_mm` is.
+    pub monitor_mm: Option<(u16, u16)>,
     pub compositor: CompositorPref,
     pub gamepad: GamepadPref,
     pub bitrate_kbps: u32,
@@ -49,8 +57,8 @@ pub struct SessionParams {
     /// [`SessionEvent::CodecFallback`] retry sets it. Codec is fixed at Welcome, so a
     /// fresh Hello is the only lever.
     pub exclude_codecs: u8,
-    /// Advertised `quic::VIDEO_CAP_*` bits. Default is 10-bit + HDR; `0` when the user
-    /// turned HDR off. The host still gates the upgrade behind `PUNKTFUNK_10BIT`.
+    /// Advertised `quic::VIDEO_CAP_*` bits, built by `video::video_caps_for`. The host
+    /// still gates the upgrade behind `PUNKTFUNK_10BIT`.
     pub video_caps: u8,
     /// The Full chroma switch as set. `video_caps` holds 4:4:4 only when HEVC 4:4:4
     /// decodes here; a PyroWave session asks on this alone, as it decodes 4:4:4 on any GPU.
@@ -103,10 +111,11 @@ pub struct SessionParams {
     /// refusal before the first frame ends as [`SessionEvent::HostNotReady`].
     pub auto_wake: bool,
     /// When a not-ready host stops being dialed again. `None` on a first dial; the embedder
-    /// sets it on the re-dial, and a pump that finds it set pauses 2 s before dialing.
+    /// sets it on the re-dial, and a pump that finds it set pauses at least
+    /// [`WAKE_REDIAL_PAUSE`](punktfunk_core::reject::WAKE_REDIAL_PAUSE) before dialing.
     pub settle_until: Option<Instant>,
     /// How long the pump waits before it dials. A redial after [`SessionEvent::Lost`] waits
-    /// out `PunktfunkEndReason::redial_delay`; zero on any other dial.
+    /// out the stream's `punktfunk_core::client::Redial`; zero on any other dial.
     pub redial_wait: Duration,
     /// Presenter raises this when it can't display the decoder's hardware frames. The pump
     /// demotes the decoder off that rung and re-requests a keyframe. Decode still succeeds
@@ -174,7 +183,7 @@ pub struct SessionParams {
 
 /// Host, pin, launch, and budget for one dial.
 ///
-/// The pin is the parsed form of the plan's `host.fp_hex`. Device handles stay
+/// The pin is the parsed form of the plan's `host.pin()`. Device handles stay
 /// on [`Probes`]: a plan is serialised across the shell.
 pub struct Dial {
     pub host: String,
@@ -211,10 +220,11 @@ impl SessionParams {
     /// to that panel and the codec. The view is
     /// [`Settings::stream_view`](crate::trust::Settings::stream_view), kept only while the
     /// mode is still larger. Their HDR and pad are already in `settings`
-    /// ([`ResolvedSpec::new`](crate::orchestrate::ResolvedSpec::new)). `exclude_codecs` stays
-    /// 0. `want_444` is the switch; caps carry 4:4:4 only when `hevc_444_hardware` is set
-    /// too. HDR caps need the setting and [`Probes::hdr_enabled`]. The panel volume follows
-    /// the probe alone. `host_screen` becomes the screen wish; a spelling it can't read is none.
+    /// ([`ResolvedSpec::new`](crate::orchestrate::ResolvedSpec::new)).
+    /// `exclude_codecs` stays 0. `want_444` is the switch; caps carry 4:4:4 only when
+    /// `hevc_444_hardware` is set too. HDR caps need the setting, [`Probes::hdr_enabled`]
+    /// and a hardware 10-bit path, and the panel volume rides only with them. `host_screen`
+    /// becomes the screen wish; a spelling it can't read is none.
     pub fn from_plan(
         settings: &crate::trust::Settings,
         clipboard: bool,
@@ -251,6 +261,8 @@ impl SessionParams {
             port: dial.port,
             mode,
             view,
+            display_mm: None,
+            monitor_mm: None,
             compositor: CompositorPref::from_name(&settings.compositor)
                 .unwrap_or(CompositorPref::Auto),
             gamepad: probes.gamepad,
@@ -373,9 +385,9 @@ pub enum SessionEvent {
         refused: Option<punktfunk_core::reject::RejectReason>,
     },
     Ended(Option<String>),
-    /// The link died mid-session (`PunktfunkEndReason::Lost`). Terminal like [`Self::Ended`],
-    /// whose sentence it carries; the embedder redials on `PunktfunkEndReason::redial_delay`'s
-    /// schedule, and one that does not ends as for [`Self::Ended`].
+    /// The link died mid-session (`PunktfunkEndClass::Lost`). Terminal like [`Self::Ended`],
+    /// whose sentence it carries; the embedder redials on its `punktfunk_core::client::Redial`,
+    /// and one that does not ends as for [`Self::Ended`].
     Lost(Option<String>),
     /// The host answered but couldn't start the stream, and [`SessionParams::not_ready`] held.
     /// Terminal; the embedder dials again on the same params with `settle_until` set
@@ -421,9 +433,9 @@ pub fn codec_fallbacks() -> u64 {
 
 /// In-stream microphone mute, shared by the embedder's toggle and the capture
 /// callback. Two flags: `live` is raised only once the uplink is running, so the
-/// indicator tracks a real mute surface. Per session and never persisted — a mute
-/// is a moment, not a preference; a session the player starts begins unmuted, and
-/// a dial the client makes on the player's behalf carries the mute through [`Self::set_muted`].
+/// indicator tracks a real mute surface. [`start`] seeds `muted` from the mute the
+/// player last left ([`Settings::mic_muted`](crate::trust::Settings::mic_muted)); the embedder
+/// saves each toggle there.
 #[derive(Clone, Default)]
 pub struct MicControl {
     muted: Arc<AtomicBool>,
@@ -450,7 +462,7 @@ impl MicControl {
         Some(next)
     }
 
-    /// The mute a redial carries in: written before the uplink runs, read by it once it
+    /// The mute a session starts from: written before the uplink runs, read by it once it
     /// does. `muted` keeps reporting `false` until then, as the indicator should.
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
@@ -487,6 +499,8 @@ pub fn start(params: SessionParams) -> SessionHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_w = stop.clone();
     let mic = MicControl::default();
+    // Before the session thread exists, so no frame leaves ahead of the player's mute.
+    mic.set_muted(crate::trust::Settings::load().mic_muted());
     let mic_w = mic.clone();
     let thread = std::thread::Builder::new()
         .name("punktfunk-session".into())
@@ -516,9 +530,9 @@ pub use crate::audio_format::{
 /// `None` for Opus. The environment wins: `PUNKTFUNK_AUDIO_HIRES` overrides `setting`.
 ///
 /// Grammar: `1`/`true`/`on`/`yes` → 96 kHz/24-bit; `96000` → that rate at 24-bit;
-/// `<48000|96000>/<16|24>` → an explicit pair (`48000/16` is the cheapest lossless
-/// rung — see [`AUDIO_FORMAT_UNSPECIFIED`]). `0`/`off`/`false`/`no` force Opus even
-/// when the setting asks for lossless.
+/// `<rate>/<16|24>` → an explicit pair at any rate the plane carries (`48000/16` is the
+/// cheapest lossless rung — see [`AUDIO_FORMAT_UNSPECIFIED`]). `0`/`off`/`false`/`no`
+/// force Opus even when the setting asks for lossless.
 ///
 /// Unset vs unparseable are not "off". Unset: the setting decides. A typo is warned
 /// and ignored, so the setting still decides — treating garbage as off would silently
@@ -546,7 +560,7 @@ fn resolve_audio_format(env: Option<&str>, setting: &str) -> Option<(u32, u8)> {
                 value = %raw,
                 setting,
                 "PUNKTFUNK_AUDIO_HIRES is not a format this client can ask for — use 1, \
-                 96000, 0, or <48000|96000>/<16|24>; ignoring it and using the audio-format \
+                 96000, 0, or <rate>/<16|24>; ignoring it and using the audio-format \
                  setting instead"
             );
             audio_format_wire(setting)
@@ -572,7 +586,7 @@ enum AudioRequest {
 /// Parse half of [`requested_audio_format`], testable without touching the process
 /// environment.
 fn parse_audio_format(raw: &str) -> AudioRequest {
-    use punktfunk_core::audio::pcm::{BITS_16, BITS_24};
+    use punktfunk_core::audio::pcm::{self, BITS_24};
     let v = raw.trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "0" | "off" | "false" | "no" => return AudioRequest::Legacy,
@@ -581,17 +595,16 @@ fn parse_audio_format(raw: &str) -> AudioRequest {
         "1" | "on" | "true" | "yes" => return AudioRequest::Hires(96_000, BITS_24),
         _ => {}
     }
-    // Both halves are checked against the plane. 44.1 kHz and its multiples are
-    // absent on purpose: they truncate `JitterPolicy`'s integer samples-per-ms.
-    // 48 000/16 is accepted — cheapest lossless rung — which is why the caller
-    // sends unspecified `0`/`0` when nobody asked, not an explicit 48 000/16.
+    // Both halves are checked against the plane's own tables. 48 000/16 is accepted —
+    // cheapest lossless rung — which is why the caller sends unspecified `0`/`0` when
+    // nobody asked, not an explicit 48 000/16.
     let (rate_s, bits_s) = v.split_once('/').unwrap_or((v.as_str(), "24"));
     match rate_s
         .trim()
         .parse::<u32>()
         .ok()
         .zip(bits_s.trim().parse::<u8>().ok())
-        .filter(|&(r, b)| matches!(r, 48_000 | 96_000) && matches!(b, BITS_16 | BITS_24))
+        .filter(|&(r, b)| pcm::rate_is_supported(r) && pcm::depth_is_supported(b))
     {
         Some((r, b)) => AudioRequest::Hires(r, b),
         None => AudioRequest::Unsupported,
@@ -687,92 +700,88 @@ fn dial(
     plan: &ConnectPlan,
     ev_tx: &async_channel::Sender<SessionEvent>,
 ) -> Result<Arc<NativeClient>, SessionEvent> {
-    // Lossless opt-in, filtered by what this box can play. `CLIENT_CAP_AUDIO_HIRES`
-    // means capable *and* the user turned it on — advertising without being able to
-    // render spends 1.5–4.6 Mbps ABR cannot reclaim. `Some` past this block is
-    // "ask", and asking is what sets the bit (`AUDIO_FORMAT_UNSPECIFIED`).
-    let hires = requested_audio_format(&params.audio_format).filter(|&(rate, _)| {
-        if params.audio_channels != 2 {
-            // A hi-res surround frame does not fit one datagram at the default MTU
-            // and this plane is never fragmented. The two settings are independent
-            // overlay keys, and the env override answers to no UI, so this is the
-            // one place both are known.
-            tracing::warn!(
-                channels = params.audio_channels,
-                "lossless audio is stereo-only — a surround frame does not fit one QUIC \
-                 datagram; asking for the default Opus plane instead"
-            );
-            return false;
-        }
-        audio::can_render_at(rate)
-    });
+    // Lossless opt-in, filtered by what this box can play: PCM it can't render spends
+    // megabits ABR can't reclaim. `Some` past here is "ask", which sets the capability
+    // bit (`AUDIO_FORMAT_UNSPECIFIED`). Asked at every channel count: the host picks the
+    // frame that fits its datagram, or answers Opus.
+    let hires = requested_audio_format(&params.audio_format)
+        .filter(|&(rate, _)| audio::can_render_at(rate));
     if let Some((rate, bits)) = hires {
         tracing::info!(rate, bits, "asking the host for the lossless audio plane");
     }
     // This pair is the request: core derives the cap from it being specified, so
     // `None` must reach the wire as unspecified, not as an explicit 48 000/16.
     let (audio_rate_hz, audio_bits) = hires.unwrap_or(AUDIO_FORMAT_UNSPECIFIED);
-    NativeClient::connect(ConnectParams {
-        compositor: params.compositor,
-        gamepad: params.gamepad,
-        bitrate_kbps: plan.bitrate_kbps,
-        pyrowave_bpp_x100: params.pyrowave_bpp_x100,
-        video_caps: plan.video_caps,
-        audio_channels: params.audio_channels,
-        audio_rate_hz,
-        audio_bits,
-        // Legacy coupling: this client decodes either, and only NDL-class sinks need the other.
-        audio_layout: punktfunk_core::audio::AudioLayout::Legacy,
-        video_fit: params.video_fit,
-        // The audio thread reopens its plane on a packet in a new format.
-        reopens_audio: true,
-        video_codecs: plan.advertised_codecs,
-        preferred_codec: plan.preferred,
-        // Env hatch wins so an A/B run can pin an exact peak (`PUNKTFUNK_CLIENT_PEAK_NITS`).
-        display_hdr: punktfunk_core::client::display_hdr_env_override().or(params.display_hdr),
-        client_caps: client_caps(params, plan.pad_audio_on),
-        // Slice-progressive delivery: off — every rung here is fed whole AUs.
-        frame_parts: false,
-        // `Pump::on_frame` rebuilds the decoder on a frame in a new format.
-        rebuilds_decoder: true,
-        launch: params.launch.clone(),
-        profile: params.profile.clone(),
-        // Host's trust-store label. Without it every no-PIN "request access" knock
-        // showed as the fingerprint placeholder "device abcd1234".
-        name: Some(crate::trust::device_name()),
-        pin: params.pin,
-        identity: Some(params.identity.clone()),
-        preset: params.preset_id.as_deref().and_then(|id| {
-            punktfunk_core::quic::SessionPreset::new(id, params.preset.as_deref().unwrap_or(""))
-        }),
-        // What a network check found this host wants, kept on its record: the ask is per
-        // host, and a host that does not read it streams as it always has.
-        // Session stop flag, so cancel reaches a dial that has not landed. Without
-        // it this parks the pump for the whole budget (185 s on a request-access
-        // connect the host holds pending) and cancel cannot be answered until return.
-        cancel: Some(stop.clone()),
-        screen_wish: params.screen_wish.clone(),
-        screens: params.screens.clone(),
-        shows_screens: params.shows_screens,
-        prompts_unlock: params.prompts_unlock,
-        unlock: params
-            .unlock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(),
-        on_pending: Some({
-            let ev_tx = ev_tx.clone();
-            Arc::new(move || {
-                let _ = ev_tx.try_send(SessionEvent::AwaitingApproval);
-            })
-        }),
-        view: params.view,
-        ..ConnectParams::new(
-            &params.host,
-            params.port,
-            params.mode,
-            params.connect_timeout,
-        )
+    let name = params.pin;
+    let pq = name.map(|name| crate::trust::pq_trust(&name)).transpose();
+    pq.and_then(|pq| {
+        NativeClient::connect(ConnectParams {
+            compositor: params.compositor,
+            gamepad: params.gamepad,
+            bitrate_kbps: plan.bitrate_kbps,
+            pyrowave_bpp_x100: params.pyrowave_bpp_x100,
+            video_caps: plan.video_caps,
+            audio_channels: params.audio_channels,
+            audio_rate_hz,
+            audio_bits,
+            // Legacy coupling: this client decodes either, and only NDL-class sinks need the other.
+            audio_layout: punktfunk_core::audio::AudioLayout::Legacy,
+            video_fit: params.video_fit,
+            // The audio thread reopens its plane on a packet in a new format.
+            reopens_audio: true,
+            video_codecs: plan.advertised_codecs,
+            preferred_codec: plan.preferred,
+            // Env hatch wins so an A/B run can pin an exact peak (`PUNKTFUNK_CLIENT_PEAK_NITS`).
+            display_hdr: punktfunk_core::client::display_hdr_env_override().or(params.display_hdr),
+            client_caps: client_caps(params, plan.pad_audio_on),
+            // Slice-progressive delivery: off — every rung here is fed whole AUs.
+            frame_parts: false,
+            // `Pump::on_frame` rebuilds the decoder on a frame in a new format.
+            rebuilds_decoder: true,
+            launch: params.launch.clone(),
+            profile: params.profile.clone(),
+            // Host's trust-store label. `None` knocks as the placeholder "device abcd1234".
+            name: Some(crate::trust::device_name()),
+            pin: params.pin,
+            identity: Some(params.identity.clone()),
+            pq: pq.flatten(),
+            preset: params.preset_id.as_deref().and_then(|id| {
+                punktfunk_core::quic::SessionPreset::new(id, params.preset.as_deref().unwrap_or(""))
+            }),
+            // Session stop flag, so cancel reaches a dial that has not landed. Without
+            // it this parks the pump for the whole budget (`REQUEST_ACCESS_TIMEOUT` on a
+            // request-access connect the host holds pending) and cancel waits for the return.
+            cancel: Some(stop.clone()),
+            screen_wish: params.screen_wish.clone(),
+            screens: params.screens.clone(),
+            shows_screens: params.shows_screens,
+            prompts_unlock: params.prompts_unlock,
+            unlock: params
+                .unlock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+            on_pending: Some({
+                let ev_tx = ev_tx.clone();
+                Arc::new(move || {
+                    let _ = ev_tx.try_send(SessionEvent::AwaitingApproval);
+                })
+            }),
+            view: params.view,
+            display_mm: params.display_mm,
+            monitor_mm: params.monitor_mm,
+            ..ConnectParams::new(
+                &params.host,
+                params.port,
+                params.mode,
+                params.connect_timeout,
+            )
+        })
+    })
+    .inspect(|c| {
+        if let (Some(name), Some(pin)) = (name, c.pq_pin) {
+            crate::trust::keep_pq_pin(&name, pin);
+        }
     })
     .map(Arc::new)
     .map_err(|e| {
@@ -835,9 +844,9 @@ fn open_decoder_for(
     connector: &NativeClient,
 ) -> anyhow::Result<Decoder> {
     let stream_format = stream_format_of(format);
-    // A negotiated PyroWave session decodes on the presenter's device — reachable
-    // only through the explicit preference above, so failing here is failing an
-    // opted-in experiment.
+    // A negotiated PyroWave session decodes on the presenter's device. Only a preference
+    // picks PyroWave (this client's `preferred_codec`, or the host's Encoder pin when that
+    // is 0), so a failure here is a failed opt-in.
     #[cfg(all(any(target_os = "linux", windows), feature = "pyrowave"))]
     let built = if format.codec == punktfunk_core::quic::CODEC_PYROWAVE {
         // Wavelet bitstream has no VUI: the format's colour signalling is the stream's
@@ -985,6 +994,8 @@ enum HwDone {
 struct InFlight {
     hw: HwDone,
     received_ns: u64,
+    /// The decoder call returned, its pixels maybe still on the GPU.
+    returned_ns: u64,
     pts_ns: u64,
     /// The host re-encoded the picture already sent (`USER_FLAG_REPEAT`).
     repeat: bool,
@@ -1023,7 +1034,8 @@ fn wait_hw_done(decoder: &mut crate::video::Decoder, hw: &HwDone) {
 }
 
 /// Hand one decoded picture on, its pixels done: stamp `decoded`, send it (newest wins),
-/// report received → pixels done to the HUD and the ABR.
+/// report received → pixels done to the HUD and the ABR, and received → decoder returned as
+/// Moonlight's decoding time.
 fn hand_on(
     p: InFlight,
     frame_tx: &async_channel::Sender<DecodedFrame>,
@@ -1039,6 +1051,7 @@ fn hand_on(
             let sent = frame_tx.force_send(DecodedFrame {
                 pts_ns: p.pts_ns,
                 decoded_ns,
+                returned_ns: p.returned_ns,
                 repeat: p.repeat,
                 image,
             });
@@ -1052,6 +1065,9 @@ fn hand_on(
     }
     let us = span_ns / 1000;
     connector.hud().note_decode_us(us, false);
+    connector
+        .hud()
+        .note_moonlight_decode_us(p.returned_ns.saturating_sub(p.received_ns) / 1000);
     if wants_decode {
         connector.report_decode_us(us.min(u32::MAX as u64) as u32);
     }
@@ -1146,6 +1162,8 @@ fn screen_pump(
     crate::audio_rt::boost_and_log("screen-decode");
     let mut decoder: Option<Decoder> = None;
     let mut current = None;
+    // The index after the newest frame seen: a frame past it follows a loss.
+    let mut expected: Option<u32> = None;
     // A window opened mid-stream starts at a keyframe that names the format.
     connector.request_screen_keyframe(screen);
     while !stop.load(Ordering::SeqCst) {
@@ -1180,12 +1198,21 @@ fn screen_pump(
         let Some(dec) = decoder.as_mut() else {
             continue;
         };
+        let ahead = expected.map_or(0, |e| frame.frame_index.wrapping_sub(e));
+        if ahead < u32::MAX / 2 {
+            if ahead > 0 {
+                dec.lost_before();
+            }
+            expected = Some(frame.frame_index.wrapping_add(1));
+        }
         match dec.decode_au(frame.data, frame.flags, frame.complete) {
             Ok(Some(image)) => {
+                let returned_ns = now_ns();
                 wait_hw_done(dec, &hw_done_of(&image));
                 let _ = frame_tx.force_send(DecodedFrame {
                     pts_ns: frame.pts_ns,
                     decoded_ns: now_ns(),
+                    returned_ns,
                     repeat: false,
                     image,
                 });
@@ -1318,6 +1345,7 @@ fn pump(
         not_ready: false,
         debug_reconfig,
         pump_start,
+        pq_pin_unkept: connector.pq_pin,
         access,
         planes,
         decoder,
@@ -1345,11 +1373,15 @@ fn av1_intake(codec: u8) -> Option<crate::video::av1_intake::Av1Intake> {
     (codec == punktfunk_core::quic::CODEC_AV1).then(Default::default)
 }
 
-/// What the pump does after one AU.
+/// How long a session looks for the app's record of the host to save the host's ML-DSA-87
+/// pin on. An app saves a host first reached by a session as the first frame shows.
+const PQ_PIN_KEEP_WAIT: Duration = Duration::from_secs(30);
+
 /// How long a codec ask may go unanswered before the session redials without the codec. A
 /// rebuild at the host is a pipeline swap: hundreds of milliseconds.
 const CODEC_ASK_WAIT: Duration = Duration::from_secs(3);
 
+/// What the pump does after one AU.
 enum Pass {
     /// Run the end-of-pass drains, then pull the next frame.
     Drain,
@@ -1386,6 +1418,10 @@ struct Pump {
     /// The `PUNKTFUNK_DEBUG_RECONFIGURE` switch still to send, and when.
     debug_reconfig: Option<(Mode, Duration)>,
     pump_start: Instant,
+    /// The host's ML-DSA-87 pin until a record here holds it. The app writes a host first
+    /// reached by this session when the session is ready, and the device's P-256 certificate
+    /// may already be retired then.
+    pq_pin_unkept: Option<punktfunk_core::client::PqPin>,
     access: crate::access::SessionAccess,
     planes: PlaneThreads,
     decoder: Decoder,
@@ -1529,16 +1565,28 @@ impl Pump {
         });
     }
 
-    /// One AU off the wire: order it, decode it, then demote or ask for a keyframe as
-    /// the decoder says.
+    /// One AU off the wire: move the decoder to a new format, order the AU, decode it, then
+    /// demote or ask for a keyframe as the decoder says.
     fn on_frame(&mut self, frame: Frame) -> Pass {
         if let Some(format) = frame.new_format {
             self.codec_ask = None;
             self.av1 = av1_intake(format.codec);
-            if let Err(e) = self
-                .decoder
-                .reformat(format.codec, stream_format_of(&format))
-            {
+            // The ladder has no PyroWave rung, and a PyroWave decoder keeps the colour it
+            // opened with: an HDR switch opens a new one.
+            let moved = if format.codec == punktfunk_core::quic::CODEC_PYROWAVE {
+                let (mode, vulkan) = (self.connector.mode(), self.params.vulkan.as_ref());
+                open_decoder_for(&format, mode, &self.params.decoder, vulkan, &self.connector).map(
+                    |mut decoder| {
+                        let wake = self.connector.clone();
+                        decoder.set_decode_wake(Arc::new(move || wake.kick_frame_wait()));
+                        self.decoder = decoder;
+                    },
+                )
+            } else {
+                self.decoder
+                    .reformat(format.codec, stream_format_of(&format))
+            };
+            if let Err(e) = moved {
                 return self.fall_back(decode_end(&e, format.codec, self.advertised_codecs));
             }
         } else if self.codec_ask.is_some() {
@@ -1548,7 +1596,7 @@ impl Pump {
         // Reassembly completion, stamped by the core session as the AU crossed
         // `poll_frame`. Stamping here at the pull would fold pre-decode queue
         // wait into `host+network` (client backlog looking like network).
-        // 0 = a core predating the stamp; fall back to the pull instant.
+        // 0 = not stamped; fall back to the pull instant.
         let received_ns = if frame.received_ns > 0 {
             frame.received_ns
         } else {
@@ -1563,6 +1611,9 @@ impl Pump {
         );
         if !arrival.admit {
             return Pass::Skip;
+        }
+        if arrival.gap > 0 {
+            self.decoder.lost_before();
         }
         if let Some(d) = self.au_dump.as_mut() {
             if !d.write(&frame.data, frame.flags, frame.complete) {
@@ -1686,9 +1737,10 @@ impl Pump {
         Pass::Drain
     }
 
-    /// A decoded picture: settle the freeze gate, note its size, then hand the previous frame
-    /// in flight on before this one is handed on or queued.
+    /// A decoded picture, stamped as the decoder returned it: settle the freeze gate, note its
+    /// size, then hand the previous frame in flight on before this one is handed on or queued.
     fn on_decoded(&mut self, image: DecodedImage, frame: &Frame, received_ns: u64) {
+        let returned_ns = now_ns();
         let evidence = image.anchor_evidence();
         if evidence == punktfunk_core::reanchor::AnchorEvidence::ReferencesDamaged
             && frame.flags & punktfunk_core::packet::USER_FLAG_RECOVERY_ANCHOR != 0
@@ -1736,6 +1788,7 @@ impl Pump {
         let next = InFlight {
             hw: hw_fence,
             received_ns,
+            returned_ns,
             pts_ns: frame.pts_ns,
             repeat: self.marks_repeats
                 && frame.flags & punktfunk_core::packet::USER_FLAG_REPEAT != 0,
@@ -1756,27 +1809,24 @@ impl Pump {
         }
     }
 
-    /// The connector closed. `None` means normal finish to every embedder; only an
-    /// ending that went wrong carries a message.
+    /// The connector closed, read as its [`end_class`](NativeClient::end_class). `None` means
+    /// normal finish to every embedder; only an ending that went wrong carries a message. A
+    /// typed close names itself, in the host's sentence when it sent one.
     fn on_closed(&mut self) -> Option<String> {
-        use punktfunk_core::client::PunktfunkEndReason as End;
-        // A typed mid-session rejection names itself — access expiry would
-        // otherwise file under HostError as "the host ended with an error".
-        if let Some(reason) = self.connector.end_reject() {
-            self.not_ready = self.params.not_ready(Some(reason), self.total_frames);
-            return Some(crate::trust::reject_message(
-                reason,
-                self.connector.end_reject_said(),
-            ));
-        }
-        match self.connector.end_reason() {
-            End::GameExited => None,
-            End::Local | End::HostEnded => None,
+        use punktfunk_core::client::PunktfunkEndClass as End;
+        match self.connector.end_class() {
+            End::AccessExpired | End::Rejected => {
+                let reason = self.connector.end_reject()?;
+                self.not_ready = self.params.not_ready(Some(reason), self.total_frames);
+                Some(crate::trust::reject_message(
+                    reason,
+                    self.connector.end_reject_words(),
+                ))
+            }
+            End::GameExited | End::Local | End::HostEnded => None,
             End::HostError => Some(pf_l10n::client::ended_host_error().to_string()),
             End::Lost => Some(pf_l10n::client::ended_lost().to_string()),
-            // No verdict (older core, or the close raced the read): keep this
-            // arm's historic wording rather than inventing a new one.
-            End::None => Some(pf_l10n::client::ended_closed().to_string()),
+            End::Unknown => Some(pf_l10n::client::ended_closed().to_string()),
         }
     }
 
@@ -1801,7 +1851,20 @@ impl Pump {
             decoder: self.dec_path,
             health: self.decoder.decode_health(),
         }));
+        if self.pump_start.elapsed() < PQ_PIN_KEEP_WAIT {
+            self.keep_pq_pin();
+        }
         self.window_start = Instant::now();
+    }
+
+    /// Save the host's ML-DSA-87 pin on its record here, once one exists.
+    fn keep_pq_pin(&mut self) {
+        let name = &self.connector.host_fingerprint;
+        if let Some(pin) = self.pq_pin_unkept
+            && crate::trust::keep_pq_pin(name, pin)
+        {
+            self.pq_pin_unkept = None;
+        }
     }
 
     /// Pick the terminal event, log the reason it carries, then [`end_session`]. The
@@ -1812,8 +1875,8 @@ impl Pump {
             self.connector
                 .set_au_memory(Arc::new(punktfunk_core::au::HeapPool::default()));
         }
-        let lost = self.connector.end_reason() == punktfunk_core::client::PunktfunkEndReason::Lost
-            && self.connector.end_reject().is_none();
+        self.keep_pq_pin();
+        let lost = self.connector.end_class() == punktfunk_core::client::PunktfunkEndClass::Lost;
         let last = match self.codec_fallback.take() {
             Some(ev) => ev,
             None if self.not_ready => SessionEvent::HostNotReady(end.unwrap_or_default()),
@@ -1855,7 +1918,7 @@ fn end_session(
     // About to drop the uplink — stop claiming a mute surface, so an embedder still
     // holding the handle cannot draw a muted mic that no longer exists.
     mic.set_live(false);
-    // Each exits within its own pull timeout once `stop` is set.
+    // Each checks `stop` between pulls.
     if let Some(p) = planes {
         for t in [
             p.audio_thread.take(),
@@ -1887,20 +1950,6 @@ struct WindowNotices {
     launch_told: Option<punktfunk_core::quic::LaunchOutcome>,
     /// What the first window owes about the screen ([`start_line`]), until it says it.
     start_unsaid: Option<String>,
-}
-
-/// The one line a session owes about its screen at start: that it is another device's, else
-/// why it is not the one asked ([`crate::host_text::screen_wish_line`]). One, because the
-/// presenter shows one notice at a time; the shared screen explains a lost wish too.
-fn start_line(
-    shared: bool,
-    wish: Option<&punktfunk_core::quic::v2::hello::ScreenWish>,
-    echo: Option<punktfunk_core::quic::v2::hello::RoleEcho>,
-) -> Option<String> {
-    if shared {
-        return Some(pf_l10n::client::notice_shared_screen().into());
-    }
-    crate::host_text::screen_wish_line(wish, echo?.reason)
 }
 
 impl WindowNotices {
@@ -1945,23 +1994,6 @@ impl WindowNotices {
         }
         notices
     }
-}
-
-/// The line a launch verdict owes the player: the host's message in this app's language when it
-/// names one this build has, else its English. `None` when the player got their game.
-fn launch_notice(outcome: &punktfunk_core::quic::LaunchOutcome) -> Option<String> {
-    if !outcome.kind.needs_telling()
-        || (outcome.message.is_empty() && outcome.message_id.is_empty())
-    {
-        return None;
-    }
-    let params: Vec<(&str, &str)> = outcome
-        .message_params
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let said = crate::host_text::word(&outcome.message_id, &params, &outcome.message);
-    (!said.is_empty()).then_some(said)
 }
 
 /// The terminal event when `e` says the negotiated codec ran out of decode rungs;
@@ -2022,7 +2054,7 @@ fn codec_fallback_event(
     }
 }
 
-/// Dedicated audio thread: owns decoder, scratch, and PipeWire player, and blocks
+/// Dedicated audio thread: owns decoder, scratch, and the audio player, and blocks
 /// on `next_audio` (the plane's single consumer). Decoded chunks are Vecs recycled
 /// from the player's pool — steady state allocates nothing. A muted stream still
 /// decodes and still queues, in silence: the device never closes, so a toggle costs
@@ -2283,6 +2315,7 @@ fn parse_debug_reconfigure(s: &str) -> Option<(Mode, Duration)> {
         width: w.trim().parse().ok()?,
         height: h.trim().parse().ok()?,
         refresh_hz: hz.trim().parse().ok()?,
+        refresh_mhz: 0,
     };
     Some((mode, Duration::from_secs(secs_s.trim().parse().ok()?)))
 }
@@ -2327,19 +2360,25 @@ mod tests {
             AudioRequest::Hires(48_000, BITS_16)
         );
         assert_ne!(parse_audio_format("48000/16"), AudioRequest::Legacy);
+        // The 44.1 kHz family is on the plane too.
+        assert_eq!(
+            parse_audio_format("44100"),
+            AudioRequest::Hires(44_100, BITS_24)
+        );
+        assert_eq!(
+            parse_audio_format("176400/16"),
+            AudioRequest::Hires(176_400, BITS_16)
+        );
         // "Not asking" must never reach the wire as a format, or every ordinary
         // session would advertise hi-res.
         assert_eq!(AUDIO_FORMAT_UNSPECIFIED, (0, 0));
     }
 
     /// Refuse rungs the plane cannot carry here, where the user can be told.
-    /// 44.1 kHz looks reasonable; it truncates `JitterPolicy`'s integer samples-per-ms.
     #[test]
     fn the_hires_opt_in_refuses_what_the_plane_cannot_carry() {
         for bad in [
-            "44100",
-            "44100/24",
-            "88200/24",
+            "22050",
             "192000/24",
             "48000/32",
             "96000/8",
@@ -2363,29 +2402,30 @@ mod tests {
     #[test]
     fn the_audio_format_setting_speaks_the_cross_client_spellings() {
         use punktfunk_core::audio::pcm::BITS_24;
-        assert_eq!(AUDIO_FORMAT_OPUS, "opus");
-        assert_eq!(AUDIO_FORMAT_LOSSLESS_48, "lossless48");
-        assert_eq!(AUDIO_FORMAT_LOSSLESS_96, "lossless96");
         assert_eq!(
             AUDIO_FORMATS.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
             [
-                AUDIO_FORMAT_OPUS,
-                AUDIO_FORMAT_LOSSLESS_48,
-                AUDIO_FORMAT_LOSSLESS_96
+                "opus",
+                "lossless441",
+                "lossless48",
+                "lossless882",
+                "lossless96",
+                "lossless1764"
             ]
         );
 
         assert_eq!(audio_format_wire(AUDIO_FORMAT_OPUS), None);
-        // Both lossless rows are 24-bit: 16-bit PCM would spend 1.5 Mbps to sound
+        // Every lossless row is 24-bit: 16-bit PCM would spend 1.5 Mbps to sound
         // like the 256 kbps Opus it replaces, which is why no row offers it.
-        assert_eq!(
-            audio_format_wire(AUDIO_FORMAT_LOSSLESS_48),
-            Some((48_000, BITS_24))
-        );
-        assert_eq!(
-            audio_format_wire(AUDIO_FORMAT_LOSSLESS_96),
-            Some((96_000, BITS_24))
-        );
+        for (setting, rate_hz) in [
+            ("lossless441", 44_100),
+            ("lossless48", 48_000),
+            ("lossless882", 88_200),
+            ("lossless96", 96_000),
+            ("lossless1764", 176_400),
+        ] {
+            assert_eq!(audio_format_wire(setting), Some((rate_hz, BITS_24)));
+        }
         // A newer client's row, and a corrupted store: Opus, never a refused connect.
         assert_eq!(audio_format_wire("lossless192"), None);
         assert_eq!(audio_format_wire(""), None);
@@ -2426,7 +2466,10 @@ mod tests {
             resolve_audio_format(Some("96 kHz"), AUDIO_FORMAT_LOSSLESS_48),
             Some((48_000, BITS_24))
         );
-        assert_eq!(resolve_audio_format(Some("44100"), AUDIO_FORMAT_OPUS), None);
+        assert_eq!(
+            resolve_audio_format(Some("192000"), AUDIO_FORMAT_OPUS),
+            None
+        );
     }
 
     #[test]
@@ -2473,9 +2516,9 @@ mod tests {
         assert_eq!(mic.toggle(), None);
     }
 
-    /// A redial carries the player's mute in before its uplink runs; the uplink reads it.
+    /// A session starts from the player's saved mute before its uplink runs; the uplink reads it.
     #[test]
-    fn a_carried_mute_waits_for_the_uplink() {
+    fn a_saved_mute_waits_for_the_uplink() {
         let mic = MicControl::default();
         mic.set_muted(true);
         assert!(!mic.muted(), "nothing live, nothing to show");
@@ -2493,6 +2536,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         }
     }
 
@@ -2541,31 +2585,6 @@ mod tests {
             ["You're sharing this screen. Its size was set by the first device to connect."]
         );
         assert!(w.tick(0, 120, 0, mode_1080p(), None).is_empty());
-    }
-
-    /// A preset's wish the host did not grant is said at start; a granted one, a session with
-    /// no echo, and a shared screen's say nothing of it.
-    #[test]
-    fn a_lost_screen_wish_is_said_at_start() {
-        use punktfunk_core::quic::v2::hello::{Role, RoleEcho, RoleReason, ScreenWish};
-        let echo = |reason| {
-            Some(RoleEcho {
-                role: Some(Role::Main),
-                reason,
-            })
-        };
-        let second = Some(&ScreenWish::Second);
-        assert_eq!(
-            start_line(false, second, echo(RoleReason::NotAllowed)).as_deref(),
-            Some("Second screen wasn't applied: this host decides the screen for this device.")
-        );
-        assert_eq!(start_line(false, second, echo(RoleReason::AsAsked)), None);
-        assert_eq!(start_line(false, second, None), None, "an older host");
-        assert_eq!(
-            start_line(true, second, echo(RoleReason::NotAllowed)),
-            start_line(true, None, None),
-            "the shared screen is the one line"
-        );
     }
 
     /// The preset's `host_screen` is the dial's wish; a spelling the wire can't carry is none.
@@ -2670,32 +2689,6 @@ mod tests {
         );
     }
 
-    /// A verdict that names its message reads in the app's language; one from a newer host, or
-    /// from an old one, reads as the host's English.
-    #[test]
-    fn a_launch_verdict_is_worded_by_its_message() {
-        use punktfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind};
-        let failed = |id: &str| {
-            LaunchOutcome::new(LaunchOutcomeKind::Failed, "The host's English.")
-                .worded(id, &[("title", "Quail"), ("seconds", "4")])
-        };
-        let known = failed("launch_closed_at_once");
-        assert_eq!(
-            launch_notice(&known).as_deref(),
-            Some("Couldn't start Quail \u{2014} it closed again after 4 s.")
-        );
-        pf_l10n::with_language("en-XA", || {
-            let said = launch_notice(&known).unwrap();
-            assert!(said.starts_with('[') && said.contains("Quail"), "{said}");
-        });
-        assert_eq!(
-            launch_notice(&failed("launch_from_a_newer_host")).as_deref(),
-            Some("The host's English.")
-        );
-        let spawned = LaunchOutcome::new(LaunchOutcomeKind::Spawned, "Started.");
-        assert_eq!(launch_notice(&spawned), None);
-    }
-
     /// HEVC reconnect as the terminal event both refusal sites produce. Pins that
     /// the retry never re-offers the failed codec, the message is user-facing, and
     /// the counter moves once per occurrence.
@@ -2726,7 +2719,7 @@ mod tests {
                 assert_eq!(retry_caps, CODEC_H264);
                 // Toast for a person: names the codec and says what happens next.
                 assert!(msg.contains("HEVC"), "{msg}");
-                assert!(msg.contains("reconnect"), "{msg}");
+                assert!(msg.contains("Reconnecting"), "{msg}");
             }
             _ => panic!("expected a CodecFallback"),
         }

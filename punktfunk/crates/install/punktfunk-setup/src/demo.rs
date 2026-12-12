@@ -87,7 +87,7 @@ fn box_of(id: &str, pretty: &str, version: &str, family: Family, docs: &str) -> 
 
 fn installed(mut facts: Facts, channel: Channel) -> Facts {
     facts.installed_pf = match facts.family {
-        Family::Dnf => vec![
+        Family::Dnf | Family::Zypper => vec![
             "punktfunk".into(),
             "punktfunk-web".into(),
             "punktfunk-scripting".into(),
@@ -232,7 +232,7 @@ impl CommandRunner for DemoRunner {
     }
 }
 
-/// Command index of the named phase's first command. Title prefix, case-insensitive.
+/// Command index of the named phase's first command. Title substring, case-insensitive.
 pub fn fail_index(plan: &Plan, phase: &str) -> Option<usize> {
     let needle = phase.to_lowercase();
     let mut command = 0usize;

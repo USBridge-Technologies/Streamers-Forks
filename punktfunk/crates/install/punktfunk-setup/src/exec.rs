@@ -1,12 +1,13 @@
-//! Stage four: run a `Plan`. Echo, sudo shim, no-confirm rewrites, TTY stdin, per-step results.
+//! Stage four: run a `Plan`. Echo, no-confirm rewrites, TTY stdin, per-step results.
 //!
 //! `--dry-run` walks the same code and returns before the spawn, so what dry-run prints
 //! is what a real run executes. There is no second rendering path to drift.
 //!
-//! Four `StepAction`s resolve here rather than in `plan`, because each needs something
-//! the previous step created: apt madison pins need the rewritten repo, pacman's
-//! availability split needs the `-Sy`, and the unit enable needs the user manager
-//! linger may have just made. See `design/installer-v2.md`.
+//! Some `StepAction`s resolve here rather than in `plan`, because each needs something
+//! an earlier step created: apt madison pins need the rewritten repo, pacman's
+//! availability split needs the `-Sy`, the unit enable needs the user manager linger may
+//! have just made, and the cert trust needs the file the host mints on its first start.
+//! See `design/installer-v2.md`.
 
 use pf_l10n::tools as t;
 
@@ -17,13 +18,29 @@ use crate::seam::{BasePaths, CommandRunner, Stdin};
 use crate::ui::Reporter;
 
 /// A package manager must not stop for its own confirmation: running the installer is the
-/// consent, and the settings screen already listed what it installs. Ported verbatim from the
-/// sh installer's `--yes` rewrite table; `-Syu` is tested before `-S` so it wins.
-const NONINTERACTIVE: [(&str, &str); 11] = [
+/// consent, and the settings screen already listed what it installs. A command takes the first
+/// entry whose prefix it starts with; no two entries match the same command.
+const NONINTERACTIVE: [(&str, &str); 15] = [
     ("flatpak install --user ", "flatpak install --user -y "),
     ("flatpak uninstall --user ", "flatpak uninstall --user -y "),
     ("sudo apt install ", "sudo apt install -y "),
     ("sudo dnf install ", "sudo dnf install -y "),
+    (
+        "sudo zypper --gpg-auto-import-keys refresh ",
+        "sudo zypper --non-interactive --gpg-auto-import-keys refresh ",
+    ),
+    (
+        "sudo zypper install ",
+        "sudo zypper --non-interactive install ",
+    ),
+    (
+        "sudo zypper dist-upgrade ",
+        "sudo zypper --non-interactive dist-upgrade ",
+    ),
+    (
+        "sudo zypper remove ",
+        "sudo zypper --non-interactive remove ",
+    ),
     ("sudo pacman -Syu ", "sudo pacman -Syu --noconfirm "),
     ("sudo pacman -S ", "sudo pacman -S --noconfirm "),
     ("sudo dnf distro-sync ", "sudo dnf distro-sync -y "),
@@ -196,7 +213,8 @@ impl Executor<'_> {
     }
 
     /// Chromium reads the per-user NSS store, so one `certutil -A` there makes the console open
-    /// with no security warning. Firefox keeps its own store and still shows one. The host
+    /// with no security warning. Firefox keeps its own store and still shows one. The cert is a
+    /// trusted peer (`P,,`), never a CA: the host key must not vouch for any other site. The host
     /// mints `native-cert.pem` on its first start, after the unit enable returns, so this
     /// waits for the file. Delete-then-add so a re-minted identity replaces the old trust.
     fn trust_cert(&self, facts: &Facts, outcome: &Outcome) -> Result<bool, Failed> {
@@ -204,10 +222,11 @@ impl Executor<'_> {
         let db = self.paths.home.join(".pki/nssdb");
         let shown = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
         let db_arg = format!("sql:{}", shown(&db));
-        let cmd = format!(
-            "certutil -A -d {db_arg} -n {CERT_NICK} -t C,, -i {}",
-            shown(&cert)
-        );
+        let cert_arg = shown(&cert);
+        let add = [
+            "-A", "-d", &db_arg, "-n", CERT_NICK, "-t", "P,,", "-i", &cert_arg,
+        ];
+        let cmd = format!("certutil {}", add.join(" "));
         if self.opts.dry {
             self.ui.plus(&cmd);
             return Ok(true);
@@ -248,23 +267,7 @@ impl Executor<'_> {
             .run
             .probe("certutil", &["-D", "-d", &db_arg, "-n", CERT_NICK]);
         self.ui.plus(&cmd);
-        let added = self
-            .run
-            .probe(
-                "certutil",
-                &[
-                    "-A",
-                    "-d",
-                    &db_arg,
-                    "-n",
-                    CERT_NICK,
-                    "-t",
-                    "C,,",
-                    "-i",
-                    &shown(&cert),
-                ],
-            )
-            .is_some_and(|o| o.ok());
+        let added = self.run.probe("certutil", &add).is_some_and(|o| o.ok());
         if added {
             self.ui.ok(t::setup_cert_trusted());
         } else {
@@ -482,7 +485,7 @@ mod tests {
         );
     }
 
-    // -Syu is not a prefix of -S; the -Syu rule is first. Reverse them and `-Syu` gets `--noconfirm` twice.
+    // The entries are disjoint prefixes and the first match returns, so `-Syu` gets one flag.
     #[test]
     fn syu_is_rewritten_once_not_twice() {
         let once = noninteractive("sudo pacman -Syu punktfunk-host");

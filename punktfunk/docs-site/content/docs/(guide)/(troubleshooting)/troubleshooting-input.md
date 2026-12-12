@@ -27,6 +27,21 @@ and the host's layout picks the character.
   Game Mode on an older `punktfunk-gamescope` still types US, and the host log warns
   `this build ignores XKB_DEFAULT_*`. [Update](/docs/updating) it.
 
+### The pointer is too fast or too slow
+
+In **Capture (games)** the host treats your mouse as one plugged into it, so the speed is the
+host's mouse setting; [Pointer speed](/docs/input#pointer-speed) lists where each host keeps it.
+In a game, change the game's sensitivity or your mouse's DPI: the game reads the mouse's counts
+and skips the pointer setting, on the host as well.
+
+On a Linux host the log line `asked the compositor whether it reads uinput devices` says
+whether the stream's mouse is in use. Two switches in [`host.env`](/docs/configuration), read
+when the host starts:
+
+- `PUNKTFUNK_MOUSE=0` moves the pointer one pixel a count again, with no acceleration.
+- `PUNKTFUNK_MOUSE=1` uses the mouse on a desktop that reads input devices and answered
+  `reads_uinput=false`. On a headless session it leaves the pointer dead.
+
 ## Controllers
 
 ### A controller is detected but games don't see it (Linux)
@@ -87,9 +102,29 @@ is older than the host gives it an Xbox 360 pad until the driver is reinstalled.
 needs Valve's Bluetooth firmware, which Steam installs over its cable; pair it in your device's
 Bluetooth settings by holding Y while you press the Steam button.
 
+### My controller stopped working at the PC
+
+It is given to a profile, and the PC's desktop doesn't see a controller a profile has. On
+**Profiles**, set **Used by** on its row of **Controllers on this host** to **This host**; it
+reconnects once. To play it on that profile's seat instead, start the seat.
+[Give a controller plugged into the PC to a profile](/docs/profiles#give-a-controller-plugged-into-the-pc-to-a-profile)
+has the rest.
+
+### A controller I gave to a profile doesn't work in its games
+
+Check these in order:
+
+- The profile's seat must be running. While it is stopped, nobody can use the controller. Start
+  the seat from the profile's card on **Profiles**.
+- A controller without a serial number is recognised by its USB port. Plug it back into the port
+  it was in when you gave it.
+- Only USB controllers can be given. Bluetooth controllers paired to the PC aren't covered.
+- On Linux, on an older install, reinstall the `punktfunk-seats` package so its udev rule is
+  current. `sudo punktfunk-seats doctor` says when it isn't.
+
 ### A controller plugged into the PC shows up on a seat (Windows)
 
-The PC's host marks every controller plugged into it for the console session, so seats don't
+Punktfunk marks every controller plugged into the PC for the console session, so seats don't
 list it. If a seat still does, the host isn't running on the PC: restart it from the console.
 What Windows does past that mark is under
 [Seats](/docs/windows-seats#a-controller-plugged-into-the-pc-appears-on-a-seat).

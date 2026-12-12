@@ -31,7 +31,8 @@ internal class StreamPlanes(
     private val ui: StreamUi,
     private val isTv: Boolean,
     private val isChromeOs: Boolean,
-    private val streamHz: Int,
+    /** The stream's exact rate in hertz, 59.94 where the host delivers that; 0 = unknown. */
+    private val streamHz: Float,
     private val streamSize: Pair<Int, Int>?,
 ) {
     private val handle = session.handle
@@ -64,6 +65,14 @@ internal class StreamPlanes(
         Executors.newSingleThreadExecutor { r -> Thread(r, "pf-mic-start").apply { isDaemon = true } }
     private val micGen = AtomicInteger(0)
 
+    /** The player's mode id the session's TV pin decided from; 0 off a TV or outside low-latency mode. */
+    private fun tvPlayerMode(): Int =
+        if (isTv && lowLatencyMode) (context as? MainActivity)?.tvModePin?.playerMode ?: 0 else 0
+
+    /** The [MatchContentRate] the session's TV pin decided under; only read beside a [tvPlayerMode]. */
+    private fun tvMatch(): MatchContentRate =
+        (context as? MainActivity)?.tvModePin?.match ?: MatchContentRate.SEAMLESS
+
     /** Starts video on [holder]'s surface, then audio, then the mic when it is wanted and granted. */
     fun surfaceCreated(holder: SurfaceHolder, view: SurfaceView) {
         // Ends the keep-alive's drain, if one runs: the decode thread takes the frame queue back.
@@ -78,14 +87,19 @@ internal class StreamPlanes(
             choice?.name ?: "",
             lowLatencyMode,
             choice?.lowLatencyFeature ?: false,
+            choice?.pixelRate ?: 0,
             isTv,
             isChromeOs,
             settings.presentPriorityWire(),
             settings.smoothBuffer,
             // The panel's refresh from the mode TABLE: display.refreshRate reports a per-uid
-            // override, not the panel. Fallback: the live rate.
-            view.display?.streamPanelFps(streamHz, streamSize)?.takeIf { it > 0 }
+            // override, not the panel. A TV in low-latency mode reads it from the mode its pin
+            // decided from ([MainActivity.setTvStreamMode]). Fallback: the live rate.
+            view.display?.streamPanelFps(streamHz, streamSize, tvPlayerMode(), tvMatch())
+                ?.takeIf { it > 0 }
                 ?: (view.display?.refreshRate ?: 0f).roundToInt(),
+            view.display?.appVsyncOffsetNanos ?: 0L,
+            view.display?.presentationDeadlineNanos ?: 0L,
             // The view's on-screen size, the space the ASurfaceControl layer composites in. 0
             // before layout, and native falls back to the window buffer size.
             view.width,
@@ -116,7 +130,7 @@ internal class StreamPlanes(
                     // Whether a capture opened, not the setting, puts the mute control on
                     // screen. A restart comes back muted if the player muted: the flag lives
                     // on the session handle.
-                    ui.micRunning = NativeBridge.nativeMicActive(handle)
+                    ui.micStarted(NativeBridge.nativeMicActive(handle))
                 }
             }
         }
@@ -128,12 +142,13 @@ internal class StreamPlanes(
         // layer left on the start-up rect paints the picture small, top-left. The view's own
         // size, not the buffer geometry: the layer composites in the view's space.
         NativeBridge.nativeVideoSurfaceSize(handle, view.width, view.height)
-        // Some OEM builds reset the frame-rate vote on a geometry change, dropping the 120 Hz pin.
-        // ALWAYS lets a phone leave the 60 Hz Android 15+ holds a game at; a TV forces its HDMI
-        // switch only in low-latency mode. Same rule as the native `force_rate_switch`.
-        if (streamHz > 0) runCatching {
+        // Re-assert the frame-rate vote on every geometry change, so a build that drops it with
+        // the geometry keeps the stream's rate. ALWAYS lets a phone leave the 60 Hz Android 15+
+        // holds a game at; a TV forces its HDMI switch only in low-latency mode. Same rule as
+        // the native `force_rate_switch`.
+        if (streamHz > 0f) runCatching {
             holder.surface.setFrameRate(
-                streamHz.toFloat(),
+                streamHz,
                 Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                 if (!isTv || lowLatencyMode) {
                     Surface.CHANGE_FRAME_RATE_ALWAYS
@@ -165,7 +180,7 @@ internal class StreamPlanes(
     fun stopMic() {
         releaseMicEffects()
         NativeBridge.nativeStopMic(handle)
-        ui.micRunning = false
+        ui.micStopped()
     }
 
     /** Leaving the stream: stops the mic, audio and decode threads for good. The caller closes after. */

@@ -35,11 +35,13 @@ use punktfunk_core::input::{InputEvent, InputKind, PRECISE_PX_PER_DETENT, SCROLL
 pub const MOMENTUM_GRACE: Duration = Duration::from_millis(50);
 
 /// DIP a gesture travels on an axis before that axis scrolls; less is the
-/// fingers landing. libinput's `scroll.threshold`, in its 1000-dpi units.
+/// fingers landing. libinput 1.32's default `scroll.threshold` (5.0 in its
+/// 1000-dpi units; its touchpads set 0), taken as DIP.
 pub const SCROLL_START_DIP: f64 = 5.0;
 
 /// DIP one delta must move on the other axis of a scrolling gesture for that
-/// axis to scroll too; less is drift. libinput's `direction_lock_threshold`.
+/// axis to scroll too; less is drift. libinput 1.32's `direction_lock_threshold`
+/// (5.0, touchpads included), taken as DIP.
 pub const DIRECTION_LOCK_DIP: f64 = 5.0;
 
 /// Where the client's finger stands on one axis of a [`Gesture`].
@@ -232,6 +234,41 @@ pub fn mutter_axis_calls(ops: &[ScrollOp]) -> Vec<(f64, f64, u32)> {
     calls
 }
 
+/// A wheel's turn, for a device that reports the wheel itself: `(horizontal, Q24.8
+/// v120)`, positive up and right as the wire and evdev both count. `None` for a
+/// finger, a touch and any other source a wheel cannot say.
+pub fn wheel_turn(ev: &InputEvent) -> Option<(bool, i32)> {
+    let ev = from_legacy(ev).unwrap_or(*ev);
+    let se = ScrollEvent::from_event(&ev)?;
+    se.is_wheel().then_some((se.axis == 1, se.delta))
+}
+
+/// One wheel axis as the kernel reports a high-resolution wheel: each turn in
+/// 120ths of a detent, and a whole detent whenever those add up to one.
+#[derive(Default)]
+pub struct WheelAxis {
+    /// Q24.8 v120 not yet a whole 120th.
+    frac: i32,
+    /// 120ths not yet a whole detent.
+    part: i32,
+}
+
+impl WheelAxis {
+    /// `(120ths, detents)` for a turn of `q8`, Q24.8 v120. `None` while the turns
+    /// so far are less than one 120th.
+    pub fn turn(&mut self, q8: i32) -> Option<(i32, i32)> {
+        let total = i64::from(self.frac) + i64::from(q8);
+        let hi = (total / 256) as i32;
+        self.frac = (total % 256) as i32;
+        if hi == 0 {
+            return None;
+        }
+        let part = self.part.saturating_add(hi);
+        self.part = part % 120;
+        Some((hi, part / 120))
+    }
+}
+
 /// A legacy [`InputKind::MouseScroll`] as the normalized event it means: a
 /// counted `x` is a wheel in v120, a precise one a distance of
 /// `x / 120 × PRECISE_PX_PER_DETENT` DIP. No phase: the old wire has none.
@@ -259,8 +296,9 @@ pub fn from_legacy(ev: &InputEvent) -> Option<InputEvent> {
     )
 }
 
-/// Wire delta in the source's own unit — v120 for Wheel/Unknown, DIP for the
-/// rest (same number, different meaning; [`ScrollEvent::units`] picks the rate).
+/// Wire delta in the source's own unit — v120 for Wheel/Unknown, else DIP, or compositor axis
+/// units when `axis_units` is set (same number, different meaning; [`ScrollEvent::units`]
+/// picks the rate).
 fn delta_units(se: &ScrollEvent) -> f64 {
     f64::from(se.delta) / SCROLL_SCALE
 }
@@ -419,8 +457,9 @@ impl ScrollMapper {
 
     /// An open interaction belongs to one source: a different source's
     /// movement — wheel clicks included — or an explicit `Begin` first cancels
-    /// it, in its own frame. ei and wl both forbid a stop sharing a frame with
-    /// a nonzero delta on the axis.
+    /// it, in its own frame. ei forbids a stop sharing a frame with a nonzero delta
+    /// on the axis; wlroots' virtual pointer holds one axis event per axis until the
+    /// frame, so the later of the two replaces the other.
     fn cancel_open(&mut self, a: usize, se: &ScrollEvent) -> Vec<ScrollOp> {
         match self.ongoing[a] {
             Some(open) if open != se.source || se.phase == ScrollPhase::Begin => {
@@ -1699,5 +1738,39 @@ mod tests {
             &[ev(ScrollSource::Wheel, ScrollPhase::None, 0, 30.0)],
         );
         assert_eq!(ops, clicks(30));
+    }
+
+    /// Only a wheel turns a device's wheel; a finger keeps the compositor's own scroll.
+    #[test]
+    fn a_wheel_turn_is_a_counted_source_only() {
+        let wheel = ev(ScrollSource::Wheel, ScrollPhase::None, 1, -30.0);
+        assert_eq!(wheel_turn(&wheel), Some((H, -30 * 256)));
+        let mut legacy = InputEvent {
+            kind: InputKind::MouseScroll,
+            _pad: [0; 3],
+            code: 0,
+            x: 120,
+            y: 0,
+            flags: 0,
+        };
+        assert_eq!(wheel_turn(&legacy), Some((V, 120 * 256)));
+        legacy.flags = SCROLL_FLAG_PRECISE;
+        assert_eq!(wheel_turn(&legacy), None);
+        let finger = ev(ScrollSource::Finger, ScrollPhase::Update, 0, 8.0);
+        assert_eq!(wheel_turn(&finger), None);
+    }
+
+    /// A detent is reported once its 120ths are whole, in either direction, and a turn
+    /// under one 120th waits.
+    #[test]
+    fn a_wheel_axis_counts_120ths_and_whole_detents() {
+        let mut w = WheelAxis::default();
+        assert_eq!(w.turn(120 * 256), Some((120, 1)));
+        assert_eq!(w.turn(30 * 256), Some((30, 0)));
+        assert_eq!(w.turn(100 * 256), Some((100, 1)), "130 of 120");
+        assert_eq!(w.turn(-20 * 256), Some((-20, 0)), "back to -10: 10 - 20");
+        assert_eq!(w.turn(-110 * 256), Some((-110, -1)));
+        assert_eq!(w.turn(128), None);
+        assert_eq!(w.turn(128), Some((1, 0)));
     }
 }

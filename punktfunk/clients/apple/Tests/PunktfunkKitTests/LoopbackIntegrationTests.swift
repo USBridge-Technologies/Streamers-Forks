@@ -1,7 +1,8 @@
 // Integration: the Swift wrapper against a real punktfunk/1 host over QUIC + UDP on loopback —
-// the Swift twin of punktfunk-host's m3.rs::c_abi_connection_roundtrip, this time through the
-// statically linked xcframework. Driven by clients/apple/test-loopback.sh, which builds and
-// starts `punktfunk-host punktfunk1-host --source synthetic` and sets PUNKTFUNK_LOOPBACK_PORT.
+// the Swift twin of punktfunk-host's native/tests.rs::c_abi_connection_roundtrip, this time
+// through the statically linked xcframework. Driven by clients/apple/test-loopback.sh, which
+// builds and starts `punktfunk-host punktfunk1-host --source synthetic` and sets
+// PUNKTFUNK_LOOPBACK_PORT.
 
 import XCTest
 @testable import PunktfunkKit
@@ -98,7 +99,7 @@ final class LoopbackIntegrationTests: XCTestCase {
             XCTAssertEqual(rumble?.pad, 0)
             XCTAssertEqual(rumble?.low, 0x4000)
             XCTAssertEqual(rumble?.high, 0x8000)
-            // The synthetic host emits a v2 envelope (400 ms TTL) — assert the self-terminating tail
+            // The synthetic host emits a self-terminating rumble (400 ms TTL) — assert the TTL
             // survived the full wire → C ABI → Swift path, not just the level.
             XCTAssertEqual(rumble?.ttlMs, 400)
             XCTAssertTrue(
@@ -171,9 +172,9 @@ final class LoopbackIntegrationTests: XCTestCase {
         let identity = try generateIdentity()
 
         // 1. Unpaired clients don't get sessions from a require-pairing host. The host PARKS the
-        //    identified knock for delegated console approval (§8b-1) rather than rejecting it
-        //    outright — nobody approves here, so the connect times out client-side. Either way:
-        //    no session while unpaired.
+        //    identified knock for delegated console approval rather than rejecting it outright —
+        //    nobody approves here, so the connect times out client-side. Either way: no session
+        //    while unpaired.
         XCTAssertThrowsError(
             try PunktfunkConnection(
                 host: "127.0.0.1", port: port, width: 1280, height: 720, refreshHz: 60,
@@ -194,18 +195,24 @@ final class LoopbackIntegrationTests: XCTestCase {
         }
 
         // 3. The real ceremony — the PAIRING host's first attempt, so neither its one-shot window
-        //    nor the per-host pairing cooldown has been touched.
-        let fingerprint = try pair(
-            host: "127.0.0.1", port: port, identity: identity,
+        //    nor the per-host pairing cooldown has been touched. It offers the ML-DSA-87 identity,
+        //    and the host moves this device to it before the call returns.
+        let pq = try generateIdentityMLDSA87()
+        let paired = try pair(
+            host: "127.0.0.1", port: port, identity: identity, pq: pq,
             pin: pin, name: "loopback-test", timeoutMs: 5000)
+        let fingerprint = paired.fingerprint
         XCTAssertEqual(fingerprint.count, 32)
+        XCTAssertEqual(paired.pqPin?.confirmed, true, "pairing leaves this device on ML-DSA-87")
 
         // 4. Paired + pinned: the same identity now gets a session, and the ceremony's
         //    fingerprint matches the certificate the host actually serves.
         let conn = try PunktfunkConnection(
             host: "127.0.0.1", port: port, width: 1280, height: 720, refreshHz: 60,
-            pinSHA256: fingerprint, identity: identity, timeoutMs: 5000)
+            pinSHA256: fingerprint, identity: identity,
+            pq: PQTrust(identity: pq, hostPin: paired.pqPin), timeoutMs: 5000)
         XCTAssertEqual(conn.hostFingerprint, fingerprint)
+        XCTAssertNil(conn.pqPin, "a confirmed pin has nothing new to learn")
         var got = 0
         let deadline = Date().addingTimeInterval(15)
         while got < 5, Date() < deadline {

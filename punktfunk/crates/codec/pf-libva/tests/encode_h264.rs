@@ -1,7 +1,6 @@
 //! Does the native encoder produce bytes a decoder accepts?
 //!
-//! Ignored: needs a VAAPI encode device. `.25` (AMD 780M) and `.50` (Intel UHD 750)
-//! both have one.
+//! Ignored: needs a VAAPI encode device.
 //!
 //! ```text
 //! cargo test -p pf-libva --test encode_h264 -- --ignored --nocapture
@@ -153,6 +152,35 @@ fn a_loss_recovers_on_an_anchored_p_not_an_idr() {
                 vec![stored[n - 1].expect("the previous picture was stored")]
             );
         }
+    }
+}
+
+/// Every slot distrusted and no anchor: the chain goes on, and a client that lost
+/// nothing resolves each picture's reference to the one before it.
+#[test]
+#[ignore = "needs a VAAPI encode device"]
+fn distrust_with_no_anchor_keeps_the_chain() {
+    let p = SessionParams {
+        slots: 4,
+        ..params()
+    };
+    let mut enc = open(p, CodecParams::H264).expect("an encoder");
+    let aus = common::encode_past_distrust(&mut enc, p.width as usize, p.height as usize);
+    let mut planner = pf_bitstream::h264::H264Planner::new();
+    let mut stored: Vec<Option<u64>> = Vec::new();
+    for (n, au) in aus.iter().enumerate() {
+        let plan = planner
+            .plan_au(au)
+            .unwrap_or_else(|e| panic!("AU {n} did not plan: {e}"));
+        let refs: Vec<u64> = plan
+            .slices
+            .iter()
+            .flat_map(|s| s.ref_list0.iter().map(|r| r.id))
+            .collect();
+        if n > 0 {
+            assert_eq!(refs, vec![stored[n - 1].expect("stored")], "AU {n}");
+        }
+        stored.push(plan.dpb.stored);
     }
 }
 

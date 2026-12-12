@@ -1,8 +1,7 @@
 // In-memory brute-force throttle for the login gate. The password compare is constant-time (no
-// timing leak), but nothing bounded the *volume* of guesses — a LAN peer could hammer
+// timing leak) but does not bound the *volume* of guesses — a LAN peer could hammer
 // PUNKTFUNK_UI_PASSWORD at network speed against a console that is, by design, LAN-exposed. This is
-// the console analogue of the host's PAIRING_COOLDOWN / single-use pairing PIN: every other secret
-// gate in the project is rate-limited, so this one is too.
+// the console analogue of the host's PAIRING_COOLDOWN, which caps the rate of online PIN guessing.
 //
 // State is a module-level Map — it lives for the lifetime of the single Bun/Nitro server process,
 // which is exactly the scope we want (a restart clearing it is fine; lockouts are short). Keyed on
@@ -11,8 +10,9 @@
 // botnet-style spread across many IPs still can't get unlimited aggregate guesses.
 
 /** Backoff schedule. After `FREE_ATTEMPTS` failures from an IP, each further failure locks that IP
- * for `BASE_LOCKOUT_MS * 2^(n)` up to `MAX_LOCKOUT_MS`. Generous enough never to bother a human who
- * fat-fingered their password a couple of times, punishing enough to make brute force hopeless. */
+ * for `BASE_LOCKOUT_MS * 2^(over - 1)`, `over` being the failures past `FREE_ATTEMPTS`, up to
+ * `MAX_LOCKOUT_MS`. Generous enough never to bother a human who fat-fingered their password a
+ * couple of times, punishing enough to make brute force hopeless. */
 const FREE_ATTEMPTS = 5;
 const BASE_LOCKOUT_MS = 1_000;
 const MAX_LOCKOUT_MS = 5 * 60_000; // 5 minutes
@@ -85,4 +85,24 @@ function recordLoginFailure(ip: string, now: number): void {
  * for earlier typos. */
 export function recordLoginSuccess(ip: string): void {
 	byIp.delete(ip);
+}
+
+/** Whether the console writes its sign-in lines. `PUNKTFUNK_UI_SIGNIN_LOG=0` turns them off. */
+export function signInLogOn(): boolean {
+	return !/^(0|false)$/i.test(process.env.PUNKTFUNK_UI_SIGNIN_LOG ?? "");
+}
+
+/** Log a wrong password and the lockout it armed. A request refused during a lockout was never
+ * counted and is not logged, so a flood writes `GLOBAL_FAIL_THRESHOLD` lines a window at most. */
+export function logWrongPassword(
+	ip: string,
+	what: string,
+	now = Date.now(),
+): void {
+	if (!signInLogOn()) return;
+	const wait = (byIp.get(ip)?.lockedUntil ?? 0) - now;
+	const lock = wait > 0 ? `, locked out for ${Math.ceil(wait / 1000)} s` : "";
+	console.warn(
+		`[punktfunk-web] ${what} refused: wrong password from ${ip}${lock}`,
+	);
 }

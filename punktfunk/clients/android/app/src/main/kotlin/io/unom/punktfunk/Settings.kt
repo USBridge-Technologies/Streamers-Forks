@@ -1,21 +1,27 @@
 package io.unom.punktfunk
 
+import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
+import io.unom.punktfunk.kit.NativeBridge
 import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.Shortcuts
+import io.unom.punktfunk.kit.VideoDecoders
+import io.unom.punktfunk.kit.VideoFit
 import kotlin.math.roundToInt
 
 /**
  * User-tunable stream settings, persisted in `SharedPreferences`. A `0` resolution/refresh means
- * "native display mode" (resolved at connect time from [nativeDisplayMode]); `0` bitrate means the
+ * "native display mode" (resolved at connect time by [effectiveMode]); `0` bitrate means the
  * host's default. [compositor]/[gamepad] are the `CompositorPref`/`GamepadPref` wire bytes the host
  * understands (0 = Auto). Mirrors the Linux/Apple clients' settings.
  */
@@ -41,27 +47,30 @@ data class Settings(
      */
     val videoFit: String = "fit",
     /**
-     * Advertise HDR (10-bit BT.2020 PQ) to the host. Default on, but only *effective* on a panel that
-     * can actually present HDR10 (see [displaySupportsHdr]) — on an SDR display HDR is never
-     * advertised regardless, so the host sends a proper 8-bit BT.709 stream rather than PQ the panel
-     * would mis-tone-map. Turning this off forces SDR even on a capable panel.
+     * Ask the host for HDR (10-bit BT.2020 PQ). Default on; what a session asks is [hdrOn], which
+     * also reads the display ([DisplayHdr]). Off forces SDR on any panel.
      */
     val hdrEnabled: Boolean = true,
+    /**
+     * The player's yes to the darker-picture warning on a display with no headroom
+     * ([DisplayHdr.NoHeadroom]), asked once. Off until then, so [hdrEnabled]'s default lights
+     * no HDR there. The console writes the same key.
+     */
+    val hdrWithoutHeadroom: Boolean = false,
     /**
      * Ask for 10-bit WITHOUT HDR — Main10 at BT.709. Off by default, and subsumed by
      * [hdrEnabled], which already implies 10 bits.
      *
      * Unlike HDR this asks nothing of the panel: an 8-bit display shows a dithered Main10 stream
      * perfectly well, and the gain is banding-free gradients — skies, fades, dark scenes — for a
-     * little bandwidth. So it is never gated on [displaySupportsHdr]. Mirrors the cross-client
+     * little bandwidth. So it is never gated on [displayHdr]. Mirrors the cross-client
      * `ten_bit_sdr` key the desktop clients write.
      */
     val tenBitSdr: Boolean = false,
     val compositor: Int = 0,
     val gamepad: Int = 0,
     /**
-     * Forward this device's controllers to the host at all. Default on — that was the
-     * unconditional behaviour before this became a setting.
+     * Forward this device's controllers to the host at all. Default on.
      *
      * Off is for a couch whose controller reaches the host another way: a USB passthrough tool
      * (VirtualHere and friends), or a pad simply plugged into the host itself. Leaving it on
@@ -87,12 +96,12 @@ data class Settings(
     val audioChannels: Int = 2,
     /**
      * Requested audio format — the cross-client `audio_format` key: [AUDIO_FORMAT_OPUS] (the
-     * default, and byte-for-byte the session every build before the lossless plane ran) or one of
-     * the lossless rows in [AUDIO_FORMAT_OPTIONS], which span both rate families.
+     * default) or one of the lossless rows in [AUDIO_FORMAT_OPTIONS], which span both rate
+     * families.
      *
      * Off by default and deliberately: lossless takes 2.1–8.5 Mbps off the top of the link,
      * OUTSIDE the ABR loop that manages the video budget, against the ~256 kbps Opus it replaces —
-     * so a user has to pick it. Since 2026-08-17 this setting is the ONLY opt-in: the host's half
+     * so a user has to pick it. This setting is the ONLY opt-in: the host's half
      * (`PUNKTFUNK_AUDIO_HIRES`) defaults ON and is an opt-OUT (`=0`), so this choice is enough on
      * any host that has not deliberately turned the plane off.
      * A REQUEST, never a fact: the host runs its gate and may answer Opus anyway, and
@@ -126,8 +135,8 @@ data class Settings(
      * Ask the host to leave ITS OWN audio devices alone for this session
      * (`CLIENT_CAP_KEEP_HOST_AUDIO`): it captures whatever its default playback device already is,
      * so the speakers or headphones on the host PC keep playing while this device hears the same
-     * audio. Off — the default, and what every build before this did — has the host park playback
-     * on a silent endpoint, which is why the host goes quiet the moment a stream starts.
+     * audio. Off — the default — has the host park playback on a silent endpoint, which is why the
+     * host goes quiet the moment a stream starts.
      *
      * REQUEST-only: there is no host-cap echo, so an older host ignores the ask and re-routes as it
      * always did ("audio still works, the host went quiet"), never a broken session.
@@ -200,8 +209,8 @@ data class Settings(
     val reduceUiResolution: Boolean = false,
     /**
      * When [gamepadUiEnabled] actually takes over — the cross-client `gamepad_ui_mode` pair,
-     * mirroring the Apple client's `gamepadUIMode`: `"connected"` (default, and what the switch
-     * has always meant) waits for a controller; `"always"` keeps the console UI with no pad in
+     * mirroring the Apple client's `gamepadUIMode`: `"connected"` (default) waits for a
+     * controller; `"always"` keeps the console UI with no pad in
      * reach, for a phone or tablet that lives docked to a TV. Read only while [gamepadUiEnabled]
      * is on, which is why both settings screens hide the row when the switch is off. Anything
      * unrecognized resolves to `"connected"`. A TV ignores it — it is always in console mode.
@@ -215,10 +224,10 @@ data class Settings(
     val uiPalette: String = "violet",
     /**
      * "Low-latency mode" — the master switch over the fast pipeline: decoder ranking + per-SoC
-     * vendor keys, slice-progressive delivery, pipeline thread boosts + ADPF max-performance,
+     * vendor keys, slice-progressive delivery, pipeline thread boosts + ADPF power-saving off,
      * game-tagged AAudio, DSCP marking on the media sockets, HDMI ALLM, and the forced TV mode
      * switch. (The Wi-Fi locks are NOT part of this — both are always held while streaming; see
-     * StreamScreen.) Off keeps the same decode loop and presenter — so [presentPriority] applies
+     * StreamWindow.) Off keeps the same decode loop and presenter — so [presentPriority] applies
      * either way — with plain keys and no boosts: the per-device escape hatch.
      */
     val lowLatencyMode: Boolean = true,
@@ -245,9 +254,9 @@ data class Settings(
      */
     val autoWakeEnabled: Boolean = true,
     /**
-     * Keep a streaming session ALIVE when the app leaves the screen. Off by default, which is
-     * today's behaviour: backgrounding ends the session (non-deliberately, so the host lingers the
-     * display and coming straight back reconnects fast).
+     * Keep a streaming session ALIVE when the app leaves the screen. Off by default: backgrounding
+     * ends the session (non-deliberately, so the host lingers the display and coming straight back
+     * reconnects fast).
      *
      * On, the session holds instead: host audio keeps playing behind an ongoing notification,
      * video decode drops with the Surface it drew into, and [backgroundTimeoutMinutes] bounds the
@@ -258,7 +267,7 @@ data class Settings(
      * Minutes a backgrounded session runs before it disconnects itself — a battery, heat and
      * bandwidth backstop, since a host cannot tell a player who walked away from one who is
      * watching. The auto-disconnect is non-deliberate, so a late return still reconnects fast.
-     * Only read when [backgroundKeepAlive] is on; the UI offers 1/5/10/30.
+     * Only read when [backgroundKeepAlive] is on; the UI offers [BACKGROUND_TIMEOUT_OPTIONS].
      */
     val backgroundTimeoutMinutes: Int = 10,
     /** Off, the host's rumble never reaches a pad or this phone's motor. Read once per session. */
@@ -292,8 +301,9 @@ data class Settings(
      * Capture a USB-connected Sony controller (DualSense / DualSense Edge / DualShock 4) and
      * drive it directly: the app claims the pad's HID interface and renders the host's feedback
      * by writing USB output reports — rumble works on every phone (no kernel force-feedback
-     * driver needed), and adaptive triggers + lightbar + player LEDs work at all (Android has no
-     * platform API for any of them). ON by default — it engages only when such a pad is attached
+     * driver needed), adaptive triggers work at all (Android has no platform API for them), and
+     * lightbar + player LEDs work below API 33 too, where `GamepadFeedback`'s `LightsManager` path
+     * stops. ON by default — it engages only when such a pad is attached
      * over USB at stream start; uncaptured (toggle off / no permission / Bluetooth) the pad stays
      * on the ordinary InputDevice path. USB only: Android exposes no raw path to a Bluetooth
      * Classic pad, which is also why Sony's own Remote Play has no Android trigger support.
@@ -303,9 +313,9 @@ data class Settings(
     /**
      * Render the host's DualSense **voice-coil haptics** on a captured USB pad (tier A).
      *
-     * The pad's own 4-channel audio device carries them, driven directly over usbfs — Android's
-     * audio framework denylists that device by VID/PID, so there is no supported route to it. The
-     * two kinds are arbitrated rather than mixed, and on evidence: wire rumble is suppressed only
+     * The pad's own 4-channel audio device carries them, driven directly over usbfs: Android 14+
+     * refuses the DualSense (054C:0CE6, not the Edge) as an audio output by VID/PID. The two
+     * kinds are arbitrated rather than mixed, and on evidence: wire rumble is suppressed only
      * while haptics frames are actually arriving, so a title that drives classic rumble and sends
      * no haptics audio keeps rumbling. Off, or on an uncaptured/Bluetooth pad, the pad stays on
      * ordinary rumble (tier C), which on this client already drives the same actuators.
@@ -324,7 +334,8 @@ data class Settings(
      * How a physical mouse drives the host — the cross-client mouse model (see [MouseMode]).
      * [MouseMode.DESKTOP] (default here) points absolutely; [MouseMode.CAPTURE] locks the pointer
      * to the stream ([android.view.View.requestPointerCapture]) and forwards raw relative motion.
-     * Read once per session by StreamScreen; Ctrl+Alt+Shift+Q flips the capture live either way.
+     * Read once per session by StreamScreen; the Release input shortcut (Ctrl+Alt+Shift+Q by
+     * default, [Shortcuts.defaults]) flips the capture live either way.
      */
     val mouseMode: MouseMode = MouseMode.DESKTOP,
 
@@ -340,7 +351,7 @@ data class Settings(
     val overlayActions: String = "",
     /**
      * The in-stream shortcuts, one JSON blob parsed by [Shortcuts.parse]. Empty = Android's
-     * defaults ([shortcutBindings]), the chords every build before had.
+     * defaults ([shortcutBindings]).
      */
     val shortcuts: String = "",
     /**
@@ -364,8 +375,8 @@ data class Settings(
     val defaultHost: String? = null,
     // NOTE: clipboard sync is NOT here. It is a decision about a HOST, not about this device or
     // this stream (design/client-settings-profiles.md §3, tier H), so it lives on the host record
-    // — see `KnownHost.clipboardSync`. It used to be a global here; `KnownHostStore.migrate`
-    // copied that value onto every saved host and retired the key.
+    // — see `KnownHost.clipboardSync`. `KnownHostStore.migrate` copies a stored global
+    // `clipboard_sync` onto every saved host, and the store then deletes the key.
 )
 
 /** [Settings.touchMode] values; persisted by name. */
@@ -378,7 +389,7 @@ enum class TouchMode { TRACKPAD, POINTER, TOUCH, OFF }
  *   one you see. The game model, and the desktop clients' default.
  * - [DESKTOP] — uncaptured absolute pointing: the cursor enters and leaves the stream freely. The
  *   remote-desktop model, and Android's default (a phone/TV is far more often driven by touch or a
- *   pad than by a locked mouse, and this is what the platform did before the setting existed).
+ *   pad than by a locked mouse).
  */
 enum class MouseMode(val storedName: String, @StringRes val label: Int) {
     CAPTURE("capture", R.string.player_mouse_mode_capture),
@@ -471,17 +482,46 @@ fun nativeDisplayMode(
     val mode = display.mode
     val w = mode.physicalWidth
     val h = mode.physicalHeight
-    val rate = if (isTvDevice(context)) {
-        mode.refreshRate
-    } else {
-        display.sameResolutionModes().maxOfOrNull { it.refreshRate } ?: mode.refreshRate
-    }
     // ROUNDED, not truncated: 59.94 must not become 59, a rate no display mode has, which the
-    // host serves by clamping DOWN. Agrees with `Display.streamPanelFps`, which also rounds.
-    val hz = kotlin.math.round(rate).toInt().coerceAtLeast(1)
+    // host serves by clamping DOWN. The fraction it rounds off rides beside it
+    // ([nativeRefreshMilliHz]).
+    val hz = wholeHz(nativeRefreshMilliHz(context, display))
     // A picture spanning two screens is two equal halves at this screen's size
     // (design/android-dual-screen.md §3.2); the codec ceiling clamps the ask later.
     return Triple(maxOf(w, h), minOf(w, h) * (if (spanned && secondScreen) 2 else 1), hz)
+}
+
+/** Whole hertz of a rate in millihertz, rounded: 60 for 59 940. */
+internal fun wholeHz(milliHz: Int): Int = ((milliHz + 500) / 1000).coerceAtLeast(1)
+
+/** A rate for a player: `60` for whole hertz, else two decimals, `59.94`. */
+internal fun hzLabel(milliHz: Int): String = if (milliHz % 1000 == 0) {
+    (milliHz / 1000).toString()
+} else {
+    String.format(java.util.Locale.getDefault(), "%.2f", milliHz / 1000.0)
+}
+
+/**
+ * [display]'s rate under Native, in millihertz ([nativeDisplayMode] says which rate that is):
+ * the panel's own where it was read in that very mode ([PanelRate]), else the mode's stated one.
+ */
+private fun nativeRefreshMilliHz(context: Context, display: Display): Int {
+    val mode = if (isTvDevice(context)) {
+        display.mode
+    } else {
+        display.sameResolutionModes().maxByOrNull { it.refreshRate } ?: display.mode
+    }
+    val stated = kotlin.math.round(mode.refreshRate * 1000f).toInt().coerceAtLeast(1000)
+    return PanelRate.of(context, display)?.takeIf { mode.modeId == display.mode.modeId } ?: stated
+}
+
+/**
+ * The rate [nativeDisplayMode] rounds to whole hertz, to the millihertz: 59 940 on a panel at
+ * 59.94 Hz. A Native stream asks the host for this, so it runs at the panel's rate.
+ */
+fun nativeRefreshMilliHz(context: Context, secondScreen: Boolean = true): Int {
+    val display = probeDisplay(context, secondScreen) ?: return 60_000
+    return nativeRefreshMilliHz(context, display)
 }
 
 /**
@@ -498,9 +538,9 @@ fun panelScreens(context: Context): Pair<Pair<Int, Int>, Pair<Int, Int>> {
 
 /**
  * Sentinel [Settings.width]/[Settings.height] meaning "the native mode, narrowed so the picture
- * clears the display cutout" — resolved at connect by [safeDisplayMode], exactly as `0` is resolved
- * by [nativeDisplayMode]. Negative, so it can never collide with a real size; distinct from the
- * UI's `-1` "Custom…" sentinel.
+ * clears the display cutout" — resolved at connect from [safeDisplayMode], exactly as `0` is from
+ * [nativeDisplayMode] ([effectiveMode]). Negative, so it can never collide with a real size;
+ * distinct from the UI's `-1` "Custom…" sentinel.
  */
 const val SAFE_AREA_MODE = -2
 
@@ -512,7 +552,7 @@ const val SAFE_AREA_MODE = -2
  * (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`). Which pixels survive is decided by the mode's aspect:
  *
  *  * A 16:9 mode on a 20:9 phone pillarboxes, and those bars land on the unsafe regions — which is
- *    why the fixed presets have always "just worked", at 20 % of the width.
+ *    why the fixed presets clear the housing, at 20 % of the width.
  *  * The NATIVE mode has the panel's own aspect, so it fills every pixel, housing included.
  *
  * Asking the host for a mode narrower by the unsafe insets is the fix, and the stream screen places
@@ -521,7 +561,7 @@ const val SAFE_AREA_MODE = -2
  * rect from the live placement.
  */
 object SafeArea {
-    /** The host rejects odd dimensions and anything under 320 px wide (`validate_dimensions`). */
+    /** The host rejects odd dimensions (`validate_dimensions`); 320 px is [Resolutions.MIN_WIDTH]. */
     const val MIN_WIDTH = 320
 
     /**
@@ -535,7 +575,7 @@ object SafeArea {
     )
 
     /**
-     * [nativeWidth] less [inset], even-floored and clamped to the host's floor. Height is untouched —
+     * [nativeWidth] less [inset], even-floored and clamped to [MIN_WIDTH]. Height is untouched —
      * under aspect-fit only the horizontal axis binds on a landscape phone, so insetting it would
      * shrink the picture uncovering nothing.
      */
@@ -583,35 +623,61 @@ fun safeDisplayMode(
     return Triple(SafeArea.insetWidth(w, displayCutoutInset(context)), h, hz)
 }
 
-/**
- * Whether to ask the host for HDR10: the panel lists HDR10 or HDR10+, and the OS can light HDR
- * above SDR white. [headroom] is `Display.isHdrSdrRatioAvailable`, or `null` where Android gives no
- * such signal: below API 34, on a TV, or on a screen other than the built-in one (a TV or an HDMI
- * sink shows HDR itself). A built-in panel without headroom tone-maps PQ under its SDR white, a
- * darker picture than the SDR stream. The Apple client's potential-EDR-headroom gate is the twin.
- */
-internal fun advertiseHdr(hdr10: Boolean, headroom: Boolean?): Boolean = hdr10 && headroom != false
+/** What the picture's display does with an HDR10 stream. */
+enum class DisplayHdr {
+    /** No HDR10 or HDR10+ listing: the host sends 8-bit BT.709. */
+    None,
+
+    /**
+     * Listed, but the OS lights nothing above SDR white. It tone-maps PQ under that white, a
+     * darker picture than the SDR stream, so HDR waits for the player's yes.
+     */
+    NoHeadroom,
+
+    /** Listed, and nothing says the OS can't light it. */
+    Full,
+}
 
 /**
- * True when the picture's display can present HDR10 ([advertiseHdr]), so the session asks the host
- * for it. Otherwise the host sends 8-bit BT.709, and the HDR toggle says the display can't.
+ * The verdict from the panel's HDR10 or HDR10+ listing and the OS headroom signal. [headroom] is
+ * `Display.isHdrSdrRatioAvailable`, or `null` where Android gives no such signal: below API 34, on
+ * a TV, or on a screen other than the built-in one (a TV or an HDMI sink shows HDR itself).
  */
-fun displaySupportsHdr(context: Context): Boolean {
+internal fun displayHdr(hdr10: Boolean, headroom: Boolean?): DisplayHdr = when {
+    !hdr10 -> DisplayHdr.None
+    headroom == false -> DisplayHdr.NoHeadroom
+    else -> DisplayHdr.Full
+}
+
+/** Whether a session on [display] asks the host for HDR10. The toggle shows the same answer. */
+fun Settings.hdrOn(display: DisplayHdr): Boolean = hdrEnabled && when (display) {
+    DisplayHdr.None -> false
+    DisplayHdr.NoHeadroom -> hdrWithoutHeadroom
+    DisplayHdr.Full -> true
+}
+
+/**
+ * The defaults after the player's yes to HDR without headroom, asked once. Until then every
+ * scope shows HDR off, so a yes given [inPreset] leaves the defaults off; the preset pins on.
+ */
+internal fun Settings.allowingHdrWithoutHeadroom(inPreset: Boolean): Settings =
+    copy(hdrWithoutHeadroom = true, hdrEnabled = !inPreset)
+
+/** [displayHdr] for the display the picture is on; an unreachable display reads as [DisplayHdr.None]. */
+fun displayHdr(context: Context): DisplayHdr {
     val display = probeDisplay(context)
     if (display == null) {
-        // Distinguishable from a real SDR verdict — a silent `false` here cost an HDR session.
+        // Its own line, so the log tells this apart from a display that lists no HDR.
         Log.w("punktfunk", "display HDR probe: no display reachable — advertising SDR")
-        return false
+        return DisplayHdr.None
     }
     val types = buildSet {
-        // API 34+: the sanctioned per-mode query (Display.Mode.getSupportedHdrTypes). The
-        // deprecated Display-level hdrCapabilities can return EMPTY on Android 14+ devices
-        // (Pixel-class panels included), which would make a genuinely HDR display advertise
-        // no-HDR and pin the whole session to 8-bit SDR.
+        // API 34+: the per-mode query (Display.Mode.getSupportedHdrTypes). On AOSP 14+ the
+        // deprecated hdrCapabilities is this list minus the types the user disabled.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             display.mode.supportedHdrTypes.forEach { add(it) }
         }
-        // Union the legacy query defensively — the supported one on minSdk 31, and some vendors
+        // Union the legacy query defensively — the only one below API 34, and some vendors
         // populate only this on newer APIs.
         @Suppress("DEPRECATION")
         display.hdrCapabilities?.supportedHdrTypes?.forEach { add(it) }
@@ -627,29 +693,142 @@ fun displaySupportsHdr(context: Context): Boolean {
     } else {
         null
     }
-    val supported = advertiseHdr(hdr10, headroom)
-    Log.i("punktfunk", "display HDR types=$types headroom=${headroom ?: "n/a"} → advertise HDR10=$supported")
-    return supported
+    val verdict = displayHdr(hdr10, headroom)
+    Log.i("punktfunk", "display HDR types=$types headroom=${headroom ?: "n/a"} → $verdict")
+    return verdict
+}
+
+/** The DPI Android reports for a panel that states no size: its default, TV and XHIGH densities. */
+private val STAND_IN_DPI = setOf(160f, 213f, 320f)
+
+/**
+ * A [xdpi]×[ydpi] panel's pixels per inch. Null on a TV or headset, whose DPI is not where the
+ * picture is seen, and where the DPI is not the panel's own: outside 40–1000, a stand-in or
+ * [densityDpi] on both axes, or axes more than 10 % apart. Phone and tablet pixels are square, so
+ * the axes' mean stands for both and the panel's rotation drops out.
+ */
+private fun panelPpi(xdpi: Float, ydpi: Float, densityDpi: Int, tvOrHeadset: Boolean): Double? {
+    if (tvOrHeadset || xdpi !in 40f..1000f || ydpi !in 40f..1000f) return null
+    if (xdpi == ydpi && (xdpi == densityDpi.toFloat() || xdpi in STAND_IN_DPI)) return null
+    if (maxOf(xdpi, ydpi) > 1.1f * minOf(xdpi, ydpi)) return null
+    return (xdpi + ydpi) / 2.0
+}
+
+/** [px] pixels at [ppi] in millimetres, clamped to the u16 the hello carries each side as. */
+private fun mmAt(px: Double, ppi: Double): Int = (px * 25.4 / ppi).roundToInt().coerceIn(1, 65_535)
+
+/**
+ * The size a [mode] has on the glass in millimetres, width then height, as [fit] places it in a
+ * [view] on a [xdpi]×[ydpi] panel. Null where [panelPpi] is, and for an empty view or mode.
+ */
+internal fun pictureSizeMm(
+    xdpi: Float,
+    ydpi: Float,
+    densityDpi: Int,
+    view: Pair<Int, Int>,
+    mode: Pair<Int, Int>,
+    fit: VideoFit,
+    tvOrHeadset: Boolean,
+): Pair<Int, Int>? {
+    val ppi = panelPpi(xdpi, ydpi, densityDpi, tvOrHeadset) ?: return null
+    val place = VideoFit.place(fit, view.first, view.second, mode.first, mode.second)
+    if (place.isEmpty) return null
+    return mmAt(mode.first * place.scaleX, ppi) to mmAt(mode.second * place.scaleY, ppi)
+}
+
+/**
+ * The size of a whole [panel] in millimetres, width then height: the monitor a picture is on.
+ * Null where [panelPpi] is, and for an empty panel.
+ */
+internal fun monitorSizeMm(
+    xdpi: Float,
+    ydpi: Float,
+    densityDpi: Int,
+    panel: Pair<Int, Int>,
+    tvOrHeadset: Boolean,
+): Pair<Int, Int>? {
+    val ppi = panelPpi(xdpi, ydpi, densityDpi, tvOrHeadset) ?: return null
+    if (panel.first <= 0 || panel.second <= 0) return null
+    return mmAt(panel.first.toDouble(), ppi) to mmAt(panel.second.toDouble(), ppi)
+}
+
+/**
+ * A picture's [size] on the glass and the size of the whole [monitor] it is on, each in
+ * millimetres, width then height. A null [monitor] is unknown.
+ */
+data class PictureMm(val size: Pair<Int, Int>, val monitor: Pair<Int, Int>?)
+
+/**
+ * [pictureSizeMm] for the session about to dial, with [monitorSizeMm] of the picture's display.
+ * The picture shows in the activity's window while it shares the screen, else on the whole
+ * display, held landscape on a phone. A window's monitor is the display in its current rotation.
+ * Null for a picture spanning two panels, or a shared window below API 30.
+ */
+fun pictureSizeMm(context: Context, mode: Pair<Int, Int>, fit: String, secondScreen: Boolean): PictureMm? {
+    if (secondScreen && pictureSpanned(context)) return null
+    val display = probeDisplay(context, secondScreen) ?: return null
+    val m = DisplayMetrics().also { @Suppress("DEPRECATION") display.getRealMetrics(it) }
+    val own = display.displayId == ContextCompat.getDisplayOrDefault(context).displayId
+    val window = (context as? Activity)?.takeIf { own && it.isInMultiWindowMode }
+    val (w, h) = m.widthPixels to m.heightPixels
+    val phone = own && context.resources.configuration.smallestScreenWidthDp < PHONE_SW_DP
+    val panel = if (window == null && phone) maxOf(w, h) to minOf(w, h) else w to h
+    val view = when {
+        window == null -> panel
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            window.windowManager.currentWindowMetrics.bounds.let { it.width() to it.height() }
+        else -> return null
+    }
+    val pm = context.packageManager
+    val tvOrHeadset = isTvDevice(context) || pm.hasSystemFeature(PackageManager.FEATURE_VR_HEADTRACKING) ||
+        pm.hasSystemFeature("android.software.xr.api.spatial")
+    val size = pictureSizeMm(m.xdpi, m.ydpi, m.densityDpi, view, mode, VideoFit.fromName(fit), tvOrHeadset)
+    val monitor = size?.let { monitorSizeMm(m.xdpi, m.ydpi, m.densityDpi, panel, tvOrHeadset) }
+    val line = "picture mm xdpi=${m.xdpi} ydpi=${m.ydpi} density=${m.densityDpi} view=$view panel=$panel " +
+        "mode=$mode tvOrHeadset=$tvOrHeadset → ${size ?: "none"} monitor=${monitor ?: "none"}"
+    Log.i("punktfunk", line)
+    runCatching { NativeBridge.nativeLogDisplay(line) }
+    return size?.let { PictureMm(it, monitor) }
 }
 
 /**
  * Resolve [Settings] (with its `0`=native and [SAFE_AREA_MODE] placeholders) to the concrete mode to
  * request. The safe-area sentinel is checked first because it resolves BOTH axes together — it is one
  * mode, not an independent width and height, and mixing half of it with a native height would ask
- * for a size neither sentinel means. [spanned] is the pair's kept layout unless the stream knows
- * a live one; with [secondScreen] off the pair does not exist and this screen's mode stands.
+ * for a size neither sentinel means. Either sentinel's size stays within the video decoder
+ * ([decodable]). A native refresh under 30 Hz reads 30, as `pf-client-core`'s `stream_mode`.
+ * [spanned] is the pair's kept layout unless the stream knows a live one; with [secondScreen] off
+ * the pair does not exist and this screen's mode stands.
  */
 fun Settings.effectiveMode(context: Context, spanned: Boolean = pictureSpanned(context)): Triple<Int, Int, Int> {
-    val base = if (width == SAFE_AREA_MODE && height == SAFE_AREA_MODE) {
-        safeDisplayMode(context, spanned, secondScreen)
-    } else {
-        nativeDisplayMode(context, spanned, secondScreen)
-    }
+    val base = decodable(
+        if (width == SAFE_AREA_MODE && height == SAFE_AREA_MODE) {
+            safeDisplayMode(context, spanned, secondScreen)
+        } else {
+            nativeDisplayMode(context, spanned, secondScreen)
+        },
+    )
     val w = if (width > 0) width else base.first
     val h = if (height > 0) height else base.second
-    val hz = if (hz > 0) hz else base.third
+    val hz = if (hz > 0) hz else base.third.coerceAtLeast(30)
     return Triple(w, h, hz)
 }
+
+/**
+ * [mode], shrunk if needed to the largest size of its shape this device's hardware decoders take
+ * ([VideoDecoders.decodableSize]); never larger, rate kept.
+ */
+fun Settings.decodable(mode: Triple<Int, Int, Int>): Triple<Int, Int, Int> {
+    val (w, h) = VideoDecoders.decodableSize(preferredCodec(), mode.first, mode.second)
+    return Triple(w, h, mode.third)
+}
+
+/**
+ * The exact rate behind [effectiveMode]'s whole hertz, in millihertz: the display's under Native,
+ * a picked rate as picked.
+ */
+fun Settings.effectiveRefreshMilliHz(context: Context): Int =
+    if (hz > 0) hz * 1000 else nativeRefreshMilliHz(context, secondScreen)
 
 /**
  * Client-side render-scale geometry — the Kotlin twin of `punktfunk-core`'s `render_scale` module
@@ -765,7 +944,7 @@ object Resolutions {
         Aspect("21:9", 21.0 / 9, listOf(2560 to 1080, 3440 to 1440, 3840 to 1600, 5120 to 2160)),
         Aspect("32:9", 32.0 / 9, listOf(3840 to 1080, 5120 to 1440, 7680 to 2160)),
         Aspect("3:2", 3.0 / 2, listOf(2160 to 1440, 2256 to 1504, 2880 to 1920, 3000 to 2000)),
-        Aspect("4:3", 4.0 / 3, listOf(1024 to 768, 1600 to 1200, 2048 to 1536)),
+        Aspect("4:3", 4.0 / 3, listOf(640 to 480, 800 to 600, 1024 to 768, 1600 to 1200, 2048 to 1536)),
     )
 
     /** Shape tolerance for [aspectOf]: "21:9" panels are really 2.37–2.40, so 4 % keeps them in
@@ -780,7 +959,7 @@ object Resolutions {
         return ASPECTS.indexOfFirst { kotlin.math.abs(shape / it.shape - 1) < TOLERANCE }.takeIf { it >= 0 }
     }
 
-    /** Smallest stream mode the host accepts, per side. */
+    /** Smallest typed mode a client asks for, per side; the host's own floor is lower. */
     const val MIN_WIDTH = 320
     const val MIN_HEIGHT = 200
 
@@ -898,7 +1077,7 @@ val AUDIO_CHANNEL_OPTIONS = listOf(
     8 to R.string.player_audio_channels_8,
 )
 
-/** Opus 48 kHz — the default, and byte-for-byte the session every earlier build ran. */
+/** Opus 48 kHz — the default. */
 const val AUDIO_FORMAT_OPUS = "opus"
 
 /**
@@ -925,14 +1104,13 @@ const val AUDIO_FORMAT_LOSSLESS_96 = "lossless96"
 
 /**
  * Bit-exact PCM at 176.4 kHz / 24-bit — **8.5 Mbps**, and the one row far more likely to be
- * declined than granted. Three separate things have to go right: the host's bandwidth gate gives
- * audio at most a quarter of the video budget, so the session needs ~34 Mbps of video before it
- * will even consider it; a stereo frame only fits a QUIC datagram on the ladder's shortest rung
- * (1 ms — a thousand datagrams a second — at ~1 069 B, so the first connection with a smaller
- * datagram declines it), and a surround one fits no rung at all; and very few Android outputs will
- * open the rate, which the native probe settles before the handshake. Offered because it is
- * reachable, not because it is likely — the HUD's `audio lossless …` line is what says which
- * happened.
+ * declined than granted. Three separate things have to go right: the host's bandwidth gate caps
+ * audio at `HIRES_MAX_VIDEO_SHARE_PCT` of the video budget, so a stereo session needs ~34 Mbps of
+ * video before it will even consider it; a frame too big for one QUIC datagram leaves as parts
+ * only on a session that runs `FEATURE_PCM_PARTS`, else the host declines it; and very few
+ * Android outputs will open the rate, which the native probe settles before the handshake.
+ * Offered because it is reachable, not because it is likely — the HUD's `audio lossless …` line
+ * is what says which happened.
  */
 const val AUDIO_FORMAT_LOSSLESS_1764 = "lossless1764"
 
@@ -947,15 +1125,8 @@ const val AUDIO_FORMAT_LOSSLESS_1764 = "lossless1764"
  * instead. The naming rule is the kHz figure with the decimal point dropped — `lossless48`,
  * `lossless96`, and for the 44.1 family `lossless441` / `lossless882` / `lossless1764`.
  *
- * **Both rate families are here now.** They were not: every buffer figure in the shared jitter
- * policy used to be `ms × perMs` with `perMs` an INTEGER number of samples per millisecond, which
- * made 44 100 → 44.1 truncate to 44 — a silent 2.3 % error in every target, every de-prime fuse
- * and every reported buffer depth, and the whole reason the 44.1 family was deferred rather than
- * refused (design/hi-res-audio.md §4.1). Core now multiplies before it divides, which is exact at
- * every rate, so the deferral is lifted.
- *
  * A row being offered is not a promise it can be delivered: the host's gate, this device's own
- * output, and the path MTU each get a veto, and the ones at the top of the list get vetoed often.
+ * output, and the path MTU each get a veto, and the highest rates get vetoed often.
  * What actually happened is on the HUD.
  *
  * Lossless at **16**-bit is deliberately absent at every rate: it spends ~1.4–1.5 Mbps to sound
@@ -981,12 +1152,8 @@ val AUDIO_FORMAT_OPTIONS = listOf(
  * lossless rung as well as the legacy pair, so the other rule would make it the one rung nobody
  * could ask for. Sending `48000`/`16` for a user who chose Standard therefore advertises the
  * capability, and the host then hands that user 1.5 Mbps of lossless PCM instead of 256 kbps of
- * Opus. This returned that pair until all four clients were compared.
- *
- * ⚠⚠ **That bug got worse on 2026-08-17, when the host's `PUNKTFUNK_AUDIO_HIRES` gate went
- * default-ON.** It used to need a host whose operator had opted in — rare, so a slip here would
- * have been survivable and probably unnoticed. The blast radius is now every host that has not
- * deliberately opted out, i.e. all of them. The zeroes below are load-bearing.
+ * Opus. The host's `PUNKTFUNK_AUDIO_HIRES` gate is on by default, so that reaches every host that
+ * has not opted out. The zeroes below are load-bearing.
  *
  * The zeroes are also what keeps a default `Hello` byte-identical to a pre-lossless one — the wire
  * encodes an explicit 48 000/16 the same as absent, and the whole difference is the capability bit.
@@ -1039,8 +1206,8 @@ val CODEC_OPTIONS: List<Pair<String, OptionLabel>> = listOf(
  * always kept selectable so the selection can be rendered (the don't-clobber rule: a codec chosen
  * on another device, or by a newer build, must survive being looked at here).
  *
- * A kept row says why it is not in effect. Reading plain "AV1" while every session streams HEVC
- * is the whole of #1138: the picker is the only place that can say the Hello never asked for it.
+ * A kept row says why it is not in effect: the picker is the only place that can say the Hello
+ * never asked for it.
  */
 fun codecOptionsFor(
     stored: String,
@@ -1109,6 +1276,7 @@ val COMPOSITOR_OPTIONS: List<Pair<Int, OptionLabel>> = listOf(
     5 to OptionLabel.Name("Hyprland"),
     7 to OptionLabel.Name("niri"),
     8 to OptionLabel.Name("Umbriel"),
+    9 to OptionLabel.Name("mango"),
     2 to OptionLabel.Name("wlroots (Sway, River)"),
     4 to OptionLabel.Name("gamescope"),
 )
@@ -1138,7 +1306,7 @@ val PRESENT_PRIORITY_OPTIONS = listOf(
 )
 
 /** The minutes for the background keep-alive's give-up timer — the Apple client's table. */
-val BACKGROUND_TIMEOUT_OPTIONS = listOf(1, 5, 10, 30)
+val BACKGROUND_TIMEOUT_OPTIONS = listOf(1, 5, 10, 30, 60)
 
 /** (frames, ms) for the smoothness-buffer picker: each buffered frame absorbs one refresh
  * interval of jitter for one interval of added display latency, so the cost is at [hz]. */

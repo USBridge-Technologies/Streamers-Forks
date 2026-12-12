@@ -10,8 +10,8 @@
 //! expose nothing else; a sharper signal (Steam's launch reaper) still applies for that
 //! store.
 //!
-//! [`DetectSpec`] is host-internal (`#[serde(skip)]` on [`super::GameEntry`]) so a scan
-//! that already read these paths is not walked twice.
+//! [`DetectSpec`] is host-internal (`#[serde(skip)]` on [`super::GameEntry`]): it names
+//! local paths, so catalog JSON never carries it.
 
 use super::*;
 
@@ -157,11 +157,17 @@ impl DetectHint {
             .filter(|m| m.value.as_ref().is_none_or(|v| v.len() <= MAX_ENV_VALUE))
     }
 
-    /// Drop blank fields (`""` means unset). An empty install dir would match every
-    /// process on the box.
+    /// Trim each field and drop one pair of surrounding quotes, as Explorer's "Copy as
+    /// path" and a terminal's drag-and-drop add them. Then drop blank fields (`""` means
+    /// unset): an empty install dir would match every process on the box.
     fn trimmed(&self) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
         fn f(s: &Option<String>) -> Option<&str> {
-            s.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            let s = s.as_deref()?.trim();
+            let s = ['"', '\'']
+                .into_iter()
+                .find_map(|q| s.strip_prefix(q)?.strip_suffix(q))
+                .map_or(s, str::trim);
+            (!s.is_empty()).then_some(s)
         }
         let (dir, exe, name) = (f(&self.install_dir), f(&self.exe), f(&self.process_name));
         (dir.is_some() || exe.is_some() || name.is_some()).then_some((dir, exe, name))
@@ -185,6 +191,13 @@ impl From<&DetectHint> for DetectSpec {
 /// running game exited. Host-spawned children are the child; this is the shim
 /// fallback.
 pub fn spec_from_command(cmd: &str) -> DetectSpec {
+    // A macOS app opened by its bundle: the game runs from inside it.
+    if let Some(app) = app_bundle(cmd.trim()) {
+        return DetectSpec {
+            install_dir: Some(app),
+            ..Default::default()
+        };
+    }
     let Some(first) = shell_first_token(cmd) else {
         return DetectSpec::default();
     };
@@ -194,6 +207,20 @@ pub fn spec_from_command(cmd: &str) -> DetectSpec {
     } else {
         DetectSpec::default()
     }
+}
+
+/// `cmd` when it is one app bundle and nothing else: an absolute path to a `.app` directory,
+/// bare or in one pair of quotes. macOS opens one through LaunchServices.
+pub(crate) fn app_bundle(cmd: &str) -> Option<PathBuf> {
+    let bare = ['"', '\'']
+        .into_iter()
+        .find_map(|q| cmd.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(cmd);
+    let path = Path::new(bare);
+    let named = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    (path.is_absolute() && named && path.is_dir()).then(|| path.to_path_buf())
 }
 
 /// Not a shell parser — only enough to recover a quoted absolute path
@@ -214,6 +241,45 @@ fn shell_first_token(cmd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that is one `.app` bundle opens through LaunchServices; any other runs in `sh`.
+    #[test]
+    fn an_app_bundle_command_is_told_apart_from_a_shell_line() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let app = td.path().join("My Game.app");
+        std::fs::create_dir(&app).unwrap();
+        let shown = app.to_string_lossy().into_owned();
+        assert_eq!(app_bundle(&shown).as_deref(), Some(app.as_path()));
+        assert_eq!(
+            app_bundle(&format!("'{shown}'")).as_deref(),
+            Some(app.as_path())
+        );
+        assert_eq!(
+            app_bundle(&format!("\"{shown}\"")).as_deref(),
+            Some(app.as_path())
+        );
+        assert_eq!(
+            app_bundle(&format!("{shown} --windowed")),
+            None,
+            "arguments: a shell line"
+        );
+        assert_eq!(app_bundle("My Game.app"), None, "relative");
+        assert_eq!(
+            app_bundle(&td.path().join("Gone.app").to_string_lossy()),
+            None
+        );
+        let file = td.path().join("run.app");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            app_bundle(&file.to_string_lossy()),
+            None,
+            "a file, not a bundle"
+        );
+        assert_eq!(
+            spec_from_command(&shown).install_dir.as_deref(),
+            Some(app.as_path())
+        );
+    }
 
     #[test]
     fn empty_spec_is_untrackable() {
@@ -279,6 +345,35 @@ mod tests {
         assert_eq!(spec.install_dir.as_deref(), Some(Path::new("/games/quail")));
         assert_eq!(spec.process_name.as_deref(), Some("quail"));
         assert_eq!(spec.exe, None);
+    }
+
+    #[test]
+    fn a_pasted_quoted_path_loses_its_quotes() {
+        let hint = DetectHint {
+            exe: Some(r#" "D:\ROMs\The Legend of Zelda (France)\soh.exe" "#.into()),
+            install_dir: Some("'/home/me/My Games/quail'".into()),
+            process_name: Some(r#""""#.into()),
+            ..Default::default()
+        };
+        let spec = DetectSpec::from(&hint);
+        assert_eq!(
+            spec.exe.as_deref(),
+            Some(Path::new(r"D:\ROMs\The Legend of Zelda (France)\soh.exe"))
+        );
+        assert_eq!(
+            spec.install_dir.as_deref(),
+            Some(Path::new("/home/me/My Games/quail"))
+        );
+        assert_eq!(spec.process_name, None, "a lone pair of quotes is blank");
+        let odd = DetectHint {
+            exe: Some(r#""/opt/game"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            DetectSpec::from(&odd).exe.as_deref(),
+            Some(Path::new(r#""/opt/game"#)),
+            "an unpaired quote is left as typed"
+        );
     }
 
     #[test]

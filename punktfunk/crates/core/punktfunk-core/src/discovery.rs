@@ -1,10 +1,10 @@
 //! Which A record to dial when an mDNS advert resolves to several.
 //!
 //! The resolved set is a union of answers from every responder on every
-//! interface. The host advert registers one address (its routed primary;
-//! host crate `discovery.rs`), but the OS mDNS responder also answers
-//! `<host>.local.` per interface. Overlay networks add their addresses
-//! to the same set.
+//! interface. The host advert registers its routed primary address and any address it
+//! holds on a Steam Frame adapter network (host crate `hostsys/discovery.rs`,
+//! `current_addrs`), but the OS mDNS responder also answers `<host>.local.` per
+//! interface. Overlay networks add their addresses to the same set.
 //!
 //! [`rank_host_addr`] is the pure policy; [`pick_host_addr`] applies it
 //! with this machine's live context. [`advert_from_txt`] turns one resolved
@@ -106,11 +106,11 @@ fn local_ipv4s() -> Vec<Ipv4Addr> {
         .unwrap_or_default()
 }
 
-/// UDP `connect` does a route lookup without sending; `local_addr` is the
-/// source the OS chose. Same as the host's `primary_local_ip`.
+/// UDP `connect` toward 192.0.2.1 (RFC 5737, on no LAN) is a route lookup that sends nothing;
+/// `local_addr` is the source the OS chose. Same as the host's `primary_local_ip`.
 fn routed_local_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
         IpAddr::V4(v) if !v.is_loopback() => Some(v),
         _ => None,
@@ -131,8 +131,12 @@ pub struct DiscoveredHost {
     pub name: String,
     pub addr: String,
     pub port: u16,
-    /// Certificate fingerprint to pin (lowercase hex). Empty if not advertised.
+    /// Certificate fingerprint to pin (lowercase hex). Empty if not advertised. It names the
+    /// host for good, also once the host's pin has moved to [`Self::pq_hex`].
     pub fp_hex: String,
+    /// The host's ML-DSA-87 certificate fingerprint from mDNS `pq` (lowercase hex): the pin a
+    /// client that rolled over holds. Empty from an older host.
+    pub pq_hex: String,
     /// `"required"` or `"optional"`.
     pub pair: String,
     /// Management API port from mDNS `mgmt`. `None` if absent or `0`; the library
@@ -180,10 +184,18 @@ pub fn advert_from_txt<'a>(
     Some(DiscoveredHost {
         key: if id.is_empty() { fullname } else { id }.to_string(),
         fullname: fullname.to_string(),
-        name: fullname.split('.').next().unwrap_or("?").to_string(),
+        // A resolver that escapes a `.` inside the instance as `\.` leaves the backslash on
+        // the first label.
+        name: fullname
+            .split('.')
+            .next()
+            .unwrap_or("?")
+            .trim_end_matches('\\')
+            .to_string(),
         addr,
         port,
         fp_hex: val("fp").to_string(),
+        pq_hex: val("pq").to_string(),
         pair: val("pair").to_string(),
         // Absent, unparsable and `0` all mean "not advertised".
         mgmt_port: val("mgmt").parse().ok().filter(|&p| p != 0),
@@ -203,6 +215,7 @@ pub fn advert_from_txt<'a>(
 }
 
 /// Untrusted mDNS `os=` TXT, cut to at most five lowercase `[a-z0-9._-]` tokens of 32.
+/// A token of dots alone names nothing and is dropped, as an empty one is, before the count.
 /// Empty is an older host that does not advertise `os`.
 pub fn sanitize_os(raw: &str) -> String {
     let tokens: Vec<String> = raw
@@ -216,7 +229,7 @@ pub fn sanitize_os(raw: &str) -> String {
                 .take(32)
                 .collect::<String>()
         })
-        .filter(|t| !t.is_empty())
+        .filter(|t| t.bytes().any(|b| b != b'.'))
         .take(5)
         .collect();
     tokens.join("/")
@@ -224,8 +237,7 @@ pub fn sanitize_os(raw: &str) -> String {
 
 /// Bracket a bare IPv6 literal so `SocketAddr` parse succeeds (`fd00::1` → `[fd00::1]:4770`).
 /// Without brackets the joined string never parses and the error blames the caller's input.
-/// V4, hostnames, and already-bracketed input pass through. A v6 dial still fails at connect
-/// while the sockets are IPv4-bound.
+/// V4, hostnames, and already-bracketed input pass through.
 pub fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -364,6 +376,19 @@ mod tests {
         assert_eq!(h.os, "linux/fedora");
     }
 
+    /// A dotted host name reads the same whether or not the resolver escapes its dots.
+    #[test]
+    fn a_dotted_instance_names_its_first_label() {
+        for fullname in [
+            "box.lan._punktfunk._udp.local.",
+            "box\\.lan._punktfunk._udp.local.",
+        ] {
+            let h = advert_from_txt(fullname, 9777, &[ip("192.168.1.9")], |_| None).unwrap();
+            assert_eq!(h.name, "box");
+            assert_eq!(h.fullname, fullname);
+        }
+    }
+
     #[test]
     fn an_older_host_reads_with_defaults() {
         let h = advert(&[]).unwrap();
@@ -410,5 +435,21 @@ mod tests {
         let long = "x".repeat(80);
         assert_eq!(sanitize_os(&long), "x".repeat(32));
         assert_eq!(sanitize_os("a/b/c/d/e/f/g"), "a/b/c/d/e");
+    }
+
+    /// A token of dots alone is no OS and does not count toward the five; a dot beside a
+    /// letter or a digit stays.
+    #[test]
+    fn sanitize_drops_a_token_of_dots_alone() {
+        for (raw, want) in [
+            ("..", ""),
+            ("linux/../fedora", "linux/fedora"),
+            ("./linux/...", "linux"),
+            ("linux/.!./arch", "linux/arch"),
+            ("../a/b/c/d/e/f", "a/b/c/d/e"),
+            ("linux/.hidden/v1.2", "linux/.hidden/v1.2"),
+        ] {
+            assert_eq!(sanitize_os(raw), want, "{raw:?}");
+        }
     }
 }

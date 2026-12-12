@@ -1,13 +1,13 @@
-//! Windows art roots and the handle-resolved path check: Steam's install (art lives under it,
-//! not the users base), a portable Playnite beside its exe, and `GetFinalPathNameByHandleW`.
+//! Windows art roots: Steam's install (art lives under it, not the users base) and a portable
+//! Playnite beside its exe.
 
 use super::*;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long one scan of the registry and the users base is reused. A page of covers asks for
-/// sixty at once and every check would repeat it; a launcher installed meanwhile is picked up
-/// within this.
+/// How long one scan of the registry and the users base is reused. A page of covers
+/// (`PAGE_DEFAULT` in `mgmt/library.rs`) asks at once and every check would repeat it; a
+/// launcher installed meanwhile is picked up within this.
 const ROOTS_TTL: Duration = Duration::from_secs(30);
 
 static SCANNED: Mutex<Option<(Instant, Vec<PathBuf>)>> = Mutex::new(None);
@@ -40,14 +40,15 @@ fn scan_extra_roots() -> Vec<PathBuf> {
 }
 
 /// Windows: Steam install roots. Steam art lives under the install, not the users base
-/// (`appcache\librarycache\…` and `userdata\<id>\config\grid\`). POSIX needs no equivalent —
-/// native and Flatpak layouts are already under `$HOME`.
+/// (`appcache\librarycache\…` and `userdata\<id>\config\grid\`). Each root is on a local disk.
+/// POSIX needs no equivalent — native and Flatpak layouts are already under `$HOME`.
 fn steam_art_roots() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
-        // `is_dir` before dedup: `%ProgramFiles%` and `%ProgramW6432%` are the same directory
-        // on a 64-bit host, and the registry often repeats whichever Steam sits in.
-        if p.is_dir() && !out.contains(&p) {
+        // Users can write Steam's HKLM key, so a root off a local disk is dropped before any
+        // filesystem call. `is_dir` before dedup: `%ProgramFiles%` and `%ProgramW6432%` are the
+        // same directory on a 64-bit host, and the registry often repeats either.
+        if crate::library::on_local_disk(&p) && p.is_dir() && !out.contains(&p) {
             out.push(p);
         }
     };
@@ -68,36 +69,6 @@ fn steam_art_roots() -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// Windows twin of Linux `final_path_of`: `GetFinalPathNameByHandleW` in normalized DOS form,
-/// which carries the same `\\?\` prefix `canonicalize` produces, so `starts_with` matches.
-pub(super) fn final_path_of(f: &std::fs::File) -> Option<std::path::PathBuf> {
-    use ::windows::Win32::Foundation::HANDLE;
-    use ::windows::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    };
-    use std::os::windows::ffi::OsStringExt as _;
-    use std::os::windows::io::AsRawHandle as _;
-    let mut buf = vec![0u16; 512];
-    loop {
-        // SAFETY: the handle is a live open File for the whole call, and `buf` is a valid
-        // mutable u16 buffer of the length the API is told about.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                HANDLE(f.as_raw_handle()),
-                &mut buf,
-                GETFINALPATHNAMEBYHANDLE_FLAGS(0), // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
-            )
-        } as usize;
-        if n == 0 {
-            return None;
-        }
-        if n < buf.len() {
-            return Some(std::ffi::OsString::from_wide(&buf[..n]).into());
-        }
-        buf.resize(n + 1, 0); // n = required length (incl. NUL) when the buffer was too small
-    }
 }
 
 #[cfg(test)]

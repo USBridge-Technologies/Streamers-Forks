@@ -5,8 +5,8 @@
 # run on main at least once before a stub that points at `latest` can ship.
 #
 # musl needs no C cross-toolchain here — punktfunk-setup is pure Rust, so rust-lld plus the
-# target's self-contained crt objects link a static-pie for both architectures (measured:
-# ~1 MB, seconds). See design/installer-v2.md D8 and WP4.1.
+# target's self-contained crt objects link a static binary for both architectures. See
+# design/installer-v2.md D8 and §6.
 name: setup-binary
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,7 +21,7 @@ on:
       - crates/install/punktfunk-setup/**
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
-      - data/platforms.json
+      - packaging/platforms.json
       - Cargo.lock
       - .gitea/workflows/setup-binary.yml
   pull_request:
@@ -30,7 +30,7 @@ on:
       - crates/install/punktfunk-setup/**
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
-      - data/platforms.json
+      - packaging/platforms.json
       - Cargo.lock
       - .gitea/workflows/setup-binary.yml
   workflow_dispatch:
@@ -61,6 +61,16 @@ jobs:
       RUSTFLAGS: -C linker=rust-lld -C link-self-contained=yes -C strip=symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # cargo clones every git dependency to resolve the workspace, windows-rs among them
+      # (1.5 GB), though this builds one crate. Restore only: ci.yml's push run saves the key.
+      - name: Restore cargo home
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-home-ci-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-home-ci-
       - name: Build
         run: |
           rustup target add ${{ matrix.target }}
@@ -105,6 +115,25 @@ jobs:
             punktfunk-setup_${{ matrix.arch }}
             punktfunk-setup_${{ matrix.arch }}.sha256
           key: punktfunk-setup-${{ matrix.arch }}-${{ github.run_id }}
+      # A save the cache server refuses only warns: its 5 s lock wait loses to a stalled fsync.
+      # Look the entry up, and save once more after the stall if it is missing.
+      - id: saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            punktfunk-setup_${{ matrix.arch }}
+            punktfunk-setup_${{ matrix.arch }}.sha256
+          key: punktfunk-setup-${{ matrix.arch }}-${{ github.run_id }}
+          lookup-only: true
+      - if: steps.saved.outputs.cache-hit != 'true'
+        run: sleep 30
+      - if: steps.saved.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            punktfunk-setup_${{ matrix.arch }}
+            punktfunk-setup_${{ matrix.arch }}.sha256
+          key: punktfunk-setup-${{ matrix.arch }}-${{ github.run_id }}
 
   # The only job that touches the PUBLISHED binary. Everything else builds from the tree, on
   # purpose — the smoke must exercise the checked-out code. This asks the other question: does
@@ -121,7 +150,7 @@ jobs:
     steps:
       # nodejs runs actions/checkout below; debian:trixie ships no node.
       - name: Prepare the container
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git nodejs
+        run: sed -i 's|http://deb.debian.org/|http://192.168.1.58:8090/deb.debian.org/|' /etc/apt/sources.list.d/debian.sources && apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git nodejs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # No PUNKTFUNK_SETUP_BIN: the stub downloads `latest` and verifies its checksum, exactly
       # as it does on a user's box. --dry-run so nothing is installed.

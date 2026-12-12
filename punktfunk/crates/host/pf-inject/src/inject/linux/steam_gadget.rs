@@ -8,8 +8,8 @@
 //! Descriptors are captured from a physical Deck; see
 //! `packaging/linux/steam-deck-gadget/` for the PoC and USB-stack traps.
 //!
-//! SteamOS-host only: needs `dummy_hcd` + `raw_gadget`. Report bytes come from
-//! [`super::steam_proto`]. The Secure-Boot-clean alternative is
+//! On by default on SteamOS only ([`gadget_preferred`]); needs `dummy_hcd` + `raw_gadget`.
+//! Report bytes come from [`super::steam_proto`]. The Secure-Boot-clean alternative is
 //! [`super::steam_usbip`].
 
 use crate::uapi;
@@ -269,12 +269,13 @@ impl SteamDeckGadget {
             let feedback = feedback.clone();
             let tid = ctrl_waker.tid.clone();
             let done = ctrl_waker.done.clone();
+            let ring = crate::pad_wake::Ring::here();
             std::thread::Builder::new()
                 .name("pf-deck-gadget-ctrl".into())
                 .spawn(move || {
                     // SAFETY: `pthread_self` is always valid on the calling thread.
                     tid.store(unsafe { libc::pthread_self() } as u64, Ordering::SeqCst);
-                    control_loop(fd, running, ctrl_ep, configured, feedback, serial);
+                    control_loop(fd, running, ctrl_ep, configured, feedback, serial, ring);
                     done.store(true, Ordering::SeqCst);
                 })
                 .context("spawn gadget control thread")?
@@ -317,7 +318,7 @@ impl SteamDeckGadget {
         }
     }
 
-    /// Take rumble (and other) feedback the host wrote since the last call.
+    /// Take the rumble level and trackpad haptics the host's stack wrote since the last call.
     pub fn service(&mut self) -> super::steam_proto::SteamFeedback {
         self.feedback
             .lock()
@@ -368,6 +369,7 @@ fn control_loop(
     configured: Arc<AtomicBool>,
     feedback: Arc<Mutex<super::steam_proto::SteamFeedback>>,
     serial: String,
+    ring: Option<crate::pad_wake::Ring>,
 ) {
     let fd = file.as_fd();
     let cfg = build_config();
@@ -403,6 +405,7 @@ fn control_loop(
                     &configured,
                     &mut last_set,
                     &feedback,
+                    ring.as_ref(),
                 );
             }
             _ => {}
@@ -428,6 +431,7 @@ fn handle_control(
     configured: &AtomicBool,
     last_set: &mut Vec<u8>,
     feedback: &Mutex<super::steam_proto::SteamFeedback>,
+    ring: Option<&crate::pad_wake::Ring>,
 ) {
     let idx = (ctrl.w_index & 0xff) as u8;
     let type_class = ctrl.bm_request_type & 0x60;
@@ -491,9 +495,12 @@ fn handle_control(
                     framed.push(0);
                     framed.extend_from_slice(&data);
                     let fb = super::steam_proto::parse_steam_output(&framed);
-                    if fb.rumble.is_some() {
+                    if fb.rumble.is_some() || !fb.raw.is_empty() {
                         if let Ok(mut g) = feedback.lock() {
-                            *g = fb;
+                            g.merge(fb);
+                        }
+                        if let Some(ring) = ring {
+                            ring.sound();
                         }
                     }
                 }
@@ -575,8 +582,8 @@ pub fn ensure_modules() {
 }
 
 /// Auto is on for SteamOS (ships the modules and runs Steam Input) and off elsewhere;
-/// `PUNKTFUNK_STEAM_GADGET` on/off forces it. A host that *is* a Deck never reaches
-/// here: `resolve_gamepad` degrades `SteamDeck` → DualSense before the manager is built.
+/// `PUNKTFUNK_STEAM_GADGET` on/off forces it. A host with a Deck controller of its own gets
+/// DualSense instead (`degrade_steam_on_conflict`), unless `PUNKTFUNK_STEAM_FORCE` is set.
 pub fn gadget_preferred() -> bool {
     pf_host_config::row_tri("PUNKTFUNK_STEAM_GADGET")
         .unwrap_or_else(|| pf_host_config::os_release::os_release().is("steamos"))

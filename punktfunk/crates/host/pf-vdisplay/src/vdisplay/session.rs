@@ -8,10 +8,10 @@
 //! systemd `--user` / D-Bus activation so a mid-stream switch does not leave the
 //! portal talking to the old socket.
 //!
-//! Evidence: `design/gamemode-and-dedicated-sessions.md`,
-//! `design/hyprland-support.md`.
+//! Evidence: `design/gamemode-and-dedicated-sessions.md`.
 
 use super::*;
+use crate::compositor::Session;
 
 /// Upper bound for one `systemctl --user` / `dbus-update-activation-environment`.
 /// A restarting session bus never answers; unbounded that hangs the stream thread.
@@ -19,9 +19,10 @@ use super::*;
 #[cfg(target_os = "linux")]
 const SYSTEMD_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Bumped when detection sees a different compositor instance (kind change, or same kind new PID).
-/// Pooled displays stamp this at create; the registry reuses only a matching epoch and reaps the
-/// rest, so a Desktop→Game→Desktop bounce cannot hand back a node id from the dead compositor.
+/// Bumped when detection sees a different desktop compositor instance, per
+/// [`classify_instance_change`]. Pooled displays stamp this at create; the registry reuses only a
+/// matching epoch and reaps the rest, so a Desktop→Game→Desktop bounce cannot hand back a node id
+/// from the dead compositor.
 static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn session_epoch() -> u64 {
@@ -36,8 +37,8 @@ pub fn bump_session_epoch() -> u64 {
 static LAST_INSTANCE: std::sync::Mutex<Option<(ActiveKind, Option<u32>)>> =
     std::sync::Mutex::new(None);
 
-/// If the live compositor instance changed — different [`ActiveKind`], or same kind new PID —
-/// bump [`SESSION_EPOCH`] and drop the previous backend's kept displays. A new desktop also
+/// If the live desktop compositor instance changed ([`classify_instance_change`]), bump
+/// [`SESSION_EPOCH`] and drop the previous backend's kept displays. A new desktop also
 /// takes back the desk changes a dead host left. Idempotent per instance. Call from every site
 /// that detects the session.
 pub fn observe_session_instance(active: &ActiveSession) {
@@ -113,8 +114,8 @@ enum InstanceChange {
 /// Epoch rules, in one place so they can be unit-tested:
 ///
 /// * [`ActiveKind::None`] is never a change. Detection answers `None` both for
-///   "no session" and for a `/proc` race; treating that as a logout dropped live
-///   pool entries and scrubbed the live session's socket vars. A real logout is
+///   "no session" and for a `/proc` race; treating that as a logout would drop live
+///   pool entries and scrub the live session's socket vars. A real logout is
 ///   the next real observation.
 /// * Only a **desktop** compositor instance change counts. Gamescope is not
 ///   pooled, and a dedicated spawn's nodes outlive any active-session change, so
@@ -156,17 +157,10 @@ fn scrub_desktop_manager_env() {
 #[cfg(not(target_os = "linux"))]
 fn scrub_desktop_manager_env() {}
 
-/// Desktop compositor whose kept PipeWire outputs die with the instance. `Gaming` / `None` are not.
+/// A kind whose compositor is a desktop, so its kept PipeWire outputs die with the instance.
+/// `Gaming` and `None` are not.
 pub(crate) fn is_desktop_kind(kind: ActiveKind) -> bool {
-    matches!(
-        kind,
-        ActiveKind::DesktopKde
-            | ActiveKind::DesktopGnome
-            | ActiveKind::DesktopWlroots
-            | ActiveKind::DesktopHyprland
-            | ActiveKind::DesktopNiri
-            | ActiveKind::DesktopUmbriel
-    )
+    compositor_for_kind(kind).is_some_and(|c| matches!(c.session(), Session::Desktop(_)))
 }
 
 /// Graphical session live for this uid right now. Probed from the running compositor, not a static
@@ -184,6 +178,8 @@ pub enum ActiveKind {
     DesktopNiri,
     /// Umbriel: JSON IPC on `$UMBRIEL_SOCKET`, wlr virtual input.
     DesktopUmbriel,
+    /// mango: JSON IPC on `$MANGO_INSTANCE_SIGNATURE`, wlr virtual input.
+    DesktopMango,
     None,
 }
 
@@ -214,17 +210,11 @@ impl ActiveSession {
     }
 }
 
+/// The compositor whose row a live session of `kind` shows as. `None` for no session.
 pub fn compositor_for_kind(kind: ActiveKind) -> Option<Compositor> {
-    match kind {
-        ActiveKind::Gaming => Some(Compositor::Gamescope),
-        ActiveKind::DesktopKde => Some(Compositor::Kwin),
-        ActiveKind::DesktopGnome => Some(Compositor::Mutter),
-        ActiveKind::DesktopWlroots => Some(Compositor::Wlroots),
-        ActiveKind::DesktopHyprland => Some(Compositor::Hyprland),
-        ActiveKind::DesktopNiri => Some(Compositor::Niri),
-        ActiveKind::DesktopUmbriel => Some(Compositor::Umbriel),
-        ActiveKind::None => None,
-    }
+    Compositor::all()
+        .into_iter()
+        .find(|c| c.session().kind() == Some(kind))
 }
 
 /// Session-scoped vars, sampled once under [`ENV_LOCK`].
@@ -242,6 +232,7 @@ struct EnvProbe {
     swaysock: Option<String>,
     niri_socket: Option<String>,
     umbriel_socket: Option<String>,
+    mango_socket: Option<String>,
 }
 
 impl EnvProbe {
@@ -259,6 +250,7 @@ impl EnvProbe {
             swaysock: v("SWAYSOCK"),
             niri_socket: v("NIRI_SOCKET"),
             umbriel_socket: v("UMBRIEL_SOCKET"),
+            mango_socket: v("MANGO_INSTANCE_SIGNATURE"),
         })
     }
 }
@@ -289,6 +281,88 @@ fn default_bus(env: &EnvProbe, runtime: &str) -> String {
         .unwrap_or_else(|| format!("unix:path={runtime}/bus"))
 }
 
+/// The session kind a process named `comm` makes live, read from the row that names it, with
+/// its priority. A desktop (4) outranks a lingering gamescope (1). `None` for any other process.
+#[cfg(target_os = "linux")]
+pub(crate) fn kind_for_comm(comm: &str) -> Option<(ActiveKind, u8)> {
+    let c = Compositor::all()
+        .into_iter()
+        .find(|c| c.comm().contains(&comm))?;
+    match c.session() {
+        Session::Desktop(kind) => Some((kind, 4)),
+        Session::Nested(kind) => Some((kind, 1)),
+        Session::System => None,
+    }
+}
+
+/// Which sockets and signatures [`detect_active_session`] looks for in a session of one kind.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Lookups {
+    pub(crate) wayland: bool,
+    pub(crate) hyprland_signature: bool,
+    pub(crate) sway_socket: bool,
+    pub(crate) niri_socket: bool,
+    /// Umbriel's socket is found per call, to name the compositor's pid; it is not stored.
+    pub(crate) umbriel_socket: bool,
+}
+
+/// The lookups a session of `kind` gets: its own socket, and the Wayland display of a desktop
+/// that serves one. GNOME and Game Mode get none. Every kind is answered here.
+#[cfg(target_os = "linux")]
+pub(crate) fn lookups_for(kind: ActiveKind) -> Lookups {
+    const NONE: Lookups = Lookups {
+        wayland: false,
+        hyprland_signature: false,
+        sway_socket: false,
+        niri_socket: false,
+        umbriel_socket: false,
+    };
+    const WAYLAND: Lookups = Lookups {
+        wayland: true,
+        ..NONE
+    };
+    match kind {
+        ActiveKind::DesktopKde | ActiveKind::DesktopMango => WAYLAND,
+        ActiveKind::DesktopWlroots => Lookups {
+            sway_socket: true,
+            ..WAYLAND
+        },
+        ActiveKind::DesktopHyprland => Lookups {
+            hyprland_signature: true,
+            ..WAYLAND
+        },
+        ActiveKind::DesktopNiri => Lookups {
+            niri_socket: true,
+            ..WAYLAND
+        },
+        ActiveKind::DesktopUmbriel => Lookups {
+            umbriel_socket: true,
+            ..WAYLAND
+        },
+        ActiveKind::DesktopGnome | ActiveKind::Gaming | ActiveKind::None => NONE,
+    }
+}
+
+/// The `XDG_CURRENT_DESKTOP` a live session of `kind` stores. `scroll` is a sway fork that
+/// keeps its own name, which portal routing reads.
+#[cfg(target_os = "linux")]
+pub(crate) fn xdg_name_for(kind: ActiveKind, scroll: bool) -> Option<&'static str> {
+    match kind {
+        ActiveKind::DesktopKde => Some("KDE"),
+        ActiveKind::DesktopGnome => Some("GNOME"),
+        ActiveKind::DesktopWlroots if scroll => Some("scroll"),
+        ActiveKind::DesktopWlroots => Some("sway"),
+        // Real desktop name so portal routing (`[Hyprland]`) and xdph's own checks fire.
+        ActiveKind::DesktopHyprland => Some("Hyprland"),
+        ActiveKind::DesktopNiri => Some("niri"),
+        ActiveKind::DesktopUmbriel => Some("umbriel"),
+        ActiveKind::DesktopMango => Some("mango"),
+        ActiveKind::Gaming => Some("gamescope"),
+        ActiveKind::None => None,
+    }
+}
+
 /// Graphical session live for this uid. Authority is the running compositor; a desktop outranks a
 /// lingering gamescope. Cheap (`/proc` + socket scan).
 #[cfg(target_os = "linux")]
@@ -312,22 +386,13 @@ pub fn detect_active_session() -> ActiveSession {
         let Some(comm) = crate::proc::match_name(&pid_path) else {
             continue;
         };
-        let (k, prio) = match comm.as_str() {
-            "gamescope" | "gamescope-wl" => (ActiveKind::Gaming, 1),
-            "kwin_wayland" => (ActiveKind::DesktopKde, 4),
-            "gnome-shell" => (ActiveKind::DesktopGnome, 4),
-            // Own backend (hyprctl + xdph), not the sway/river wlroots family.
-            "Hyprland" | "hyprland" => (ActiveKind::DesktopHyprland, 4),
-            // scroll is a sway fork: same IPC, `scrollmsg`, `scroll-ipc.*` socket.
-            "sway" | "river" | "scroll" => (ActiveKind::DesktopWlroots, 4),
-            // biri is the niri fork with virtual outputs; `biri-altinstall` keeps its own name.
-            "niri" | "biri" => (ActiveKind::DesktopNiri, 4),
-            "umbriel" => {
-                umbriels.push(pid);
-                (ActiveKind::DesktopUmbriel, 4)
-            }
-            _ => continue,
+        let Some((k, prio)) = kind_for_comm(comm.as_str()) else {
+            continue;
         };
+        // A kind found by its Umbriel socket keeps every pid; the socket's listener picks one.
+        if lookups_for(k).umbriel_socket {
+            umbriels.push(pid);
+        }
         // Lowest pid among same-priority hits, so `/proc` order cannot flap `winning_pid`
         // and look like a compositor restart.
         if prio > best || (prio == best && winning_pid.is_some_and(|w| pid < w)) {
@@ -338,37 +403,27 @@ pub fn detect_active_session() -> ActiveSession {
         }
     }
 
-    let wayland_display = match kind {
-        ActiveKind::DesktopKde
-        | ActiveKind::DesktopWlroots
-        | ActiveKind::DesktopHyprland
-        | ActiveKind::DesktopNiri
-        | ActiveKind::DesktopUmbriel => find_wayland_socket(&env, &xdg_runtime_dir, uid),
-        _ => None,
+    let lookups = lookups_for(kind);
+    let wayland_display = if lookups.wayland {
+        find_wayland_socket(&env, &xdg_runtime_dir, uid)
+    } else {
+        None
     };
-    let xdg_current_desktop = match kind {
-        ActiveKind::DesktopKde => Some("KDE".to_string()),
-        ActiveKind::DesktopGnome => Some("GNOME".to_string()),
-        ActiveKind::DesktopWlroots if winning_scroll => Some("scroll".to_string()),
-        ActiveKind::DesktopWlroots => Some("sway".to_string()),
-        // Real desktop name so portal routing (`[Hyprland]`) and xdph's own checks fire.
-        ActiveKind::DesktopHyprland => Some("Hyprland".to_string()),
-        ActiveKind::DesktopNiri => Some("niri".to_string()),
-        ActiveKind::DesktopUmbriel => Some("umbriel".to_string()),
-        ActiveKind::Gaming => Some("gamescope".to_string()),
-        ActiveKind::None => None,
+    let xdg_current_desktop = xdg_name_for(kind, winning_scroll).map(str::to_string);
+    let hyprland_signature = if lookups.hyprland_signature {
+        find_hypr_signature(&env, &xdg_runtime_dir, uid)
+    } else {
+        None
     };
-    let hyprland_signature = match kind {
-        ActiveKind::DesktopHyprland => find_hypr_signature(&env, &xdg_runtime_dir, uid),
-        _ => None,
+    let sway_socket = if lookups.sway_socket {
+        find_sway_socket(&env, &xdg_runtime_dir, uid, winning_pid)
+    } else {
+        None
     };
-    let sway_socket = match kind {
-        ActiveKind::DesktopWlroots => find_sway_socket(&env, &xdg_runtime_dir, uid, winning_pid),
-        _ => None,
-    };
-    let niri_socket = match kind {
-        ActiveKind::DesktopNiri => find_niri_socket(&env, &xdg_runtime_dir, uid, winning_pid),
-        _ => None,
+    let niri_socket = if lookups.niri_socket {
+        find_niri_socket(&env, &xdg_runtime_dir, uid, winning_pid)
+    } else {
+        None
     };
     // A `niri msg` child shares the compositor's name; the socket names the compositor itself,
     // and counts only while that compositor runs.
@@ -381,7 +436,7 @@ pub fn detect_active_session() -> ActiveSession {
     }
     // A `umbriel msg` child shares the compositor's name too; the socket's holder is the
     // compositor. Its socket is found per call ([`umbriel_socket`]), not stored.
-    if kind == ActiveKind::DesktopUmbriel {
+    if lookups.umbriel_socket {
         winning_pid = find_umbriel_socket(&env, &xdg_runtime_dir, uid, wayland_display.as_deref())
             .and_then(|s| listener_pid(&s, &umbriels))
             .or_else(|| {
@@ -582,6 +637,47 @@ pub(crate) fn umbriel_socket() -> Option<String> {
     )
 }
 
+/// The compositor pid in a mango IPC socket name, `mango-<pid>.sock`.
+#[cfg(target_os = "linux")]
+fn mango_socket_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("mango-")?
+        .strip_suffix(".sock")?
+        .parse()
+        .ok()
+}
+
+/// Live mango IPC socket for this uid: the inherited `MANGO_INSTANCE_SIGNATURE`, else the newest
+/// owned `mango-<pid>.sock`. Either counts only while its pid runs: a crashed mango leaves the
+/// file behind.
+#[cfg(target_os = "linux")]
+fn find_mango_socket(env: &EnvProbe, runtime: &str, uid: u32) -> Option<String> {
+    let live = |name: &str| mango_socket_pid(name).is_some_and(crate::proc::pid_alive);
+    let file_name = |p: &str| {
+        std::path::Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+    };
+    if let Some(s) = env
+        .mango_socket
+        .as_ref()
+        .filter(|s| file_name(s).is_some_and(|n| live(&n)))
+    {
+        return Some(s.clone());
+    }
+    newest_owned(std::path::Path::new(runtime), uid, |name, _, path| {
+        live(name).then(|| path.to_string_lossy().into_owned())
+    })
+}
+
+/// `MANGO_INSTANCE_SIGNATURE` for the mango backend, resolved per call like [`umbriel_socket`].
+#[cfg(target_os = "linux")]
+pub(crate) fn mango_socket() -> Option<String> {
+    let probe = EnvProbe::sample();
+    let runtime = default_runtime_dir(&probe);
+    find_mango_socket(&probe, &runtime, crate::proc::current_uid())
+}
+
 /// The inode of the socket listening at `path`, from `/proc/net/unix` text. Accepted
 /// connections list the same path; only the listener carries `__SO_ACCEPTCON` (0x10000).
 #[cfg(target_os = "linux")]
@@ -634,16 +730,23 @@ pub(crate) fn sway_socket() -> Option<String> {
 /// `--user` host has no `DISPLAY` of its own (the unit starts before the session exports one, and
 /// `import-environment` never reaches a running unit).
 ///
-/// Inherited first when its socket is still there, else read off a same-uid process already inside
-/// the session. `/proc` holds the exec-time block, so the compositor's own late `setenv` is
-/// invisible: what answers is something the session launched (plasmashell, the polkit agent).
+/// Inherited first, else read off a same-uid process already inside the session. Either counts
+/// only while this account listens on it ([`x11_socket_live`]), checked once per display per call.
+/// `/proc` holds the exec-time block, so the compositor's own late `setenv` is invisible: what
+/// answers is something the session launched (plasmashell, the polkit agent).
 #[cfg(target_os = "linux")]
 pub fn session_x11_env() -> Option<(String, Option<String>)> {
     let (display, xauthority) = crate::with_env_lock(|| {
         let v = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
         (v("DISPLAY"), v("XAUTHORITY"))
     });
-    if let Some(d) = display.filter(|d| x11_socket_live(d)) {
+    let mut verdicts = std::collections::HashMap::new();
+    let mut live = |d: &str| {
+        *verdicts
+            .entry(d.to_owned())
+            .or_insert_with(|| x11_socket_live(d))
+    };
+    if let Some(d) = display.filter(|d| live(d)) {
         return Some((d, xauthority));
     }
     let want_wayland = EnvProbe::sample().wayland_display;
@@ -653,7 +756,7 @@ pub fn session_x11_env() -> Option<(String, Option<String>)> {
         else {
             continue;
         };
-        if !x11_socket_live(&d) {
+        if !live(&d) {
             continue;
         }
         // The compositor we stream is the certain answer; another session's is a last resort.
@@ -676,15 +779,38 @@ fn desktop_x11(env: crate::proc::DisplayEnv) -> Option<(String, Option<String>, 
     Some((env.display?, env.xauthority, env.wayland))
 }
 
-/// Does this `DISPLAY` still have a socket? Guards against a value inherited from an X server that
-/// is gone. Only the local `:N[.S]` form is checkable; a `host:N` passes on trust.
+/// Does this account serve this `DISPLAY`? A local `:N[.S]`, or libxcb's `unix:N[.S]`, is live
+/// when this account listens on `/tmp/.X11-unix/XN` ([`x11_live_at`]). A `host:N` is TCP and
+/// passes on trust.
 #[cfg(target_os = "linux")]
 fn x11_socket_live(display: &str) -> bool {
-    let Some(rest) = display.strip_prefix(':') else {
+    let local = display.strip_prefix("unix").unwrap_or(display);
+    let Some(rest) = local.strip_prefix(':') else {
         return true;
     };
     let n = rest.split('.').next().unwrap_or(rest);
-    !n.is_empty() && std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+    n.parse::<u32>().is_ok_and(|n| {
+        let path = format!("/tmp/.X11-unix/X{n}");
+        x11_live_at(std::path::Path::new(&path), crate::proc::current_uid())
+    })
+}
+
+/// Whether account `me` listens on the X socket at `path`, dialed as libxcb dials it: the
+/// abstract name first, then the path only when nobody listens on the abstract name. Any account
+/// can bind either name; `SO_PEERCRED` names the account that did.
+#[cfg(target_os = "linux")]
+fn x11_live_at(path: &std::path::Path, me: u32) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    use std::os::unix::ffi::OsStrExt;
+    let abstract_name = [&b"\0"[..], path.as_os_str().as_bytes()].concat();
+    let abstract_path = std::path::Path::new(std::ffi::OsStr::from_bytes(&abstract_name));
+    let stream = match connect_within(abstract_path) {
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => connect_within(path),
+        dialed => dialed,
+    };
+    stream
+        .and_then(|s| Ok(rustix::net::sockopt::socket_peercred(&s)?.uid.as_raw()))
+        .is_ok_and(|uid| uid == me)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -692,8 +818,8 @@ pub fn detect_active_session() -> ActiveSession {
     ActiveSession::none()
 }
 
-/// Live `wayland-*` socket in `runtime` for this uid. Inherited `WAYLAND_DISPLAY` if it still exists;
-/// else newest-mtime owned socket (skip `.lock`).
+/// Live `wayland-N` socket in `runtime` for this uid. Inherited `WAYLAND_DISPLAY` if it still
+/// exists; else the newest-mtime owned one ([`is_wayland_socket_name`]).
 #[cfg(target_os = "linux")]
 fn find_wayland_socket(env: &EnvProbe, runtime: &str, uid: u32) -> Option<String> {
     if let Some(w) = env.wayland_display.clone() {
@@ -709,8 +835,16 @@ fn find_wayland_socket(env: &EnvProbe, runtime: &str, uid: u32) -> Option<String
         }
     }
     newest_owned(std::path::Path::new(runtime), uid, |name, _, _| {
-        (name.starts_with("wayland-") && !name.ends_with(".lock")).then(|| name.to_string())
+        is_wayland_socket_name(name).then(|| name.to_string())
     })
+}
+
+/// `wayland-` and digits, as `wl_display_add_socket_auto` names a compositor's socket. Other
+/// clients put sockets beside it under the same prefix (awww's `wayland-1-awww-daemon.sock`).
+#[cfg(target_os = "linux")]
+fn is_wayland_socket_name(name: &str) -> bool {
+    name.strip_prefix("wayland-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Point the host at the live session: store it ([`pf_host_config::session::set`]). Every
@@ -804,8 +938,8 @@ pub fn try_recover_session() -> bool {
 }
 
 /// Mid-stream switch to a desktop: push the live session env into systemd `--user` / D-Bus
-/// activation and restart the portal so it re-reads it. Best-effort. GNOME uses Mutter's direct
-/// EIS (no xdg portal), so it only needs the env push.
+/// activation, and restart the portal units `chosen`'s row names
+/// ([`Compositor::restarts_portal`]), so they re-read the env. Best-effort.
 #[cfg(target_os = "linux")]
 pub fn settle_desktop_portal(chosen: Compositor) {
     const VARS: &[&str] = &[
@@ -822,33 +956,15 @@ pub fn settle_desktop_portal(chosen: Compositor) {
     let mut activation = std::process::Command::new("dbus-update-activation-environment");
     activation.arg("--systemd").args(VARS);
     let _ = crate::proc::status_within(&mut activation, SYSTEMD_BUDGET);
-    // KWin input rides the xdg RemoteDesktop portal, which keys the backend off its *startup*
-    // `XDG_CURRENT_DESKTOP`. Restart, then wait 600 ms for it to re-read before the injector reopens.
-    // Plasma 6 names the KDE backend `plasma-xdg-desktop-portal-kde`; older builds drop the prefix.
-    if chosen == Compositor::Kwin {
+    let units = chosen.restarts_portal();
+    if !units.is_empty() {
         let _ = crate::proc::status_within(
-            std::process::Command::new("systemctl").args([
-                "--user",
-                "try-restart",
-                "plasma-xdg-desktop-portal-kde.service",
-                "xdg-desktop-portal-kde.service",
-                "xdg-desktop-portal.service",
-            ]),
+            std::process::Command::new("systemctl")
+                .args(["--user", "try-restart"])
+                .args(units),
             SYSTEMD_BUDGET,
         );
-        std::thread::sleep(std::time::Duration::from_millis(600));
-    }
-    // xdph ScreenCast may still hold the old Wayland/instance env; restart it the same way.
-    if chosen == Compositor::Hyprland {
-        let _ = crate::proc::status_within(
-            std::process::Command::new("systemctl").args([
-                "--user",
-                "try-restart",
-                "xdg-desktop-portal-hyprland.service",
-                "xdg-desktop-portal.service",
-            ]),
-            SYSTEMD_BUDGET,
-        );
+        // The portal needs 600 ms to re-read before the injector reopens.
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
     tracing::info!(
@@ -975,6 +1091,20 @@ mod instance_change_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_numbered_wayland_socket_is_a_compositors() {
+        for (name, want) in [
+            ("wayland-0", true),
+            ("wayland-12", true),
+            ("wayland-1.lock", false),
+            ("wayland-1-awww-daemon.sock", false),
+            ("wayland-", false),
+            ("wayland-x", false),
+        ] {
+            assert_eq!(is_wayland_socket_name(name), want, "{name}");
+        }
+    }
+
     struct FakeRuntime {
         dir: std::path::PathBuf,
         uid: u32,
@@ -1050,7 +1180,8 @@ mod tests {
         assert_eq!(got, None);
     }
 
-    /// Filename filter only (`sway-ipc.<uid>.` prefix). The ownership guard is the next test.
+    /// Filename filter only (`sway-ipc.<uid>.` prefix). The ownership guard is
+    /// `another_uids_owned_socket_is_ignored`.
     #[test]
     fn another_uids_socket_name_is_ignored() {
         let rt = FakeRuntime::new("otheruid", &[]);
@@ -1154,6 +1285,33 @@ mod tests {
         assert_eq!(find(&gone, None), Some(path(&other)), "the newest");
     }
 
+    /// mango's socket counts only while the pid in its name runs, inherited or found.
+    #[test]
+    fn a_mango_socket_names_a_running_compositor() {
+        let rt = FakeRuntime::new("mango", &[]);
+        let live = rt.dir.join(format!("mango-{}.sock", std::process::id()));
+        let dead = rt.dir.join(format!("mango-{DEAD_PID}.sock"));
+        std::fs::write(&live, b"").unwrap();
+        std::fs::write(&dead, b"").unwrap();
+        backdate(&live);
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let find = |env: &EnvProbe| find_mango_socket(env, rt.path(), rt.uid);
+        assert_eq!(
+            find(&EnvProbe::default()),
+            Some(path(&live)),
+            "the newer file is dead"
+        );
+        let inherited_dead = EnvProbe {
+            mango_socket: Some(path(&dead)),
+            ..EnvProbe::default()
+        };
+        assert_eq!(find(&inherited_dead), Some(path(&live)));
+        assert_eq!(mango_socket_pid("mango-12.sock"), Some(12));
+        for name in ["mango-x.sock", "mango-12", "umbriel-12.sock"] {
+            assert_eq!(mango_socket_pid(name), None, "{name}");
+        }
+    }
+
     /// Only the listener carries `__SO_ACCEPTCON`; an accepted connection lists the same path.
     #[test]
     fn the_listening_socket_is_told_from_its_connections() {
@@ -1200,6 +1358,29 @@ mod tests {
         std::fs::write(&stale, b"").unwrap();
         assert!(connect_within(&stale).is_err());
         assert!(connect_within(&rt.dir.join("wayland-9")).is_err());
+    }
+
+    /// An X display is live only for the account listening on it, on the path or the abstract
+    /// name. A leftover file has no listener.
+    #[test]
+    fn an_x11_display_is_live_only_for_its_listeners_account() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let rt = FakeRuntime::new("x11", &[]);
+        let other = rt.uid.wrapping_add(1);
+        let on_path = rt.dir.join("X7");
+        let _path = UnixListener::bind(&on_path).unwrap();
+        assert!(x11_live_at(&on_path, rt.uid));
+        assert!(!x11_live_at(&on_path, other));
+        let stale = rt.dir.join("X6");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert!(!x11_live_at(&stale, rt.uid));
+        let on_abstract = rt.dir.join("X8");
+        let name = SocketAddr::from_abstract_name(on_abstract.as_os_str().as_bytes()).unwrap();
+        let _abstract = UnixListener::bind_addr(&name).unwrap();
+        assert!(x11_live_at(&on_abstract, rt.uid));
+        assert!(!x11_live_at(&on_abstract, other));
     }
 
     /// Only the sway, scroll and niri name shapes carry a pid.
@@ -1289,18 +1470,20 @@ mod tests {
         );
     }
 
-    /// `WAYLAND_DISPLAY` starts with the same letters as no key we read — a Wayland-only session
-    /// must not be mistaken for an X11 one.
+    /// Keys match whole, so `WAYLAND_DISPLAY` is not `DISPLAY` — a Wayland-only session must not
+    /// be mistaken for an X11 one.
     #[test]
     fn wayland_display_is_not_read_as_display() {
         let raw = environ(&["WAYLAND_DISPLAY=:0"]);
         assert_eq!(x11_env_from_environ(&raw), None);
     }
 
-    /// A dead X server leaves the value behind; the socket is what says it is gone.
+    /// A dead X server leaves the value behind; a listener is what says it is alive. libxcb's
+    /// `unix:N` is the same local display as `:N`.
     #[test]
     fn only_a_display_with_a_socket_is_live() {
         assert!(!x11_socket_live(":99999"));
+        assert!(!x11_socket_live("unix:99999"));
         assert!(!x11_socket_live(":"));
         assert!(
             x11_socket_live("box.lan:0"),

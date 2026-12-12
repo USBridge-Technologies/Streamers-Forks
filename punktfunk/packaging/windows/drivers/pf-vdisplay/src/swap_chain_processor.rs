@@ -43,7 +43,7 @@ use windows::{
             Direct3D11::ID3D11Texture2D,
             Dxgi::{IDXGIDevice, IDXGIResource},
         },
-        System::Threading::{SetEvent, WaitForMultipleObjects, WaitForSingleObject},
+        System::Threading::{INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
     },
     core::Interface,
 };
@@ -61,11 +61,11 @@ use crate::{
 /// E_PENDING — `ReleaseAndAcquireBuffer2` returns this (HRESULT-shaped) when the swap-chain is valid but
 /// DWM has composed no new frame yet; wait on the surface-available event and retry.
 const E_PENDING: u32 = 0x8000_000A;
-/// Idle-wait timeout. Sessions and stops arrive on the wake event, so this exists ONLY to keep
-/// the drain heartbeat ticking over a desktop that composes nothing: the host convicts this
-/// worker when it reads that stamp older than `max(gap/2, 250 ms)` (`pf-capture` stall
-/// attribution) or 2 s (`pf_frame::health`, which then runs its recovery ladder). An INFINITE
-/// wait here would report every idle desktop as a stalled worker.
+/// Idle-wait timeout while an encode session is attached or a surface is held. Sessions and
+/// stops arrive on the wake event, so this keeps the drain heartbeat ticking over a desktop that
+/// composes nothing: the host convicts this worker when it reads that stamp older than
+/// `max(gap/2, 250 ms)` (`pf-capture` stall attribution) or 2 s (`pf_frame::health`, which then
+/// runs its recovery ladder). It also times a held surface's retain.
 const IDLE_WAIT_MS: u32 = 125;
 
 /// HRESULT-shaped success test for the swap-chain DDIs (raw `NTSTATUS`/HRESULT: success iff non-negative).
@@ -77,14 +77,10 @@ fn hr_success(hr: NTSTATUS) -> bool {
 /// Whether the swap-chain processing device's GPU scheduling is raised to REALTIME (the IddCx
 /// 1.9 `IddCxSetRealtimeGPUPriority` DDI — "higher priority than any regular application can
 /// set"). Default **ON**: minimum latency at every layer — a GPU-saturating game must not starve
-/// the leg that feeds every captured frame into the encoder. The 2026-08 default-OFF (after an
-/// RX 9070 XT field A/B blamed this raise for a metronomic ~1.8 s capture-stall class) at most
-/// masked that still-unattributed stall — confirmed cases kept arriving with the raise off —
-/// while regressing loaded NVIDIA boxes into feed starvation, so it was reverted. The per-box
-/// A/B escape hatch remains: `setx /M PFVD_NO_RT_GPU 1` (any value) + a device restart disables
-/// the raise — read via [`crate::log::knob`] (process environment, then the machine one, because WUDFHost's
-/// own environment is stale until a reboot. The old `PFVD_RT_GPU` opt-in ladder
-/// (off/thread/realtime) is gone; a stale `PFVD_RT_GPU` now just matches the default.
+/// the leg that feeds every captured frame into the encoder. `setx /M PFVD_NO_RT_GPU 1` (any
+/// non-empty value) + a device restart disables the raise, for a per-box A/B. It is read via
+/// [`crate::log::knob`] (process environment, then the machine one, because WUDFHost's own
+/// environment is stale until a reboot). `PFVD_RT_GPU` is not read.
 fn rt_gpu_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -311,7 +307,7 @@ impl Ctx {
         );
         // Best-effort, never fatal (see [`rt_gpu_enabled`]), issued while our borrowed device
         // reference is alive: IddCx uses it synchronously. The DDI may still decline (E_NOTIMPL
-        // on pre-WDDM-3.0 hardware).
+        // on a WDDM 1.x device).
         if rt_gpu_enabled() {
             let rt = IDARG_IN_SETREALTIMEGPUPRIORITY {
                 pDevice: dxgi_device.as_raw().cast(),
@@ -401,7 +397,9 @@ impl Ctx {
     }
 
     /// Nothing composed: stamps the heartbeat, then waits for the wake event, the surface event
-    /// or [`IDLE_WAIT_MS`]. The wake event is auto-reset with ONE waiter, so a `SetEvent` raised
+    /// or [`IDLE_WAIT_MS`]. With no session attached and no surface held, nothing reads the
+    /// heartbeat and nothing waits to be retained, so only an event ends the wait: a session's
+    /// install wakes it. The wake event is auto-reset with ONE waiter, so a `SetEvent` raised
     /// while this thread is not waiting stays latched until its next wait.
     fn wait(&self, st: &mut State) -> Wait {
         // Before the wait, never inside the acquire window.
@@ -413,13 +411,18 @@ impl Ctx {
             );
             st.logged_pending = true;
         }
+        let idle = if st.attached.has_session() || st.last.is_some() {
+            IDLE_WAIT_MS
+        } else {
+            INFINITE
+        };
         // SAFETY: `self.surface` is the framework-provided surface-available event, live for
         // this assignment; `w` is this processor's own wake event, which it closes only
         // after joining this thread.
         let (waited, first) = unsafe {
             match self.wake {
                 Some(w) => (
-                    WaitForMultipleObjects(&[w, self.surface], false, IDLE_WAIT_MS),
+                    WaitForMultipleObjects(&[w, self.surface], false, idle),
                     Wait::Wake,
                 ),
                 None => (

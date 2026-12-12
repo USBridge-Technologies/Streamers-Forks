@@ -23,22 +23,23 @@ use crate::worker::Worker;
 static SEAT_PRESENTER: Mutex<Option<Worker>> = Mutex::new(None);
 
 use crate::{
-    STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STATUS_NOT_IMPLEMENTED,
-    STATUS_SUCCESS,
+    STATUS_ALREADY_REGISTERED, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND,
+    STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
 };
 
 /// PnP `EvtDeviceD0Entry` (not an IddCx config callback). Adapter creation is deferred to the first D0
 /// (the adapter object is only valid after D0), not driver_add.
+///
+/// A resume from D1/D2/D3 (sleep, hibernate, a Fast Startup boot; a first start reports D3Final)
+/// asks for the adapter again and always succeeds: a failed D0 entry ends the device and its
+/// WUDFHost, and the host then finds no control interface. IddCx keeps the adapter across the
+/// power cycle and refuses the second init with `STATUS_ALREADY_REGISTERED`, so the cached handle
+/// stays. An ADD that finds no adapter re-issues the init.
 pub unsafe extern "C" fn device_d0_entry(
     device: WDFDEVICE,
     previous_state: wdk_sys::WDF_POWER_DEVICE_STATE,
 ) -> NTSTATUS {
     dbglog!("[pf-vd] device_d0_entry (previous_state={previous_state})");
-    // A resume from a REAL low-power state (D1/D2/D3 — the initial start reports D3Final): the
-    // cached adapter handle belongs to the pre-power-cycle incarnation, and `init_adapter` would
-    // short-circuit on it forever, leaving every later IOCTL_ADD pointed at a stale adapter. The
-    // MS sample re-inits on every D0 entry; we clear-and-reinit only on genuine resumes so the
-    // common re-entrant D0 (no power cycle) stays the cheap no-op the doc above promises.
     if matches!(
         previous_state,
         wdk_sys::_WDF_POWER_DEVICE_STATE::WdfPowerDeviceD1
@@ -46,10 +47,19 @@ pub unsafe extern "C" fn device_d0_entry(
             | wdk_sys::_WDF_POWER_DEVICE_STATE::WdfPowerDeviceD3
     ) {
         dbglog!("[pf-vd] device_d0_entry: power-cycle resume — re-initializing the adapter");
-        // The monitors belong to the incarnation being retired: kept, they hold its ids (a
-        // re-ADD is refused its stable id) and their departure would hit a dead handle.
+        // The host re-adds its monitors after a resume. One kept here would hold its stable id,
+        // and the re-ADD would be refused it.
         crate::monitor::cleanup_for_device_removal();
-        crate::adapter::clear_adapter();
+        let kept = crate::adapter::take_adapter();
+        // SAFETY: `device` is the framework's live WDFDEVICE for this D0 entry.
+        let status = unsafe { crate::adapter::init_adapter(device) };
+        if status == STATUS_ALREADY_REGISTERED
+            && let Some(adapter) = kept
+        {
+            crate::adapter::set_adapter(adapter);
+            dbglog!("[pf-vd] device_d0_entry: IddCx kept the adapter — reusing it");
+        }
+        return STATUS_SUCCESS;
     }
     // SAFETY: `device` is the framework's live WDFDEVICE for this D0 entry.
     unsafe { crate::adapter::init_adapter(device) }
@@ -126,6 +136,8 @@ fn present_seat_display(stop: HANDLE) {
             min_luminance_millinits: 0,
             hw_cursor: 0,
             extra_modes: Default::default(),
+            refresh_mhz: 0,
+            display_mm: [0; 2],
         },
     );
     dbglog!(
@@ -177,7 +189,7 @@ fn present_seat_display(stop: HANDLE) {
     }
 }
 
-/// `EvtCleanupCallback` on the WDFDEVICE (E1): the device is being removed (PnP / driver unload) — drop
+/// `EvtCleanupCallback` on the WDFDEVICE: the device is being removed (PnP / driver unload) — drop
 /// every monitor's swap-chain worker so the worker threads don't linger into teardown. IddCx-free (the
 /// framework tears the monitors down with the departing device); see
 /// [`crate::monitor::cleanup_for_device_removal`].
@@ -194,21 +206,21 @@ pub unsafe extern "C" fn device_cleanup(_object: WDFOBJECT) {
 }
 
 /// One `IDDCX_MONITOR_MODE` (SDR) for the description mode list.
-fn monitor_mode(width: u32, height: u32, refresh_rate: u32) -> iddcx::IDDCX_MONITOR_MODE {
+fn monitor_mode(width: u32, height: u32, mhz: u32) -> iddcx::IDDCX_MONITOR_MODE {
     iddcx::IDDCX_MONITOR_MODE {
         Size: core::mem::size_of::<iddcx::IDDCX_MONITOR_MODE>() as u32,
         Origin: iddcx::IDDCX_MONITOR_MODE_ORIGIN::IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR,
-        MonitorVideoSignalInfo: crate::modes::display_info(width, height, refresh_rate),
+        MonitorVideoSignalInfo: crate::modes::display_info(width, height, mhz),
     }
 }
 
 /// One `IDDCX_MONITOR_MODE2`: the SDR mode plus the per-mode wire bit-depth, which is what makes the
 /// OS offer HDR10 modes on this monitor.
-fn monitor_mode2(width: u32, height: u32, refresh_rate: u32) -> iddcx::IDDCX_MONITOR_MODE2 {
+fn monitor_mode2(width: u32, height: u32, mhz: u32) -> iddcx::IDDCX_MONITOR_MODE2 {
     iddcx::IDDCX_MONITOR_MODE2 {
         Size: core::mem::size_of::<iddcx::IDDCX_MONITOR_MODE2>() as u32,
         Origin: iddcx::IDDCX_MONITOR_MODE_ORIGIN::IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR,
-        MonitorVideoSignalInfo: crate::modes::display_info(width, height, refresh_rate),
+        MonitorVideoSignalInfo: crate::modes::display_info(width, height, mhz),
         BitsPerComponent: crate::modes::wire_bits(),
     }
 }
@@ -235,7 +247,8 @@ unsafe fn fill_monitor_modes<M>(
     let Ok(id) = pf_driver_proto::edid::get_serial(edid) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(modes) = crate::registry::find(|m| m.id == id).map(|m| m.modes()) else {
+    let found = crate::registry::find(|m| m.id == id).map(|m| (m.modes(), m.exact_mhz()));
+    let Some((modes, exact)) = found else {
         return STATUS_NOT_FOUND;
     };
     let count = crate::monitor::flatten(&modes).count() as u32;
@@ -261,7 +274,8 @@ unsafe fn fill_monitor_modes<M>(
     // `count` above, so >= `count` `M` entries are writable.
     let out = unsafe { core::slice::from_raw_parts_mut(p_modes, count as usize) };
     for (item, slot) in crate::monitor::flatten(&modes).zip(out.iter_mut()) {
-        *slot = make(item.width, item.height, item.refresh_rate);
+        let mhz = pf_driver_proto::vdisplay::rate_mhz(exact, item.refresh_rate);
+        *slot = make(item.width, item.height, mhz);
     }
     out_args.PreferredMonitorModeIdx = 0;
     STATUS_SUCCESS
@@ -342,8 +356,9 @@ unsafe fn fill_target_modes<M>(
     tag: Option<&str>,
     make: impl Fn(u32, u32, u32) -> M,
 ) -> NTSTATUS {
-    let Some(modes) = crate::registry::find(|m| m.object() == Some(monitor)).map(|m| m.modes())
-    else {
+    let found =
+        crate::registry::find(|m| m.object() == Some(monitor)).map(|m| (m.modes(), m.exact_mhz()));
+    let Some((modes, exact)) = found else {
         return STATUS_NOT_FOUND;
     };
     let count = crate::monitor::flatten(&modes).count() as u32;
@@ -364,7 +379,8 @@ unsafe fn fill_target_modes<M>(
         // against `count` above, so >= `count` `M` entries are writable.
         let out = unsafe { core::slice::from_raw_parts_mut(p_modes, count as usize) };
         for (item, slot) in crate::monitor::flatten(&modes).zip(out.iter_mut()) {
-            *slot = make(item.width, item.height, item.refresh_rate);
+            let mhz = pf_driver_proto::vdisplay::rate_mhz(exact, item.refresh_rate);
+            *slot = make(item.width, item.height, mhz);
         }
     }
     STATUS_SUCCESS
@@ -426,12 +442,11 @@ unsafe fn path_slice<'a, P>(ptr: *const P, count: u32) -> &'a [P] {
     unsafe { core::slice::from_raw_parts(ptr, count as usize) }
 }
 
-/// Commit is a no-op for assign to drive — but the OS stamps each path ACTIVE/CHANGED here, and an
-/// active→inactive flip on OUR head (while a sibling stays active) is the driver-visible form of
-/// Enrico's hypothesis: the OS idles the virtual head like a physical one and the drain loop then
-/// sees only E_PENDING with no unassign. Log every commit's per-path flags so a hole can be lined
-/// up against a path the OS just deactivated. Low frequency (topology changes only). `Flags` is a
-/// plain integer (bindgen `ModuleConsts`): `IDDCX_PATH_FLAGS_CHANGED = 0x1`, `_ACTIVE = 0x2`.
+/// Commit is a no-op for assign to drive — but the OS stamps each path ACTIVE/CHANGED here, so
+/// every commit's per-path flags are logged: an active→inactive flip on OUR head (while a sibling
+/// stays active) shows up as a path the OS just deactivated. Low frequency (topology changes
+/// only). `Flags` is a plain integer (bindgen `ModuleConsts`): `IDDCX_PATH_FLAGS_CHANGED = 0x1`,
+/// `_ACTIVE = 0x2`.
 pub unsafe extern "C" fn adapter_commit_modes(
     _adapter: iddcx::IDDCX_ADAPTER,
     p_in: *const iddcx::IDARG_IN_COMMITMODES,
@@ -603,7 +618,7 @@ pub unsafe extern "C" fn unassign_swap_chain(monitor: iddcx::IDDCX_MONITOR) -> N
 }
 
 /// The pf-driver-proto control plane. Returns `()` and completes the request itself (matches the C
-/// `EVT_IDD_CX_DEVICE_IO_CONTROL` shape). STEP 4: dispatch the proto IOCTLs; for now just complete.
+/// `EVT_IDD_CX_DEVICE_IO_CONTROL` shape); `control::dispatch` routes the proto IOCTLs.
 pub unsafe extern "C" fn device_io_control(
     _device: WDFDEVICE,
     request: WDFREQUEST,
@@ -617,8 +632,8 @@ pub unsafe extern "C" fn device_io_control(
 
 /// `EvtIddCxMonitorGetPhysicalSize` — the remote-driver-only DDI. IddCx obligates a remote-session
 /// adapter to register it the way `CAN_PROCESS_FP16` obligates the `*2` set; the OS only CALLS it
-/// for a remote monitor with no description, and ours always ships an EDID. The size mirrors the
-/// EDID's own 16:9 block, since a zero here is invalid.
+/// for a remote monitor with no description, and ours always ships an EDID. The size is a fixed
+/// 16:9 27-inch panel (597 x 336 mm), since a zero here is invalid.
 pub unsafe extern "C" fn monitor_get_physical_size(
     _monitor: iddcx::IDDCX_MONITOR,
     p_out: *mut iddcx::IDARG_OUT_MONITORGETPHYSICALSIZE,

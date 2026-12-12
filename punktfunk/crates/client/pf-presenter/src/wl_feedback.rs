@@ -134,7 +134,7 @@ pub struct SurfaceFeedback {
     globals: Option<GlobalList>,
     surface: wl_surface::WlSurface,
     presentation: wp_presentation::WpPresentation,
-    /// The window's content tag, held for the session: dropping it untags the surface.
+    /// The window's content tag. Never destroyed here: dropping the handle sends nothing.
     _content_type: Option<ct::WpContentTypeV1>,
     dead: bool,
     // SAFETY: field drop order keeps SDL's display alive past every borrowed proxy and queue.
@@ -205,7 +205,9 @@ impl SurfaceFeedback {
     }
 
     /// Ask the compositor to stamp the surface's next commit, which the driver's present
-    /// makes. Call right before `vkQueuePresentKHR`.
+    /// makes. Call right before `vkQueuePresentKHR`. The request waits in the connection's
+    /// buffer ahead of that commit, and the driver flushes both. A protocol error shows in
+    /// [`Self::take`].
     pub fn request(&mut self, present_id: u64) {
         if self.dead || self.state.pending.len() >= MAX_PENDING {
             return;
@@ -214,9 +216,6 @@ impl SurfaceFeedback {
             .presentation
             .feedback(&self.surface, &self.qh, present_id);
         self.state.pending.insert(present_id, f);
-        if let Err(wayland_backend::client::WaylandError::Protocol(_)) = self.conn.flush() {
-            self.dead = true;
-        }
     }
 
     /// Dispatch what SDL's socket reads brought, and hand out the answers.

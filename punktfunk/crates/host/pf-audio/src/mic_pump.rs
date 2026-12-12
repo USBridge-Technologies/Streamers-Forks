@@ -109,7 +109,12 @@ impl MicPump {
                 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 {
                     let _ = source_name;
-                    tracing::warn!("mic passthrough unsupported on this platform — frames dropped");
+                    // Said once, when a client first sends microphone audio.
+                    if rx.recv().is_ok() {
+                        tracing::warn!(
+                            "mic passthrough unsupported on this platform — frames dropped"
+                        );
+                    }
                     for _ in rx {}
                 }
             });
@@ -136,7 +141,7 @@ fn drain_sleep(rx: &std::sync::mpsc::Receiver<MicFrame>, dur: std::time::Duratio
         if left.is_zero() {
             return true;
         }
-        match rx.recv_timeout(left.min(std::time::Duration::from_millis(250))) {
+        match rx.recv_timeout(left) {
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return false,

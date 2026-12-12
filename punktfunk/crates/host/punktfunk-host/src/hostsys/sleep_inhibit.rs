@@ -1,37 +1,44 @@
-//! Refcounted, session-scoped Linux suspend inhibition for live streams.
+//! Refcounted, session-scoped suspend inhibition for live streams.
 //!
-//! The desktop is asked first: the Inhibit portal's `Suspend | Idle` vetoes its
-//! idle suspend and blanking while any session lives, whether or not client
-//! input reaches the desktop (a headless gamescope's never does). KDE and GNOME
-//! back it, and neither refuses a deliberate Sleep.
+//! Every host but the door holds a ScreenSaver inhibit while any session lives
+//! ([`hold_screensaver_inhibit`]). Steam's Game Mode counts it as activity, so its idle sleep
+//! never starts.
 //!
-//! Without such a backend, after [`QUIET_BEFORE_VETO`] without client input the
-//! host holds a logind `sleep:idle` block so an idle timer cannot suspend the
-//! machine. [`note_input`] releases it synchronously: the same inhibitor would
-//! refuse an intentional Sleep. Silence re-arms it. A local Sleep during a
-//! passive stream is indistinguishable from idle there and stays blocked.
+//! The desktop is asked too: the Inhibit portal's `Suspend | Idle` vetoes its idle suspend and
+//! blanking whether or not client input reaches the desktop (a headless gamescope's never does).
+//! KDE and GNOME back it, and neither refuses a deliberate Sleep.
+//!
+//! Without such a backend, after [`QUIET_BEFORE_VETO`] without client input the host holds a
+//! logind `sleep:idle` block so an idle timer cannot suspend the machine. [`note_input`] releases
+//! it synchronously: the same inhibitor would refuse an intentional Sleep. Silence re-arms it. A
+//! local Sleep during a passive stream is indistinguishable from idle there and stays blocked.
+//! While seat0's active session is another user's, a greeter's too, neither input nor the portal
+//! reaches its idle timer, so the block stands for the whole stream.
 //!
 //! A seat is the door's to hold: its input and portal stop at its own desktop, and its seatless
-//! session may not take a logind block. The seat host asks for nothing. The door takes a share
-//! while anyone plays on a seat, a block on `sleep` alone, so the desk's screen still goes dark.
+//! session may not take a logind block. Its host takes the ScreenSaver inhibit alone. The door
+//! takes a share while anyone plays on a seat, a block on `sleep` alone, so the desk still dims.
 //!
-//! Acquisition is best-effort, shared by native and GameStream sessions, and
-//! a no-op off Linux. The hold count's 0↔1 edges also drive the Windows
-//! Instant Replay pause ([`crate::windows::instant_replay`]).
+//! Acquisition is best-effort and shared by native and GameStream sessions. The 0↔1 edges also
+//! drive the Windows Instant Replay pause and the macOS display-awake assertion (`mac`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Quiet window before the host vetoes suspend. Under Steam's 5 min and KDE's
-/// 10 min idle timers, and long enough that a Sleep confirmation cannot re-arm
-/// mid-click.
+/// Quiet window before the host vetoes suspend. Under Steam's shortest sleep preset (1 min)
+/// and KDE's default suspend (5–15 min), and long enough that a Sleep confirmation cannot
+/// re-arm mid-click.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
 const QUIET_BEFORE_VETO: Duration = Duration::from_secs(30);
 
 /// [`watch`] poll interval. Only re-arm waits for a tick; [`note_input`] releases synchronously.
 #[cfg(target_os = "linux")]
 const WATCH_TICK: Duration = Duration::from_secs(5);
+
+/// [`watch`] ticks between seat0 reads: a minute, well inside any desk's idle timer.
+#[cfg(target_os = "linux")]
+const DESK_TICKS: u64 = 12;
 
 /// Inhibit portal answer budget. A silent portal still leaves the logind veto
 /// armed inside [`QUIET_BEFORE_VETO`].
@@ -47,9 +54,15 @@ struct State {
     /// session that ends and restarts inside one tick would spawn a second watcher.
     #[cfg(target_os = "linux")]
     watching: bool,
+    /// True while [`hold_screensaver_inhibit`] runs, for the same reason.
+    #[cfg(target_os = "linux")]
+    screensaver: bool,
     /// Logind inhibitor pipe. Inhibition lasts exactly as long as this fd stays open.
     #[cfg(target_os = "linux")]
     fd: Option<ashpd::zbus::zvariant::OwnedFd>,
+    /// The display-awake power assertion, held while `count` is above zero.
+    #[cfg(target_os = "macos")]
+    assertion: Option<objc2_io_kit::IOPMAssertionID>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -60,7 +73,11 @@ fn state() -> &'static Mutex<State> {
             #[cfg(target_os = "linux")]
             watching: false,
             #[cfg(target_os = "linux")]
+            screensaver: false,
+            #[cfg(target_os = "linux")]
             fd: None,
+            #[cfg(target_os = "macos")]
+            assertion: None,
         })
     })
 }
@@ -72,7 +89,8 @@ fn now_ms() -> u64 {
 }
 
 static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
-/// One relaxed load per input event keeps [`note_input`] off the mutex.
+/// Set while a veto that input lifts stands. One relaxed load per input event keeps
+/// [`note_input`] off the mutex.
 static VETOING: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
@@ -80,7 +98,17 @@ fn quiet_for(last_input_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(last_input_ms) >= QUIET_BEFORE_VETO.as_millis() as u64
 }
 
-/// Stamp last client input. Releases a standing veto so an intentional Sleep is
+/// Whether client input lifts the logind veto. `desk_uid` owns seat0's active session, `None`
+/// while nobody is active there or logind doesn't answer. Input reaches only `own_uid`'s
+/// compositors, so another user's desk, a greeter's included, never sees it and its idle timer
+/// runs out under the stream. A Sleep chosen inside the stream is then refused too; the host's
+/// own Sleep releases first ([`release_now`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
+fn input_lifts_veto(desk_uid: Option<u32>, own_uid: u32) -> bool {
+    desk_uid.is_none_or(|uid| uid == own_uid)
+}
+
+/// Stamp last client input. Releases a veto that input lifts, so an intentional Sleep is
 /// not refused by our own block.
 pub fn note_input() {
     LAST_INPUT_MS.store(now_ms(), Ordering::Relaxed);
@@ -89,9 +117,9 @@ pub fn note_input() {
     }
 }
 
-/// Take a share. Nothing is acquired here: [`watch`] takes the desktop's inhibit at
-/// once, or the logind block after [`QUIET_BEFORE_VETO`] of quiet. A seat's session has
-/// neither to give, so its host only counts.
+/// Take a share. On Linux nothing is acquired here: [`watch`] takes the desktop's inhibit or
+/// the logind block, [`hold_screensaver_inhibit`] the ScreenSaver inhibit. A seat's host runs
+/// only the latter, the door only the former. The first share on macOS takes the assertion.
 pub fn hold() -> StreamHold {
     // Seed the quiet clock so a connect never vetoes and costs no D-Bus round trip.
     LAST_INPUT_MS.store(now_ms(), Ordering::Relaxed);
@@ -101,23 +129,43 @@ pub fn hold() -> StreamHold {
     if st.count == 1 {
         crate::windows::instant_replay::on_stream_start();
     }
+    #[cfg(target_os = "macos")]
+    if st.count == 1 {
+        st.assertion = mac::keep_display_awake();
+    }
     #[cfg(target_os = "linux")]
-    if !st.watching && !pf_paths::seat::role().runs_seat_session() {
-        st.watching = true;
+    {
+        let role = pf_paths::seat::role();
+        let veto = !st.watching && !role.runs_seat_session();
+        let screensaver = !st.screensaver && !role.is_door();
+        st.watching |= veto;
+        st.screensaver |= screensaver;
         drop(st);
-        if let Err(e) = std::thread::Builder::new()
-            .name("punktfunk-sleep-veto".into())
-            .spawn(watch)
+        if veto && let Err(e) = start("punktfunk-sleep-veto", watch, |s| &mut s.watching) {
+            tracing::warn!(error = %e, "sleep-veto watcher did not start");
+        }
+        if screensaver
+            && let Err(e) = start("punktfunk-idle-inhibit", hold_screensaver_inhibit, |s| {
+                &mut s.screensaver
+            })
         {
-            state().lock().unwrap_or_else(|e| e.into_inner()).watching = false;
-            tracing::warn!(
-                error = %e,
-                "could not start the sleep-veto watcher — the box may auto-suspend under a \
-                 passive (video-only) viewer"
-            );
+            tracing::warn!(error = %e, "screensaver inhibit did not start");
         }
     }
     StreamHold(())
+}
+
+/// Run `work` on a thread named `name`, clearing `flag` again when the thread doesn't start.
+#[cfg(target_os = "linux")]
+fn start(name: &str, work: fn(), flag: fn(&mut State) -> &mut bool) -> std::io::Result<()> {
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .map(drop);
+    if started.is_err() {
+        *flag(&mut state().lock().unwrap_or_else(|e| e.into_inner())) = false;
+    }
+    started
 }
 
 impl Drop for StreamHold {
@@ -131,6 +179,48 @@ impl Drop for StreamHold {
         #[cfg(target_os = "linux")]
         if st.count == 0 {
             release_locked(&mut st, "no live sessions");
+        }
+        #[cfg(target_os = "macos")]
+        if st.count == 0
+            && let Some(id) = st.assertion.take()
+        {
+            mac::release(id);
+        }
+    }
+}
+
+/// The display-awake assertion: `PreventUserIdleDisplaySleep`, which also keeps the Mac from
+/// idle sleep. A mirrored display that sleeps streams nothing; a deliberate Sleep still goes
+/// through. It shows in `pmset -g assertions` under its name.
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2_core_foundation::CFString;
+    use objc2_io_kit::{
+        kIOPMAssertionLevelOn, kIOReturnSuccess, IOPMAssertionCreateWithName, IOPMAssertionID,
+        IOPMAssertionRelease,
+    };
+
+    pub(super) fn keep_display_awake() -> Option<IOPMAssertionID> {
+        let kind = CFString::from_static_str("PreventUserIdleDisplaySleep");
+        let name = CFString::from_static_str("Punktfunk stream");
+        let mut id: IOPMAssertionID = 0;
+        // SAFETY: both strings are live CFStrings for the call, which copies what it keeps, and
+        // `id` is a live local it writes once.
+        let rc = unsafe {
+            IOPMAssertionCreateWithName(Some(&kind), kIOPMAssertionLevelOn, Some(&name), &mut id)
+        };
+        if rc != kIOReturnSuccess {
+            tracing::warn!(code = rc, "display-awake assertion not taken");
+            return None;
+        }
+        tracing::info!("holding the display awake while a session streams");
+        Some(id)
+    }
+
+    pub(super) fn release(id: IOPMAssertionID) {
+        let rc = IOPMAssertionRelease(id);
+        if rc != kIOReturnSuccess {
+            tracing::warn!(code = rc, "display-awake assertion not released");
         }
     }
 }
@@ -162,8 +252,9 @@ fn release_locked(st: &mut State, why: &str) {
 }
 
 /// Hold the desktop's inhibit while any session lives. Without one, own the
-/// logind veto's arm/disarm edges. The door has no desktop and sees no input, so its
-/// `sleep` veto stands from the first tick.
+/// logind veto's arm/disarm edges. A veto input cannot lift stands from the first tick: the
+/// door's `sleep` veto, as it has no desktop and sees no input, and the one against another
+/// user's desk, which is read again every [`DESK_TICKS`].
 ///
 /// Acquire is the expensive edge (thread spawn + D-Bus). It happens here,
 /// outside the lock, so a hot `note_input` never queues behind a logind call.
@@ -171,14 +262,22 @@ fn release_locked(st: &mut State, why: &str) {
 #[cfg(target_os = "linux")]
 fn watch() {
     let door = pf_paths::seat::role().is_door();
-    if !door && hold_desktop_inhibit() {
+    // SAFETY: a parameterless POSIX call that always succeeds and touches no memory.
+    let own = unsafe { libc::getuid() };
+    let lifts = || !door && input_lifts_veto(desk_uid(), own);
+    let mut input_lifts = lifts();
+    // The portal's inhibit lands in our own session, so another user's desk ignores it too.
+    if input_lifts && hold_desktop_inhibit() {
         return;
     }
-    let quiet = || door || quiet_for(LAST_INPUT_MS.load(Ordering::Relaxed), now_ms());
     let what = if door { "sleep" } else { "sleep:idle" };
     let mut refused = false;
-    loop {
+    for tick in 1u64.. {
         std::thread::sleep(WATCH_TICK);
+        if tick % DESK_TICKS == 0 {
+            input_lifts = lifts();
+        }
+        let quiet = || !input_lifts || quiet_for(LAST_INPUT_MS.load(Ordering::Relaxed), now_ms());
         {
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             if st.count == 0 {
@@ -186,6 +285,7 @@ fn watch() {
                 return;
             }
             if st.fd.is_some() {
+                VETOING.store(input_lifts, Ordering::Relaxed);
                 // Input can land after the quiet re-check below and before `VETOING`
                 // is stored; that press would not call `release`, so catch it here.
                 if !quiet() {
@@ -210,8 +310,137 @@ fn watch() {
             continue;
         }
         st.fd = Some(fd);
-        VETOING.store(true, Ordering::Relaxed);
+        VETOING.store(input_lifts, Ordering::Relaxed);
     }
+}
+
+/// The uid that owns seat0's active session. `None` while nobody is active there or logind
+/// doesn't answer. Blocks on its own runtime, so only [`watch`]'s plain thread calls it.
+#[cfg(target_os = "linux")]
+fn desk_uid() -> Option<u32> {
+    use ashpd::zbus::{
+        self,
+        zvariant::{OwnedObjectPath, OwnedValue},
+    };
+    async fn get(
+        conn: &zbus::Connection,
+        path: &str,
+        iface: &str,
+        name: &str,
+    ) -> Option<OwnedValue> {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(iface, name),
+            )
+            .await
+            .ok()?;
+        reply.body().deserialize().ok()
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        let conn = zbus::Connection::system().await.ok()?;
+        let seat = "/org/freedesktop/login1/seat/seat0";
+        let active = get(&conn, seat, "org.freedesktop.login1.Seat", "ActiveSession").await?;
+        let (id, session): (String, OwnedObjectPath) = active.try_into().ok()?;
+        if id.is_empty() {
+            return None;
+        }
+        let user = get(
+            &conn,
+            session.as_str(),
+            "org.freedesktop.login1.Session",
+            "User",
+        )
+        .await?;
+        let (uid, _): (u32, OwnedObjectPath) = user.try_into().ok()?;
+        Some(uid)
+    })
+}
+
+/// Keep an `org.freedesktop.ScreenSaver` inhibit on that name's owner until the last share ends.
+/// In Game Mode the owner is Steam, which counts an inhibitor from any process but a game as
+/// activity, so its idle sleep never starts. A sleep Steam starts and logind refuses
+/// leaves Steam on its suspend screen. Steam can take the name after the stream starts, or
+/// restart, so each tick inhibits a new owner again. Steam drops the inhibit when this
+/// connection closes; a desktop that owns the name reads an idle inhibit.
+#[cfg(target_os = "linux")]
+fn hold_screensaver_inhibit() {
+    use ashpd::zbus::{Connection, Result};
+    const NAME: &str = "org.freedesktop.ScreenSaver";
+    const PATH: &str = "/org/freedesktop/ScreenSaver";
+    async fn owner(conn: &Connection) -> Result<String> {
+        let bus = "org.freedesktop.DBus";
+        let reply = conn
+            .call_method(
+                Some(bus),
+                "/org/freedesktop/DBus",
+                Some(bus),
+                "GetNameOwner",
+                &NAME,
+            )
+            .await?;
+        reply.body().deserialize()
+    }
+    async fn inhibit(conn: &Connection) -> Result<u32> {
+        let why = ("Punktfunk", "a client is streaming");
+        let reply = conn.call_method(Some(NAME), PATH, Some(NAME), "Inhibit", &why);
+        let reply = tokio::time::timeout(PORTAL_REPLY, reply)
+            .await
+            .map_err(|_| ashpd::zbus::Error::Failure("no answer".into()))??;
+        reply.body().deserialize()
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screensaver = false;
+        return;
+    };
+    // One `block_on` for the whole hold keeps the connection's reader pumped.
+    rt.block_on(async {
+        let mut conn = None;
+        let mut held: Option<(String, u32)> = None; // owner, cookie
+        loop {
+            {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                if st.count == 0 {
+                    st.screensaver = false;
+                    break;
+                }
+            }
+            if conn.is_none() {
+                conn = pf_portal::session_bus().await.ok();
+            }
+            if let Some(c) = &conn
+                && let Ok(now) = owner(c).await
+                && held.as_ref().is_none_or(|(was, _)| *was != now)
+            {
+                match inhibit(c).await {
+                    Ok(cookie) => {
+                        tracing::info!(owner = %now, "holding a screensaver inhibit");
+                        held = Some((now, cookie));
+                    }
+                    Err(e) => tracing::debug!(error = %e, "screensaver inhibit refused"),
+                }
+            }
+            tokio::time::sleep(WATCH_TICK).await;
+        }
+        if let (Some(c), Some((_, cookie))) = (&conn, held) {
+            let release = c.call_method(Some(NAME), PATH, Some(NAME), "UnInhibit", &cookie);
+            let _ = tokio::time::timeout(PORTAL_REPLY, release).await;
+            tracing::info!("released the screensaver inhibit");
+        }
+    });
 }
 
 /// Veto the desktop's idle suspend and blanking through the Inhibit portal until the
@@ -268,9 +497,9 @@ fn hold_desktop_inhibit() -> bool {
     })
 }
 
-/// One logind `Inhibit` of `what` on a dedicated plain thread. zbus's blocking API
-/// panics on a tokio worker (`block_on` nested), and [`hold`] callers may be either.
-/// The join waits the D-Bus round-trip (~ms); every call site tolerates that.
+/// One logind `Inhibit` of `what` on a dedicated plain thread: a nested `block_on` panics
+/// on a tokio worker. The one caller is [`watch`], on its own thread, so the join's D-Bus
+/// round trip (~ms) holds up nothing else.
 #[cfg(target_os = "linux")]
 fn acquire(what: &'static str) -> Option<ashpd::zbus::zvariant::OwnedFd> {
     let fd = std::thread::spawn(move || -> Option<ashpd::zbus::zvariant::OwnedFd> {
@@ -334,6 +563,20 @@ mod tests {
         // The clock starts at zero, so an unstamped stream looks infinitely quiet.
         // `hold` seeds it so a connect never vetoes before anyone could have pressed.
         assert!(quiet_for(0, quiet_ms), "an unseeded clock reads as quiet");
+    }
+
+    #[test]
+    fn input_lifts_the_veto_only_under_our_own_desk() {
+        let own = 1000;
+        for (desk, lifts, why) in [
+            (None, true, "nobody at seat0, or no answer"),
+            (Some(own), true, "our desktop sees the input"),
+            (Some(42), false, "a greeter never sees it"),
+            (Some(1001), false, "nor another user's desktop"),
+            (Some(0), false, "nor root's"),
+        ] {
+            assert_eq!(input_lifts_veto(desk, own), lifts, "{why}");
+        }
     }
 
     #[test]

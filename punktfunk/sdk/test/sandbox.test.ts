@@ -5,14 +5,22 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	belowAsWalked,
 	bwrapArgv,
+	DNS_FORWARD,
 	expandHome,
+	followTrusted,
+	grantedPorts,
 	grantedRoots,
 	homeLink,
 	netlinkFilter,
+	optionalBinds,
 	type PluginManifest,
+	pastaArgv,
 	readManifest,
 	refusedRoot,
+	resolverFile,
+	sandboxCommand,
 	sandboxEnv,
 	sandboxProbe,
 } from "../src/sandbox.js";
@@ -44,7 +52,7 @@ const binds = (argv: string[], flag: string): Array<[string, string]> => {
 	return out;
 };
 
-// The refusal tests resolve paths under `/home`, which macOS automounts: each lookup takes long.
+// The refusal tests resolve paths under `/home`, which macOS 27 automounts: each lookup is slow.
 setDefaultTimeout(60_000);
 
 describe("refusedRoot", () => {
@@ -90,6 +98,12 @@ describe("refusedRoot", () => {
 			"/home/u/.config/environment.d",
 			"/home/u/.config/fish/conf.d",
 			"/home/u/.config/plasma-workspace/env",
+			"/home/u/.config/plasma-workspace/shutdown",
+			"/home/u/.config/niri",
+			"/home/u/.config/user-tmpfiles.d",
+			"/home/u/.config/pipewire/pipewire.conf.d",
+			"/home/u/.bashrc.d",
+			"/home/u/.local/lib/python3.13/site-packages",
 			"/home/u/.local/bin",
 			"/home/u/.local/share/applications",
 			"/home/u/.bashrc",
@@ -272,7 +286,8 @@ describe("refusedRoot", () => {
 	});
 
 	test("sees the home behind a link, as on Fedora Atomic", () => {
-		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pf-linkhome-")));
+		// Not os.tmpdir(): on macOS that is under /var/folders, which no root may lie in.
+		const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "pf-linkhome-")));
 		const real = path.join(root, "var/home/u");
 		fs.mkdirSync(path.join(real, ".ssh"), { recursive: true });
 		fs.mkdirSync(path.join(real, "Games"), { recursive: true });
@@ -332,6 +347,122 @@ describe("refusedRoot", () => {
 		expect(bound).not.toContain("/proc");
 		expect(bound).not.toContain("/home/u/.config/punktfunk/plugin-run");
 		expect(bound).not.toContain("/run/user/1000");
+	});
+
+	test("binds nothing through a link in /tmp, which any account may have made", () => {
+		const root = fs.mkdtempSync("/tmp/pf-links-");
+		try {
+			fs.mkdirSync(`${root}/d`);
+			fs.writeFileSync(`${root}/secret`, "x");
+			fs.symlinkSync(`${root}/secret`, `${root}/l`);
+			const m = manifest({ reads: [`${root}/l`, `${root}/d`] });
+			const dropped: string[] = [];
+			const kept = optionalBinds(m, paths, [], (p) => dropped.push(p));
+			expect(kept.map((b) => [b.path, b.real])).toEqual([[`${root}/d`, `${fs.realpathSync(root)}/d`]]);
+			expect(dropped).toEqual([`${root}/l`]);
+			const bound = binds(bwrapArgv(m, paths), "--ro-bind-try").map(([src]) => src);
+			expect(bound).toContain(`${root}/d`);
+			expect(bound).not.toContain(`${root}/l`);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("steps a link's `..` back from where the kernel stands, and counts other plugins' write grants", () => {
+		// Outside /tmp, where no other rule refuses these links.
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		const tmp = fs.mkdtempSync("/tmp/pf-links-");
+		try {
+			fs.writeFileSync(`${root}/secret`, "x");
+			// `a` leads into /tmp, so `a/../data` is /tmp's `data`, never `${root}/data`.
+			fs.mkdirSync(`${tmp}/x/y`, { recursive: true });
+			fs.symlinkSync(`${root}/secret`, `${tmp}/x/data`);
+			fs.mkdirSync(`${root}/data`);
+			fs.symlinkSync(`${tmp}/x/y`, `${root}/a`);
+			fs.symlinkSync("a/../data", `${root}/l`);
+			// Another plugin writes `emu`, so the link in it is that plugin's to choose.
+			const config = `${root}/cfg`;
+			fs.mkdirSync(`${config}/plugin-run`, { recursive: true });
+			fs.writeFileSync(
+				`${config}/plugin-run/plugin-grants.json`,
+				JSON.stringify({ other: { grants: [{ path: `${root}/emu`, write: true }] } }),
+			);
+			fs.mkdirSync(`${root}/emu`);
+			fs.symlinkSync(`${root}/secret`, `${root}/emu/l`);
+			const dropped: string[] = [];
+			const kept = optionalBinds(
+				manifest({ reads: [`${root}/l`, `${root}/emu/l`, `${root}/data`] }),
+				{ ...paths, configDir: config },
+				[],
+				(p) => dropped.push(p),
+			);
+			expect(kept.map((b) => b.path)).toEqual([`${root}/data`]);
+			expect(dropped).toEqual([`${root}/l`, `${root}/emu/l`]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses a folder a link took the place of during the walk, below a written folder", () => {
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		try {
+			fs.mkdirSync(`${root}/w/a`, { recursive: true });
+			fs.mkdirSync(`${root}/t/f`, { recursive: true });
+			const w = fs.statSync(`${root}/w`, { bigint: true });
+			const written = new Set([`${w.dev}:${w.ino}`]);
+			const real = fs.realpathSync(root);
+			expect(followTrusted(`${root}/w/a/f`, written)).toEqual({
+				real: `${real}/w/a/f`,
+				base: `${real}/w`,
+			});
+			fs.mkdirSync(`${root}/w/a/f`);
+			// The plugin writing `w` swaps `a` for a link right after the walk passed it.
+			const swap = (p: string) => {
+				const s = fs.lstatSync(p, { bigint: true });
+				if (p === `${root}/w/a`) {
+					fs.renameSync(p, `${root}/w/a.old`);
+					fs.symlinkSync(`${root}/t`, p);
+				}
+				return s;
+			};
+			expect(followTrusted(`${root}/w/a/f`, written, swap)).toBeUndefined();
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("follows a link to `..` at the end of a path", () => {
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		try {
+			fs.mkdirSync(`${root}/d`);
+			fs.symlinkSync("..", `${root}/d/up`);
+			expect(followTrusted(`${root}/d/up`, new Set())).toEqual({ real: fs.realpathSync(root) });
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("compares the written folder byte for byte and the names below it in its volume's case", () => {
+		expect(belowAsWalked("/x/ROMs/Snes", "/x/ROMs", ["snes"], true)).toBe(true);
+		expect(belowAsWalked("/x/ROMs/Snes", "/x/ROMs", ["snes"], false)).toBe(false);
+		expect(belowAsWalked("/x/roms/a", "/x/ROMs", ["a"], true)).toBe(false);
+		expect(belowAsWalked("/x/ROMs", "/x/ROMs", [], false)).toBe(true);
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		try {
+			fs.mkdirSync(`${root}/ROMs/Snes`, { recursive: true });
+			const w = fs.statSync(`${root}/ROMs`, { bigint: true });
+			const real = fs.realpathSync(root);
+			// On a volume that folds case, as macOS's default, `snes` is the folder `Snes`.
+			const found = followTrusted(`${root}/ROMs/snes`, new Set([`${w.dev}:${w.ino}`]));
+			if (fs.existsSync(`${root}/roms`)) {
+				expect(found).toEqual({ real: `${real}/ROMs/Snes`, base: `${real}/ROMs` });
+			} else {
+				expect(found).toEqual({ real: `${real}/ROMs/snes`, base: `${real}/ROMs` });
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	test("a start-up location is bound read-only and never read-write", () => {
@@ -439,19 +570,79 @@ describe("bwrapArgv", () => {
 		expect(all.map(([src]) => src)).not.toContain("/home/u/.config/punktfunk");
 	});
 
-	test("no network unless the manifest asked for one", () => {
-		expect(bwrapArgv(manifest(), paths)).not.toContain("--share-net");
-		expect(bwrapArgv(manifest({ network: true }), paths)).toContain("--share-net");
+	test("no plugin shares the host's network namespace", () => {
+		for (const network of [false, true]) {
+			expect(bwrapArgv(manifest({ network }), paths)).not.toContain("--share-net");
+		}
+		const [cmd, args] = sandboxCommand(manifest(), bwrapArgv(manifest(), paths));
+		expect(cmd).toBe("bwrap");
+		expect(args).not.toContain("--share-net");
+		// A network plugin's bwrap shares the namespace `unshare --net` made: bare, it would get
+		// every loopback listener and abstract socket on the box.
+		const net = manifest({ network: true });
+		const [holder, wrapped] = sandboxCommand(net, bwrapArgv(net, paths), "/usr/bin/unshare");
+		expect(holder).toBe("/usr/bin/unshare");
+		const bwrap = wrapped.indexOf("bwrap");
+		expect(wrapped.slice(0, bwrap)).toEqual(["--map-current-user", "--net", "--"]);
+		expect(wrapped.lastIndexOf("--share-net")).toBeGreaterThan(wrapped.indexOf("--unshare-all"));
+		// It waits on fd 5 until pasta has connected the namespace bwrap reports on fd 4.
+		expect(wrapped.join(" ")).toContain("--info-fd 4 --block-fd 5");
+		expect(args.join(" ")).not.toContain("--block-fd");
 	});
 
-	test("without network the UI gets the runner's socket dir and port", () => {
+	test("every plugin's UI gets the runner's socket dir and port", () => {
 		const ui = { dir: "/run/user/1000/punktfunk/ui-demo-ab12", port: 41234 };
-		const argv = bwrapArgv(manifest(), { ...paths, ui }).join(" ");
-		expect(argv).toContain(`--bind ${ui.dir} /run/punktfunk/ui`);
-		expect(argv).toContain("--setenv PUNKTFUNK_UI_PORT 41234");
-		// A plugin on the host's network serves its UI on the host's loopback itself.
-		const shared = bwrapArgv(manifest({ network: true }), { ...paths, ui }).join(" ");
-		expect(shared).not.toContain("PUNKTFUNK_UI_PORT");
+		for (const network of [false, true]) {
+			const argv = bwrapArgv(manifest({ network }), { ...paths, ui }).join(" ");
+			expect(argv).toContain(`--bind ${ui.dir} /run/punktfunk/ui`);
+			expect(argv).toContain("--setenv PUNKTFUNK_UI_PORT 41234");
+		}
+	});
+
+	test("a network plugin resolves through pasta's DNS forward", () => {
+		const resolvConf = "/run/user/1000/punktfunk/net-demo-ab12/resolv.conf";
+		const argv = bwrapArgv(manifest({ network: true }), { ...paths, resolvConf });
+		// After the base's own bind of the host's file, so this one is what the plugin reads.
+		const at = argv.findIndex((a, i) => a === "--ro-bind" && argv[i + 1] === resolvConf);
+		expect(argv[at + 2]).toBe("/etc/resolv.conf");
+		expect(at).toBeGreaterThan(argv.indexOf("/etc/resolv.conf"));
+	});
+
+	test("binds a folder below a written folder from its slot, or not at all", () => {
+		const root = fs.mkdtempSync("/tmp/pf-slots-");
+		try {
+			fs.mkdirSync(`${root}/d`);
+			const m = manifest({ reads: [`${root}/d`, `${root}/gone`, "/mnt/legacy"] });
+			const byName = bwrapArgv(m, paths, [{ path: `${root}/d`, write: true }]);
+			expect(binds(byName, "--bind-try")).toContainEqual([`${root}/d`, `${root}/d`]);
+			const slots = new Map([[`${root}/d`, { slot: 6, write: true }]]);
+			const argv = bwrapArgv(m, paths, [{ path: `${root}/d`, write: true }], slots);
+			expect(binds(argv, "--bind-fd")).toEqual([["6", `${root}/d`]]);
+			expect(argv.join(" ")).not.toContain(`${root}/d `);
+			expect(argv.join(" ")).not.toContain(`${root}/gone`);
+			expect(binds(argv, "--ro-bind-try")).toContainEqual(["/mnt/legacy", "/mnt/legacy"]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("binds a handle where its path's last bind stands, so a later parent bind covers it", () => {
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		try {
+			fs.mkdirSync(`${root}/w/sub`, { recursive: true });
+			const grants = [
+				{ path: `${root}/w/sub`, write: false },
+				{ path: `${root}/w`, write: true },
+			];
+			const slots = new Map([[`${root}/w/sub`, { slot: 6, write: false }]]);
+			const argv = bwrapArgv(manifest(), paths, grants, slots);
+			const handle = argv.indexOf("--ro-bind-fd");
+			const parent = argv.findIndex((a, i) => a === "--bind-try" && argv[i + 1] === `${root}/w`);
+			expect(handle).toBeGreaterThan(-1);
+			expect(handle).toBeLessThan(parent);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	test("grants bind read-only by default and writable only when they say so", () => {
@@ -596,6 +787,17 @@ describe("sandboxEnv", () => {
 		expect(env.PUNKTFUNK_MGMT_UNIX).toBe("/run/punktfunk/host.sock");
 		expect(env.PUNKTFUNK_MGMT_TOKEN).toBeUndefined();
 	});
+
+	test("passes a moved XDG data or config home on, and nothing else of the runner's", () => {
+		const env = sandboxEnv("/home/u", {}, {
+			XDG_DATA_HOME: "/data/u",
+			XDG_CONFIG_HOME: "rel/cfg",
+			PUNKTFUNK_MGMT_TOKEN: "secret",
+		});
+		expect(env.XDG_DATA_HOME).toBe("/data/u");
+		expect(env.XDG_CONFIG_HOME).toBeUndefined();
+		expect(env.PUNKTFUNK_MGMT_TOKEN).toBeUndefined();
+	});
 });
 
 describe("expandHome", () => {
@@ -607,7 +809,7 @@ describe("expandHome", () => {
 
 describe("sandboxProbe", () => {
 	test("says which of the two ways it is unavailable", () => {
-		expect(sandboxProbe(() => ({ status: 0 }), "darwin").ok).toBe(false);
+		expect(sandboxProbe(() => ({ status: 0 }), "freebsd").ok).toBe(false);
 		expect(sandboxProbe(() => ({ status: 0 }), "linux")).toEqual({ ok: true });
 		// The probe must ask for what bwrapArgv asks for, or it calls a box capable that then
 		// refuses every plugin.
@@ -641,6 +843,59 @@ describe("sandboxProbe", () => {
 			"linux",
 		);
 		expect(!execFail.ok && execFail.reason).toContain("execvp");
+	});
+});
+
+describe("pastaArgv", () => {
+	test("forwards no port and maps no address to the host's loopback", () => {
+		const argv = pastaArgv(4242, "/run/user/1000/punktfunk/net-demo-ab12/pasta.pid");
+		expect(argv).toContain("--no-map-gw");
+		for (const flag of ["-t", "-u", "-T", "-U"]) {
+			expect(argv[argv.indexOf(flag) + 1]).toBe("none");
+		}
+		expect(argv.join(" ")).toContain(`--dns-forward ${DNS_FORWARD}`);
+		expect(argv.at(-1)).toBe("4242");
+	});
+
+	test("forwards only the granted ports to this computer's loopback", () => {
+		const forwarded = (ports?: number[]) => {
+			const argv = pastaArgv(4242, "/run/user/1000/punktfunk/net-demo-ab12/pasta.pid", ports);
+			return argv[argv.indexOf("-T") + 1];
+		};
+		expect(forwarded()).toBe("none");
+		expect(forwarded([])).toBe("none");
+		expect(forwarded([8080, 5000])).toBe("8080,5000");
+	});
+});
+
+describe("grantedPorts", () => {
+	test("reads the granted ports, and never one of Punktfunk's own", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ports-"));
+		try {
+			fs.mkdirSync(path.join(dir, "plugin-run"));
+			const write = (v: unknown) =>
+				fs.writeFileSync(path.join(dir, "plugin-run", "plugin-grants.json"), JSON.stringify(v));
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+			write({ demo: { grants: [], ports: [8080, 47990, 47992, 0, 70000, "22", 1.5, 5000] } });
+			expect(grantedPorts(dir, "demo")).toEqual([8080, 5000]);
+			expect(grantedPorts(dir, "other")).toEqual([]);
+			write({ demo: ["/mnt/old"] });
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+			write({ demo: { ports: "8080" } });
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("resolverFile", () => {
+	test("keeps the host's search domains and names only the forward", () => {
+		const host = "# resolved\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch lan tail1.ts.net\n";
+		expect(resolverFile(host)).toBe(
+			`options edns0 trust-ad\nsearch lan tail1.ts.net\nnameserver ${DNS_FORWARD}\n`,
+		);
+		expect(resolverFile("")).toBe(`nameserver ${DNS_FORWARD}\n`);
 	});
 });
 

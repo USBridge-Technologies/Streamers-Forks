@@ -38,7 +38,10 @@ and forces it off for an SDR session; Windows' own **Use HDR** switch doesn't ma
 
 ### Linux + gamescope
 
-The Linux route to HDR on KDE and GNOME, and in Game Mode everywhere.
+The Linux route to HDR on KDE and GNOME, and in Game Mode everywhere. On KDE and GNOME, start the
+game from the client's library: it opens in its own gamescope
+([Dedicated game sessions](/docs/virtual-displays#dedicated-game-sessions), the default). A
+desktop stream stays SDR.
 
 1. Have **`punktfunk-gamescope`**; stock gamescope captures 8-bit. The host packages install it;
    [HDR on gamescope](/docs/gamescope#hdr-on-gamescope) covers every distro.
@@ -53,9 +56,9 @@ The stream is HDR while a game shows HDR and SDR the rest of the time: the Steam
 games stream as SDR, and the picture pauses for a moment when a game turns HDR on or off. The
 Steam UI over a running HDR game stays HDR.
 
-Two kinds of session stay HDR from connect to disconnect instead: one from a client that can't
-switch during a session, and every session on a host that lets devices
-[share one screen](/docs/play-together).
+A session from a client that can't switch during a session stays HDR from connect to disconnect
+instead. On a host that lets devices [share one screen](/docs/play-together), the stream is HDR
+for as long as a second device is connected, and switches again once one device is left.
 
 SDR content in an HDR picture (the Steam overlay, or everything in a session that stays HDR)
 starts at **Host → Game Mode → SDR brightness** (advanced, `PUNKTFUNK_GAMESCOPE_SDR_NITS`):
@@ -112,7 +115,7 @@ The setting is **10-bit HDR**, **on by default** in every client, and can differ
 | Windows | the setting is on **and** Windows HDR is on for the monitor the stream window is on |
 | macOS, iPhone, iPad | the setting is on **and** the display is HDR-capable |
 | Apple TV | the setting is on **and** the TV is HDR-capable. The TV switches to HDR10 only with tvOS **Match Content** on; otherwise the stream is tone-mapped to SDR |
-| Android, Android TV | the setting is on. It is greyed out on a panel without HDR10 |
+| Android, Android TV | the setting is on. It is greyed out on a panel without HDR10. Where Android reports no extra brightness for HDR, it starts off and asks once before it turns on: the whole picture is dimmed to fit the highlights in, and may look darker than SDR |
 | Moonlight | its own HDR toggle is on. The toggle appears when the host offers a 10-bit codec |
 
 ## 10-bit SDR

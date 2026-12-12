@@ -14,8 +14,11 @@ import io.unom.punktfunk.kit.library.GameOverrides
 import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.kit.security.KnownHostStore
 import io.unom.punktfunk.models.ActiveSession
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -46,7 +49,7 @@ object SessionFactory {
      * The session a dial opened, for the stream screen. [settings] is what the dial used. The
      * clipboard decision is [record]'s: a host never saved gets none until the user enables it.
      * The Welcome's management port is saved on [record]: it is the one source that needs no mDNS
-     * advert, so a host that moved off 47990 stays browsable over a VPN or when added by address.
+     * advert, so a host off DEFAULT_MGMT_PORT stays browsable over a VPN or when added by address.
      * `0` means not advertised and is ignored.
      */
     fun afterDial(
@@ -172,22 +175,50 @@ internal fun Settings.streamAsk(
 }
 
 /**
+ * The decoders' size limits ([VideoDecoders.readSizeLimits]), then the vendor keys the caps line
+ * logs ([VideoDecoders.readVendorKeys]), read once per process off the main thread.
+ * [readVendorKeysAtStart] starts it with the app; a connect waits for it before the dial, since a
+ * box with one hardware decoder can't open the stream's while this holds one.
+ */
+private val vendorKeys = CoroutineScope(Dispatchers.IO).async(start = CoroutineStart.LAZY) {
+    VideoDecoders.readSizeLimits()
+    VideoDecoders.readVendorKeys()
+}
+
+/** Starts the one size-limit and vendor-key read, so composition and a connect seldom wait for it. */
+fun readVendorKeysAtStart() {
+    vendorKeys.start()
+}
+
+/**
  * The one place [NativeBridge.nativeConnect] is assembled, for [JniHostNative]. Derives the mode
- * and view ([streamAsk]), HDR and gamepad settings the host needs from [spec]'s settings under its
- * game overrides, keeps the codecs and 10-bit a hardware decoder takes at that mode
- * ([VideoDecoders.probe]), waits for the last session's close, and dials off the main thread. The
- * dial cannot be interrupted, so it runs `NonCancellable`. [unlock] crosses as byte arrays and is
- * wiped when the native call returns. Returns the session handle, or `0` on failure.
+ * and view ([streamAsk]), the picture's size and its monitor's ([pictureSizeMm]), HDR and gamepad
+ * settings the host needs from [spec]'s settings under its game overrides, keeps the codecs and
+ * 10-bit a hardware decoder takes at that mode from one walk of the codec list
+ * ([VideoDecoders.snapshot]), waits for the last session's close and the vendor key read, and
+ * dials off the main thread. The dial cannot be interrupted, so it runs `NonCancellable`. [unlock]
+ * crosses as byte arrays and is wiped when the native call returns. Returns the session handle, or
+ * `0` on failure.
  */
 suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = null): Long {
     val settings = spec.settings.underHost(spec.overrides)
-    val (mode, view) = settings.streamAsk(settings.effectiveMode(context), spec.overrides) {
-        nativeDisplayMode(context, secondScreen = settings.secondScreen)
+    val base = settings.effectiveMode(context)
+    val (mode, view) = settings.streamAsk(base, spec.overrides) {
+        val panel = nativeDisplayMode(context, secondScreen = settings.secondScreen)
+        // Under Native or safe area a game's line count also stops at the decoder: the panel's
+        // height in the base's shape, fitted as the base is.
+        if (settings.width > 0 && settings.height > 0 || base.second <= 0) {
+            panel
+        } else {
+            settings.decodable(Triple(panel.second * base.first / base.second, panel.second, panel.third))
+        }
     }
     val (w, h, hz) = mode
-    // Advertise HDR only when it is on AND this device's display can present it (else the host
-    // sends a proper SDR stream rather than PQ the panel would mis-tone-map).
-    val hdrEnabled = settings.hdrEnabled && displaySupportsHdr(context)
+    // The glass the picture lands on and the monitor around it, read once: the host sizes and
+    // scales its display from them.
+    val mm = pictureSizeMm(context, w to h, settings.videoFit, settings.secondScreen)
+    // HDR only where the display shows it: else the host sends SDR, not PQ the panel mis-tone-maps.
+    val hdrEnabled = settings.hdrOn(displayHdr(context))
     // 10-bit on its own asks nothing of the PANEL: Main10 at BT.709 decodes and presents on an
     // ordinary display, and the compositor dithers what it cannot show. So this is the user's
     // setting alone, with no display probe — unlike HDR directly above it.
@@ -195,50 +226,56 @@ suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = nu
     // "Automatic" resolves to a concrete pad type from the connected controller's VID/PID.
     val gamepadPref = Gamepad.resolvePref(settings.gamepad)
     // The requested audio format as the two Hello fields — `0`/`0` when the user chose Standard,
-    // which is what keeps the lossless capability bit OFF (see `audioFormatWire`).
-    //
-    // Sent at every channel count, including surround. This used to be clamped to Opus on 5.1/7.1
-    // because a lossless surround frame did not fit one QUIC datagram, but the frame ladder is
-    // channel-aware: a 5.1 session simply negotiates a shorter frame (and pays for it in packet
-    // rate) and 96/24 5.1 fits nothing and is declined. That is the host's decision to make with the
-    // connection's real datagram size in hand, not one to pre-empt from here with an MTU this side
-    // never measured.
+    // which keeps the lossless capability bit OFF (see `audioFormatWire`). Sent at every channel
+    // count: the host's frame ladder is channel-aware and decides with the connection's real
+    // datagram size in hand, so this side does not pre-empt it with an MTU it never measured.
     val (audioRateHz, audioBits) = settings.audioFormatWire()
     // NonCancellable: a cancelled withContext drops its result, and the dial cannot be
     // interrupted — the session would open with nobody to close it.
     return withContext(Dispatchers.IO + NonCancellable) {
         SessionGate.awaitClosed() // the last stream's close, which its screen handed off
-        // Transport-level half of "Low-latency mode (experimental)" (DSCP marking on the media
-        // sockets) — must be applied before connect, since sockets are tagged at creation.
+        // Transport-level half of "Low-latency mode" (DSCP marking on the media sockets) —
+        // must be applied before connect, since sockets are tagged at creation.
         NativeBridge.nativeSetLowLatencyMode(settings.lowLatencyMode)
-        val multiSlice = VideoDecoders.multiSliceTolerant()
-        val studioRange = VideoDecoders.showsFullRangeAsStudio()
-        val partialFrame = VideoDecoders.partialFrameCapable()
+        // A codec, and 10-bit, only where a hardware decoder takes them at this mode.
+        val need = DecodeNeed(w, h, hz, hdrEnabled || tenBitSdr)
+        val decoders = VideoDecoders.snapshot(need)
+        val multiSlice = decoders.multiSliceTolerant
+        val studioRange = decoders.showsFullRangeAsStudio
+        val partialFrame = decoders.partialFrameCapable
         // Slice-progressive delivery: decoder truth AND the low-latency toggle — parts are part of
         // the fast pipeline, and the toggle's "off" is the conservative configuration throughout.
         val frameParts = settings.lowLatencyMode && partialFrame
-        // A codec, and 10-bit, only where a hardware decoder takes them at this mode.
-        val decode = VideoDecoders.probe(DecodeNeed(w, h, hz, hdrEnabled || tenBitSdr))
+        val decode = decoders.decode
         val codecBits = decode.codecBits
-        // Automatic codec: AV1 beat HEVC by ~1.2 ms end-to-end (NP3 ↔ RTX 4090), so "Automatic"
-        // prefers AV1 when its bit is set AND the device lacks FEATURE_PartialFrame — a
-        // partial-frame device keeps HEVC, whose slice overlap AV1 cannot ride. The host honors
-        // the preference only inside the shared codec set. An explicit user choice always wins.
+        // Automatic codec: "Automatic" prefers AV1 when its bit is set AND the device lacks
+        // FEATURE_PartialFrame — a partial-frame device keeps HEVC, whose slice overlap AV1
+        // cannot ride. The host honors the preference only inside the shared codec set. An
+        // explicit user choice always wins.
         val preferredCodec = settings.preferredCodec().takeIf { it != 0 }
             ?: if (codecBits and 4 != 0 && !partialFrame) 4 else 0
         // The connect-time capability readout (`adb logcat -s pf.caps`): the P2 slice pipeline
         // is client-inert unless BOTH probes pass — this line says which decoder failed one.
-        Log.i(
-            "pf.caps",
-            VideoDecoders.capsReport() +
-                " → multiSlice=$multiSlice parts=$frameParts studioRange=$studioRange" +
-                " codecs=$codecBits tenBit=${decode.tenBit} prefer=$preferredCodec" +
-                " (lowLatency=${settings.lowLatencyMode})",
-        )
+        vendorKeys.await()
+        val caps = decoders.capsReport() +
+            " → multiSlice=$multiSlice parts=$frameParts studioRange=$studioRange" +
+            " codecs=$codecBits tenBit=${decode.tenBit} prefer=$preferredCodec" +
+            " (lowLatency=${settings.lowLatencyMode})"
+        Log.i("pf.caps", caps)
+        // `Log` never reaches a "Send logs" bundle; the ring does.
+        runCatching {
+            NativeBridge.nativeLogCaps(caps)
+            NativeBridge.nativeLogCaps("decoders at ${w}x$h@$hz: ${decoders.census}")
+        }
         val request = ConnectRequest(
             host = spec.host, port = spec.port, width = w, height = h, refreshHz = hz,
+            // Native's exact rate. Core drops it where an override moved the whole rate.
+            refreshMilliHz = settings.effectiveRefreshMilliHz(context),
             viewWidth = view?.first ?: 0, viewHeight = view?.second ?: 0,
             certPem = spec.identity.certPem, keyPem = spec.identity.privateKeyPem, pinHex = spec.pinHex,
+            // Always offered: core dials on the ML-DSA-87 pin once it is confirmed, else offers this.
+            pqCertPem = spec.identity.pqCertPem, pqKeyPem = spec.identity.pqKeyPem,
+            pqPinHex = spec.pqPin, pqPinConfirmed = spec.pqConfirmed,
             // Zero is Automatic. Under PyroWave any other value is Fixed: the host ignores the
             // number and pins the player's quality.
             bitrateKbps = settings.bitrateKbps, compositorPref = settings.compositor,
@@ -279,6 +316,8 @@ suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = nu
             deliveryFlags = spec.deliveryFlags,
             profile = spec.profile,
             hostScreen = settings.hostScreen,
+            displayWidthMm = mm?.size?.first ?: 0, displayHeightMm = mm?.size?.second ?: 0,
+            monitorWidthMm = mm?.monitor?.first ?: 0, monitorHeightMm = mm?.monitor?.second ?: 0,
         )
         if (!spec.promptsUnlock && unlock == null) return@withContext NativeBridge.nativeConnect(request.toJson())
         try {

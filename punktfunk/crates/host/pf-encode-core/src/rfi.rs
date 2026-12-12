@@ -1,15 +1,15 @@
-//! Slot-family RFI recovery **policy** for the three backends that answer a loss
-//! with a re-reference to a known-good older frame instead of an IDR: native AMF
-//! (user-LTR bitfield), native QSV (`mfxExtRefListCtrl` LTR), and Vulkan Video
-//! (app-owned DPB slot table).
+//! Slot-family RFI recovery **policy** for the backends that answer a loss with a
+//! re-reference to a known-good older frame instead of an IDR: AMF and QSV (the two-slot
+//! [`crate::ltr::LtrMirror`]), Vulkan Video (app-owned DPB slot table) and native VAAPI
+//! (the libva session's slot ring).
 //!
 //! Policy only. Callers feed **currently-trusted** `(slot, wire)` pairs and apply
 //! the returned taints through their own persistent marker. How a force is applied
-//! and how distrust is stored (AMF clears the mirror slot, QSV sets `ltr_tainted`,
-//! Vulkan blanks `slot_wire` to `-1`) stays in the backend; the caller-side filter
-//! is what makes those schemes equivalent under one pure function.
+//! and how distrust is stored (`LtrMirror` sets its `tainted` flag, Vulkan blanks
+//! `slot_wire` to `-1`, VAAPI calls the session's `distrust`) stays in the backend; the
+//! caller-side filter is what makes those schemes equivalent under one pure function.
 //!
-//! Decline is also the backend's: AMF/QSV drop an un-consumed `pending_force`;
+//! Decline is also the backend's: `LtrMirror` and VAAPI drop a queued force;
 //! Vulkan leaves `pending_loss` armed so frame-build can re-pick or force an IDR.
 //! Do not harmonize them here. NVENC's range policy is
 //! [`super::nvenc_core::plan_range_recovery`].
@@ -90,7 +90,7 @@ pub fn pick_recovery(
 }
 
 /// Newest trusted `wire` strictly older than the loss. Ties keep the first
-/// `refs` entry (callers feed ascending slot order; the backends used `>`).
+/// `refs` entry (callers feed ascending slot order).
 /// Vulkan re-picks at frame-build against the table as it stands then.
 pub fn pick_anchor(refs: &[(usize, i64)], loss_first: i64) -> Option<(usize, i64)> {
     let mut best: Option<(usize, i64)> = None;
@@ -102,17 +102,18 @@ pub fn pick_anchor(refs: &[(usize, i64)], loss_first: i64) -> Option<(usize, i64
     best
 }
 
-/// Frames back a confirmed long-term reference may reach on a two-slot LTR backend (AMF,
-/// QSV): Vulkan Video's DPB depth. Past it the frame takes the chain.
+/// Frames back a confirmed long-term reference may reach on an LTR backend (AMF, QSV,
+/// NVENC): Vulkan Video's DPB depth. Past it the frame takes the chain.
 pub const LTR_ACKED_REACH: i64 = 8;
 
 /// One frame's long-term step while the encoder holds confirmed references: force the newest
-/// slot the client confirmed within [`LTR_ACKED_REACH`], and mark this frame into a free slot,
-/// round robin from `next`, so a later frame has a newer candidate once the client confirms
-/// it. A slot is free when empty, out of reach, or at or below the newest confirmed frame
-/// and not the forced one: superseded, or lost. A frame still awaiting its confirmation keeps
-/// its slot. `slots` holds each slot's wire, `None` when empty or tainted. Returns the slot to
-/// mark and the `(slot, wire)` to force.
+/// slot the client confirmed when it lies within [`LTR_ACKED_REACH`], and mark this frame into
+/// a free slot, round robin from `next`, so a later frame has a newer candidate once the
+/// client confirms it. The newest confirmed slot is not free within [`KEEP_REACH`]: it anchors
+/// a loss whose report comes later than the reach. Another slot is free when empty, out of
+/// reach, or at or below the newest confirmed frame: superseded, or lost. A frame still
+/// awaiting its confirmation keeps its slot. `slots` holds each slot's wire, `None` when
+/// empty or tainted. Returns the slot to mark and the `(slot, wire)` to force.
 pub fn ltr_acked_step(
     slots: &[Option<i64>],
     acked: &crate::codec::Acked,
@@ -120,15 +121,16 @@ pub fn ltr_acked_step(
     next: usize,
 ) -> (Option<usize>, Option<(usize, i64)>) {
     let reach = |w: i64| cur - w <= LTR_ACKED_REACH;
-    let refs: Vec<(usize, i64)> = slots
+    let held: Vec<(usize, i64)> = slots
         .iter()
         .enumerate()
-        .filter_map(|(s, w)| w.filter(|&w| reach(w)).map(|w| (s, w)))
+        .filter_map(|(s, w)| w.map(|w| (s, w)))
         .collect();
-    let force = pick_acked(&refs, acked);
+    let pin = pick_acked(&held, acked).filter(|&(_, w)| cur - w < KEEP_REACH);
+    let force = pin.filter(|&(_, w)| reach(w));
     let free = |s: usize| match slots[s] {
         None => true,
-        Some(w) => !reach(w) || (w <= acked.last && force.is_none_or(|(f, _)| f != s)),
+        Some(w) => pin.is_none_or(|(p, _)| p != s) && (!reach(w) || w <= acked.last),
     };
     let n = slots.len();
     let mark = (0..n).map(|k| (next + k) % n).find(|&s| free(s));
@@ -145,7 +147,7 @@ pub fn mark_slot(trusted: &[bool], next: usize) -> usize {
 /// order hints reach 127 back) and a round trip at 240 fps.
 pub const KEEP_REACH: i64 = 64;
 /// Frames a candidate waits before it becomes the pin when the client sends no
-/// confirmations: the two-slot LTR cadence AMF and QSV kept before [`Kept`].
+/// confirmations.
 pub const KEEP_ROTATE: i64 = 8;
 
 /// The two pictures a backend keeps out of its ring so a loss finds an anchor however long
@@ -317,7 +319,7 @@ pub enum MidWave {
     /// state itself (Vulkan Video).
     Restart,
     /// The sweep runs out and a fresh one queues behind it: the driver ignores a re-force
-    /// mid-sweep (NVENC) or tracks each reference's refreshed rows itself (iHD).
+    /// mid-sweep (NVENC) or tracks each reference's refreshed rows itself (iHD HEVC).
     Queue,
 }
 
@@ -463,8 +465,8 @@ pub(crate) mod plan_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        ltr_acked_step, mark_slot, pick_acked, pick_anchor, plan_slot_recovery, wave_cycle, Kept,
-        Wave, KEEP_REACH, KEEP_ROTATE,
+        ltr_acked_step, mark_slot, pick_acked, pick_anchor, pick_recovery, plan_slot_recovery,
+        wave_cycle, Kept, Wave, KEEP_REACH, KEEP_ROTATE, LTR_ACKED_REACH,
     };
 
     /// Two LTR slots marked at 840 and 870. A loss at 869 anchors on 840 and empties 870's
@@ -615,8 +617,8 @@ mod tests {
         );
         assert_eq!(
             ltr_acked_step(&[Some(9), None], &all(9), 18, 0),
-            (Some(0), None),
-            "past the reach: the chain"
+            (Some(1), None),
+            "past the reach: the chain, and the confirmed slot stays"
         );
         assert_eq!(
             ltr_acked_step(&[Some(12), Some(13)], &all(9), 14, 1),
@@ -626,6 +628,37 @@ mod tests {
             ltr_acked_step(&[Some(9), Some(10)], &acked(11, 0b10), 12, 0),
             (Some(1), Some((0, 9))),
             "10 was lost: never forced, and its slot is free"
+        );
+    }
+
+    /// A link that goes dark for longer than the reach: the confirmations stop at frame 20,
+    /// the frames past the reach take the chain, and the loss reported at 30 still finds 20.
+    #[test]
+    fn the_newest_confirmed_slot_outlives_the_reach_for_a_late_loss() {
+        let stalled = acked(20, 0xffff);
+        let mut slots = [Some(20), Some(21), Some(22)];
+        for cur in 23..=29i64 {
+            let (mark, force) = ltr_acked_step(&slots, &stalled, cur, 0);
+            assert_eq!(mark, None, "frame {cur}: one slot anchors, two wait");
+            assert_eq!(force.is_some(), cur - 20 <= LTR_ACKED_REACH, "frame {cur}");
+        }
+        // Past the reach a waiting slot is recycled, the confirmed one never.
+        assert_eq!(ltr_acked_step(&slots, &stalled, 30, 0), (Some(1), None));
+        slots[1] = Some(30);
+        // The client lost 21..=28 and confirms 29 and 30.
+        let back = acked(30, 0b10_0000_0001);
+        assert!(back.contains(29) && back.contains(20) && !back.contains(21));
+        let held: Vec<(usize, i64)> = slots.iter().flatten().copied().enumerate().collect();
+        assert_eq!(pick_recovery(&held, 21, Some(&back)), Some((0, 20)));
+        // It reaches no further back than any other kept picture.
+        let lone = [Some(20), None, None];
+        assert_eq!(
+            ltr_acked_step(&lone, &stalled, 19 + KEEP_REACH, 0).0,
+            Some(1)
+        );
+        assert_eq!(
+            ltr_acked_step(&lone, &stalled, 20 + KEEP_REACH, 0).0,
+            Some(0)
         );
     }
 
@@ -656,7 +689,7 @@ mod tests {
         assert_eq!(pick_anchor(&view(&[-1; 8]), 5), None);
         // `wire == loss_first` is inside the corrupt window: strictly older only.
         assert_eq!(pick_anchor(&view(&[9, 8]), 9), Some((1, 8)));
-        // Tie keeps the first `refs` entry — the backends used `>`, not `>=`.
+        // Tie keeps the first `refs` entry: `>`, not `>=`.
         assert_eq!(pick_anchor(&[(2, 7), (5, 7)], 9), Some((2, 7)));
         assert_eq!(pick_anchor(&[], 9), None);
     }

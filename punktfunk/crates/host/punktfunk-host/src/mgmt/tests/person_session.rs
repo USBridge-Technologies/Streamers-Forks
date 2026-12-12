@@ -42,37 +42,50 @@ fn open_req(ticket: &str) -> axum::http::Request<Body> {
     )
 }
 
+/// `req` with the seat host's admin token, as the box's seat proxy sends a redemption.
+fn admin(req: axum::http::Request<Body>) -> axum::http::Request<Body> {
+    with_bearer(req, "test-secret")
+}
+
 /// A session on `app` for `ticket`: its token.
 async fn open(app: &Router, ticket: &str) -> String {
-    let (status, grant) = bare(app, open_req(ticket)).await;
+    let (status, grant) = bare(app, admin(open_req(ticket))).await;
     assert_eq!(status, StatusCode::OK, "{grant}");
     assert_eq!(grant["profile"], SEAT_P);
     grant["token"].as_str().unwrap().to_string()
 }
 
-/// A ticket opens one session on its own seat host, from loopback, once. Another host's token,
-/// a LAN peer and a second redemption get the one refusal.
+/// A ticket opens one session on its own seat host, from loopback with its admin token, once.
+/// Another host's token, a LAN peer, a caller without the admin token and a second redemption
+/// open nothing, and the caller without the token spends nothing.
 #[tokio::test]
 async fn a_ticket_opens_one_session_on_its_own_host() {
     let app = test_app_seat(test_state(), TOKEN, SEAT_P);
     let other = test_app_seat(test_state(), THEIRS, SEAT_P);
     let good = ticket(TOKEN, 1);
-    let (status, refused) = bare(&other, open_req(&good)).await;
+    let (status, refused) = bare(&other, admin(open_req(&good))).await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
         "another seat host's ticket"
     );
     assert_eq!(refused["code"], "person_ticket_refused");
-    let (status, _) = bare(&app, from(open_req(&good), "192.168.1.44:5000")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "from the LAN");
+    let lan = from(admin(open_req(&good)), "192.168.1.44:5000");
+    assert_eq!(
+        bare(&app, lan).await.0,
+        StatusCode::UNAUTHORIZED,
+        "from the LAN"
+    );
+    let (status, no_token) = bare(&app, open_req(&good)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no admin token");
+    assert_ne!(no_token["code"], "person_ticket_refused");
     open(&app, &good).await;
-    let (status, again) = bare(&app, open_req(&good)).await;
+    let (status, again) = bare(&app, admin(open_req(&good))).await;
     assert_eq!((status, again), (StatusCode::UNAUTHORIZED, refused));
     // A host with no person token opens nothing.
     let plain = test_app(test_state(), None);
     assert_eq!(
-        bare(&plain, open_req(&ticket(TOKEN, 2))).await.0,
+        bare(&plain, admin(open_req(&ticket(TOKEN, 2)))).await.0,
         StatusCode::UNAUTHORIZED
     );
 }
@@ -150,6 +163,9 @@ fn the_person_lane_reaches_what_is_pinned() {
         ("POST", "/api/v1/emulators/{id}/saves/import"),
         ("POST", "/api/v1/game/end"),
         ("POST", "/api/v1/game/holds/{token}/release"),
+        // A seat has no screen of its own: a handoff there answers `local_no_desk`.
+        ("POST", "/api/v1/game/handoff"),
+        ("POST", "/api/v1/game/handoff/{token}"),
         ("GET", "/api/v1/hooks"),
         ("PUT", "/api/v1/hooks"),
         ("GET", "/api/v1/library"),
@@ -185,6 +201,11 @@ fn the_person_lane_reaches_what_is_pinned() {
         ("GET", "/api/v1/plugin-access"),
         ("GET", "/api/v1/plugin-access/requests"),
         ("POST", "/api/v1/plugin-access/requests"),
+        // Reached, and refused there: they act for a plugin's own token alone.
+        ("GET", "/api/v1/plugin-access/net/tree"),
+        ("GET", "/api/v1/plugin-access/net/file"),
+        ("PUT", "/api/v1/plugin-access/net/file"),
+        ("POST", "/api/v1/plugin-access/net/change"),
         ("POST", "/api/v1/plugin-access/{plugin}/decide"),
         ("POST", "/api/v1/plugin-access/{plugin}/release"),
         ("GET", "/api/v1/plugins"),
@@ -464,7 +485,11 @@ impl Seats for SessionSeats {
         ))
     }
 
-    fn call(&self, target: &Target, call: Forwarded) -> Answer {
+    fn sent_to(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn call(&self, target: &Target, call: Forwarded, _: &crate::seats::Turn) -> Answer {
         self.calls
             .lock()
             .unwrap()

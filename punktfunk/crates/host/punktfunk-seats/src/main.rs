@@ -1,13 +1,23 @@
-//! `punktfunk-seats`: the Linux seat supervisor and the operator's client for it.
+//! `punktfunk-seats`: the Linux seat supervisor, and the operator's command-line client for it.
 //!
-//! `serve` is the root daemon (`punktfunk-seats.service`). The other verbs send one request to
-//! its socket, as the box host does, and print the answer; `serve-usb` is the pad server the
-//! daemon starts for a seat's USB device, `pam-check` the password check it runs in a child, so
-//! libpam never loads into the daemon, and `login` the main process of a seat unit that opens a
-//! person's session with their password. The pad broker, [`pads`], and each seat's
-//! `/dev/uinput`, [`uinput`], are the daemon's too; they live here rather than in `pf-seats`
-//! because they link `pf-inject`, whose dependencies the Windows seat keeper's own workspace
-//! cannot resolve beside IronRDP.
+//! `serve` runs the supervisor: the root daemon of `punktfunk-seats.service`. The operator's
+//! verbs (`list`, `create`, `start` and the like) each send one request to the daemon's socket,
+//! as the box host does, and print the answer.
+//!
+//! The remaining verbs are helpers that the daemon, udev or a seat's unit runs. The usage text
+//! names the caller of each. Three of them:
+//!
+//! - `serve-usb`: the pad server for one USB device of a seat.
+//! - `pam-check`: the password check, run in a child process so libpam never loads into the
+//!   daemon.
+//! - `login`: the main process of a seat unit that opens a person's session with their password.
+//! - `install-emulator` / `remove-emulator`: one box-wide emulator change, run as the account
+//!   that owns them ([`emulators`]).
+//!
+//! The pad broker ([`pads`]) and each seat's `/dev/uinput` stand-in ([`uinput`]) are part of the
+//! daemon too. They are in this crate and not in `pf-seats` because they link `pf-inject`. The
+//! Windows seat keeper builds `pf-seats` in a workspace of its own, and that workspace can't
+//! resolve `pf-inject`'s dependencies beside IronRDP.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +35,8 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "linux")]
 mod cuse;
 #[cfg(target_os = "linux")]
+mod emulators;
+#[cfg(target_os = "linux")]
 mod pads;
 #[cfg(target_os = "linux")]
 mod uinput;
@@ -35,7 +47,7 @@ mod vhci;
 mod linux {
     use crate::pads;
     use pf_seats::ipc::{Command, CommandResult, DiagnosticLevel};
-    use pf_seats::linux::{handover, socket, LinuxBackend, SOCKET_PATH};
+    use pf_seats::linux::{login_password, socket, LinuxBackend, SOCKET_PATH};
     use pf_seats::{CreateSeat, SeatId};
     use std::path::PathBuf;
     use std::process::ExitCode;
@@ -50,19 +62,25 @@ mod linux {
         \x20 adopt-owner <account>       the owner's row, for the user door-helper recorded\n\
         \x20 release-owner               delete the owner's row, if there is one\n\
         \x20 stop-all                    stop every seat that runs or starts\n\
-        \x20 check-owner on|off <account>  door-helper's account rules: `<uid> <home>` or `gone`\n\
+        \x20 door on|off <account>       switch Reachable without logging in, for door-helper (root)\n\
+        \x20 door ports                  the recorded owner's ports, at each door start (root)\n\
         \x20 start <id> | stop <id> | delete <id>\n\
+        \x20 pads                        the controllers plugged into this PC, and whose each is\n\
+        \x20 lend <id> <key>             give a controller plugged into this PC to a seat\n\
+        \x20 take-back <key>             give a lent controller back to this PC\n\
         \x20 doctor                      what a seat needs and what is missing\n\
         \x20 seating                     whether seats are on\n\
-        \x20 fence                       udev's IMPORT{program}: whose a seat's pad is\n\
+        \x20 node-owner                  udev's IMPORT{program}: which user owns a pad's node\n\
         \x20 ungate                      open the vhci gate and the box's hidraw (ExecStopPost)\n\
         \x20 drain                       answer the seats' waiting uinput reads (ExecStop)\n\
         \x20 serve-usb                   a seat's USB pad server, which the supervisor starts\n\
         \x20 pam-check <account>         the supervisor's password check: password on stdin, a code out\n\
         \x20 login <account>             a seat unit's login helper, which the supervisor starts\n\
+        \x20 install-emulator <id>       a box-wide emulator install, which the supervisor runs\n\
+        \x20 remove-emulator <id>        a box-wide emulator removal, which the supervisor runs\n\
         \x20 loopback <account>          a made seat's own address for Steam's UI link (ExecStartPost)\n\
-        \x20 stage <check> <mount> <options> <source> <stage>\n\
-        \x20                             an owner's folder, checked, at a seat's stage (ExecStartPre)\n";
+        \x20 mount-share <check> <mount> <options> <source> <stage>\n\
+        \x20                             mounts an owner's folder for a seat (ExecStartPre)\n";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,11 +93,26 @@ mod linux {
                 return ExitCode::from(pf_seats::linux::loopback::run(account));
             }
         }
-        // No flags here: every word is data from a seat unit's drop-in.
-        if let [verb, check, mount, options, source, stage] = args.as_slice()
-            && verb == pf_seats::linux::stage::VERB
+        // No flags here: the supervisor checked the id and runs this as the emulators' account.
+        if let [verb, id] = args.as_slice()
+            && let Some(code) = crate::emulators::run(verb, id)
         {
-            let code = pf_seats::linux::stage::run(check, mount, options, source, stage);
+            return code;
+        }
+        // No flags here: the user is data from a door unit's instance name.
+        if let [verb, rest @ ..] = args.as_slice()
+            && verb == "door"
+        {
+            return ExitCode::from(pf_seats::linux::door_switch::main(rest));
+        }
+        // No flags here: every word is data from a seat unit's drop-in.
+        if let [verb, check, mount, options, source, stage, upper @ ..] = args.as_slice()
+            && pf_seats::linux::mount_share::VERBS.contains(&verb.as_str())
+            && upper.len() <= 1
+        {
+            let upper = upper.first().map(String::as_str);
+            let code =
+                pf_seats::linux::mount_share::run(check, mount, options, source, stage, upper);
             return ExitCode::from(code);
         }
         match run(args) {
@@ -97,19 +130,6 @@ mod linux {
             && verb == pf_seats::linux::PAM_CHECK_VERB
         {
             pf_seats::linux::pam_check(account);
-            return Ok(());
-        }
-        // No flags here: the account is data from a unit's instance name.
-        if let [verb, direction, account] = args.as_slice()
-            && verb == "check-owner"
-        {
-            let on = match direction.as_str() {
-                "on" => true,
-                "off" => false,
-                _ => return Err(USAGE.into()),
-            };
-            let line = pf_seats::linux::check_owner(account, on).map_err(|e| e.to_string())?;
-            println!("{line}");
             return Ok(());
         }
         let mut socket_path = PathBuf::from(SOCKET_PATH);
@@ -134,10 +154,11 @@ mod linux {
         };
         let command = match verb.as_str() {
             "serve" => return serve(&socket_path, steam_source),
-            "fence" => {
+            // `fence` is the verb's first name: a udev rule file from an earlier install calls it.
+            "node-owner" | "fence" => {
                 let devpath = std::env::var("DEVPATH").unwrap_or_default();
-                if !crate::vhci::fence(&devpath) {
-                    pf_seats::linux::fence::run();
+                if !crate::vhci::node_owner(&devpath) {
+                    pf_seats::linux::node_owner::run();
                 }
                 return Ok(());
             }
@@ -171,6 +192,16 @@ mod linux {
             "start" => Command::Start { id: id(argument)? },
             "stop" => Command::Stop { id: id(argument)? },
             "delete" => Command::Delete { id: id(argument)? },
+            "pads" => Command::Pads,
+            "lend" => Command::Lend {
+                id: id(argument)?,
+                key: words
+                    .next()
+                    .ok_or(format!("lend needs a pad's key\n{USAGE}"))?,
+            },
+            "take-back" => Command::TakeBack {
+                key: argument.ok_or(format!("take-back needs a pad's key\n{USAGE}"))?,
+            },
             "doctor" => Command::Doctor,
             "seating" => Command::Seating,
             _ => return Err(USAGE.into()),
@@ -191,7 +222,7 @@ mod linux {
 
     /// Deletes the owner's row; none is not an error. The account and its home stay.
     fn release_owner(socket_path: &std::path::Path) -> Result<(), String> {
-        let Some(owner) = seats(socket_path)?.into_iter().find(|s| s.owner) else {
+        let Some(owner) = seats(socket_path)?.into_iter().find(|s| s.kind.is_owner()) else {
             return Ok(());
         };
         ask(socket_path, Command::Delete { id: owner.id }).map(drop)
@@ -224,7 +255,7 @@ mod linux {
         (1..=pf_seats::model::MAX_SEATS)
             .map(|n| format!("pf-seat-{n}"))
             .find(|account| seats.iter().all(|s| &s.account != account))
-            .ok_or_else(|| "four seats exist already".into())
+            .ok_or_else(|| "every seat account is taken".into())
     }
 
     fn print_result(result: &CommandResult) -> Result<(), String> {
@@ -237,7 +268,7 @@ mod linux {
                 seat.account,
                 seat.native_port,
                 seat.mgmt_port,
-                seat.owner,
+                seat.kind.is_owner(),
                 seat.name,
             );
         };
@@ -262,9 +293,25 @@ mod linux {
                     );
                 }
             }
+            CommandResult::Pads { pads } => {
+                for pad in pads {
+                    let seat = pad
+                        .seat
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |id| id.to_string());
+                    println!(
+                        "{} {:?} present={} {seat} {:?}",
+                        pad.key, pad.state, pad.present, pad.name
+                    );
+                }
+            }
             CommandResult::Deleted { id } => println!("{id} deleted"),
+            CommandResult::Synced { changed } => println!("changed={changed}"),
             CommandResult::Flatpak { id, version } => {
                 println!("{id} {}", version.as_deref().unwrap_or("-"));
+            }
+            CommandResult::Emulator { id, row } => {
+                println!("{id} {}", row.as_deref().unwrap_or("-"));
             }
             CommandResult::Doctor { report } => {
                 for d in &report.diagnostics {
@@ -298,9 +345,9 @@ mod linux {
         pf_seats::logging::to_stderr();
         // Adopts systemd's kept fds close-on-exec before anything here can spawn a child.
         crate::uinput::resume(pads::resume());
-        // Before the broker makes a pad: a uhid pad's record waits unbound for the fence.
-        pf_seats::linux::fence::vouch::prune(
-            std::path::Path::new(pf_seats::linux::fence::vouch::DIR),
+        // Before the broker makes a pad: a uhid pad's record waits unbound for the udev helper.
+        pf_seats::linux::node_owner::made_devices::prune(
+            std::path::Path::new(pf_seats::linux::node_owner::made_devices::DIR),
             std::path::Path::new("/sys"),
         );
         socket::ensure_door_group();
@@ -329,15 +376,15 @@ mod linux {
             pads::bind(pads_path).map_err(|e| format!("bind {}: {e}", pads_path.display()))?;
         pads::refresh_pad_nodes();
         // The login helper's password, for root alone.
-        let login_path = std::path::Path::new(handover::SOCKET_PATH);
-        let (login_listener, label) = handover::bind(login_path)
+        let login_path = std::path::Path::new(login_password::SOCKET_PATH);
+        let (login_listener, label) = login_password::bind(login_path)
             .map_err(|e| format!("bind {}: {e}", login_path.display()))?;
         tracing::info!(?label, "seat login socket bound");
         service.backend().login_socket(label);
         let for_login = Arc::clone(&service);
         std::thread::Builder::new()
             .name("seat-login".into())
-            .spawn(move || handover::serve(login_listener, for_login))
+            .spawn(move || login_password::serve(login_listener, for_login))
             .map_err(|e| format!("start the login socket: {e}"))?;
         let for_pads = Arc::clone(&service);
         std::thread::Builder::new()

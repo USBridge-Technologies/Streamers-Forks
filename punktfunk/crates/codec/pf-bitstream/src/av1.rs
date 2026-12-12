@@ -26,7 +26,7 @@ pub mod conceal;
 pub mod tiles;
 
 /// Parsed types a backend conversion names. Re-exported so backends do not reach
-/// into the vendored crate — the same courtesy [`crate::h264`] does for `Sps`/`Pps`.
+/// into the vendored crate — the same courtesy [`crate::h264`] does for `Level`/`SliceHeader`.
 pub use cros_codecs::codec::av1::parser::FrameHeaderObu as ParsedFrameHeader;
 pub use cros_codecs::codec::av1::parser::FrameType;
 pub use cros_codecs::codec::av1::parser::SequenceHeaderObu as ParsedSequenceHeader;
@@ -521,6 +521,17 @@ impl Av1Planner {
                 warnings,
                 sequence,
             });
+        }
+
+        // AV1 5.9.5 bounds every frame by its sequence maximum. D3D11VA, VAAPI and V4L2 size
+        // their pools from it, and Vulkan hands it to the driver. `frame_width` is at most
+        // `upscaled_width` (superres only shrinks).
+        if header.upscaled_width > u32::from(sequence.max_frame_width_minus_1) + 1
+            || header.frame_height > u32::from(sequence.max_frame_height_minus_1) + 1
+        {
+            return Err(PlanError::Unsupported(
+                "a frame larger than its sequence maximum",
+            ));
         }
 
         let mut refs = [None; REFS_PER_FRAME];
@@ -1047,7 +1058,7 @@ mod tests {
     ///
     /// With a `Vec` of survivors, dropping the picture behind name 2 slides
     /// names 3..6 down one, and a backend that reads position-as-name then
-    /// predicts LAST from the picture GOLDEN should have supplied.
+    /// predicts LAST3 from the picture GOLDEN should have supplied.
     #[test]
     fn a_lost_reference_leaves_its_name_empty_and_does_not_renumber_the_others() {
         // First unit is a key frame: gives the parser its sequence header
@@ -1156,6 +1167,46 @@ mod tests {
             .expect("plans");
         assert!(plan.warnings.is_empty());
         assert!(plan.picture.references_clean);
+    }
+
+    /// A frame past its sequence maximum never plans. The smaller-sequence case is a reference
+    /// slot filled under an earlier, larger sequence.
+    #[test]
+    fn a_frame_larger_than_its_sequence_maximum_is_refused() {
+        let mut planner = Av1Planner::new();
+        let first = IvfIterator::new(AV1_25FPS).next().expect("a first packet");
+        let plan = planner
+            .plan_au(first)
+            .expect("the key frame plans")
+            .remove(0);
+        let (header, sequence) = ((*plan.header).clone(), plan.sequence);
+        let refused = |h: FrameHeaderObu, s: Rc<SequenceHeaderObu>| {
+            matches!(
+                planner.clone().plan_frame(h, s, Vec::new(), Vec::new()),
+                Err(PlanError::Unsupported(_))
+            )
+        };
+
+        let wide = FrameHeaderObu {
+            upscaled_width: u32::from(sequence.max_frame_width_minus_1) + 2,
+            ..header.clone()
+        };
+        let tall = FrameHeaderObu {
+            frame_height: u32::from(sequence.max_frame_height_minus_1) + 2,
+            ..header.clone()
+        };
+        assert!(refused(wide, sequence.clone()));
+        assert!(refused(tall, sequence.clone()));
+        let smaller = Rc::new(SequenceHeaderObu {
+            max_frame_width_minus_1: sequence.max_frame_width_minus_1 - 1,
+            ..(*sequence).clone()
+        });
+        assert!(refused(header.clone(), smaller));
+        assert!(!refused(header, sequence), "the frame at its maximum plans");
+        assert!(
+            Av1Planner::new().plan_au(&VCN4_PADDED_KEY).is_ok(),
+            "a padded VCN4 key frame sits at its maximum"
+        );
     }
 
     /// `RefFrameSignBias` must come out spec-indexed (bit 1 = `LAST_FRAME`);
@@ -1386,7 +1437,7 @@ mod tests {
         );
     }
 
-    /// The two OBU header bits a host controls and this parser used to assert on.
+    /// The two OBU header bits a host controls: a bad value is a plan error, not an assert.
     /// `parse_obu_header` runs before any type dispatch, so both are reachable on the
     /// first byte of any unit; an abort there takes the decoding thread with it.
     /// Bit 0 is `obu_reserved_1bit`, bit 1 `obu_has_size_field`.

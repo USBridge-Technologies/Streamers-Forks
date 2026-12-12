@@ -7,16 +7,20 @@
 //! checked against the pinned SHA-256 fingerprint (`KnownHost::fp_hex`), not a CA.
 //!
 //! Types (`GameEntry`, `Artwork`, `RunningGame`, `LibraryError`, `base_url`) are
-//! portable. The ureq/rustls fetch path is desktop-gated (`linux` / `windows`).
+//! portable. The ureq/rustls fetch path needs the `fetch` feature. What also reads or writes
+//! the disk caches (the shelf's open and watch, the poster pool) or launches on this device's
+//! own host needs `desktop`.
 
 pub use punktfunk_core::game_overrides::GameOverrides;
 use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::collections::VecDeque;
-#[cfg(desktop)]
+#[cfg(fetch)]
 use std::sync::{Arc, Mutex};
-#[cfg(desktop)]
-use std::time::{Duration, Instant};
+#[cfg(any(fetch, test))]
+use std::time::Duration;
+#[cfg(fetch)]
+use std::time::Instant;
 
 /// Matches host `mgmt::DEFAULT_PORT`. Discovered hosts override via mDNS `mgmt`
 /// TXT (`DiscoveredHost::mgmt_port`); a saved host that is not advertising falls
@@ -74,9 +78,8 @@ pub struct GameEntry {
     /// Free-form display string from the host's flattened `GameMeta`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
-    /// The rest of that `GameMeta` the launch hold has room to show. The host has sent these
-    /// since the library API existed and nothing read them until a screen wanted more than a
-    /// title. Every one is optional on the wire, so an older host simply says nothing.
+    /// The rest of that `GameMeta` the launch hold has room to show. Every one is optional on
+    /// the wire, so an older host simply says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,10 +209,18 @@ pub fn initials(title: &str) -> String {
         .collect()
 }
 
-/// Store id → display label. One table: the console, the GTK dialog and the WinUI dialog all
-/// drew this from a copy of their own, and a store added to one never reached the others.
+/// Store id → display label. One table for the console, the GTK dialog and the WinUI dialog.
 pub fn store_label(store: &str) -> &'static str {
     store_key_label(store_key(store))
+}
+
+/// The poster badge. A `custom` entry names its platform where it has one: an emulator's
+/// ROM reads `Wii`, not "Custom". Every other store keeps its brand.
+pub fn badge_label<'a>(store: &str, platform: Option<&'a str>) -> &'a str {
+    match platform.map(str::trim) {
+        Some(p) if store == "custom" && !p.is_empty() => p,
+        _ => store_label(store),
+    }
 }
 
 /// [`store_key`] of a store this build does not know.
@@ -259,7 +270,7 @@ impl GameEntry {
 }
 
 /// Classified so the UI can tell "not paired" from "wrong pin" from "down".
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum LibraryError {
     /// Host rejected the client cert — this device is not on the paired list.
     NotPaired,
@@ -293,25 +304,19 @@ pub fn base_url(addr: &str, mgmt_port: u16) -> String {
     }
 }
 
-/// mTLS agent: client cert from `identity`, server checked by `pin`.
-/// `pin = None` is TOFU (accept any cert), same as the QUIC connect.
-#[cfg(desktop)]
+/// mTLS agent: client cert from `identity`, server checked by `pin`, the host's name. A host
+/// whose ML-DSA-87 pin a connect confirmed is called on that pin with this client's ML-DSA-87
+/// identity ([`crate::trust::mgmt_certs`]). A host with no pin has no certificate to be checked
+/// against, so no call goes out to it: it fails as not paired.
+#[cfg(fetch)]
 pub fn agent(
     identity: &(String, String),
     pin: Option<[u8; 32]>,
 ) -> Result<ureq::Agent, LibraryError> {
-    use rustls::pki_types::pem::PemObject;
-    let bad =
-        |what: &str, e: &dyn std::fmt::Display| LibraryError::Unreachable(format!("{what}: {e}"));
-    let builder = punktfunk_core::tls::pinned_builder(punktfunk_core::tls::PinVerify::new(pin))
-        .map_err(|e| bad("tls config", &e))?;
-    let cert = rustls::pki_types::CertificateDer::from_pem_slice(identity.0.as_bytes())
-        .map_err(|e| bad("client cert pem", &e))?;
-    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.1.as_bytes())
-        .map_err(|e| bad("client key pem", &e))?;
-    let cfg = builder
-        .with_client_auth_cert(vec![cert], key)
-        .map_err(|e| bad("client auth", &e))?;
+    let (identity, pin) = crate::trust::mgmt_certs(identity, pin.ok_or(LibraryError::NotPaired)?);
+    let verify = punktfunk_core::tls::PinVerify::new(Some(pin));
+    let cfg = punktfunk_core::tls::client_auth_config(verify, (&identity.0, &identity.1))
+        .map_err(|e| LibraryError::Unreachable(format!("client auth: {e}")))?;
     // ureq's `TlsConfig` has no custom-verifier hook; wrap this `ClientConfig`
     // via `tls::ureq_agent`.
     Ok(punktfunk_core::tls::ureq_agent::agent(
@@ -323,13 +328,16 @@ pub fn agent(
     ))
 }
 
-/// One answer of `GET /api/v1/library/page`. `total` and `platforms` stay undecoded:
-/// every shell collates the whole catalog itself.
+/// One answer of `GET /api/v1/library/page`. `total`, `platforms` and `not_installed` stay
+/// undecoded: every shell collates the whole catalog itself. `event_seq` is absent from a host
+/// that has no library change route.
 #[derive(Deserialize)]
 struct LibraryPage<T> {
     items: Vec<T>,
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default)]
+    event_seq: Option<u64>,
 }
 
 /// Titles a request: the host's ceiling for one page.
@@ -342,15 +350,28 @@ const MAX_PAGES: usize = 500;
 /// the cursor of the page before and answers one page's body; `bad_reply` words a body
 /// that does not decode. Any page failing fails the walk: half a catalog is not one.
 pub fn walk_pages<T: serde::de::DeserializeOwned, E>(
-    mut get: impl FnMut(Option<&str>) -> Result<String, E>,
+    get: impl FnMut(Option<&str>) -> Result<String, E>,
     bad_reply: impl Fn(String) -> E,
 ) -> Result<Vec<T>, E> {
+    walk_pages_with_seq(get, bad_reply).map(|(games, _)| games)
+}
+
+/// [`walk_pages`], with the first page's `event_seq`: the oldest of the walk, so a library
+/// watch from it misses no change made while later pages were read.
+pub fn walk_pages_with_seq<T: serde::de::DeserializeOwned, E>(
+    mut get: impl FnMut(Option<&str>) -> Result<String, E>,
+    bad_reply: impl Fn(String) -> E,
+) -> Result<(Vec<T>, Option<u64>), E> {
     let mut games = Vec::new();
+    let mut seq = None;
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let body = get(cursor.as_deref())?;
         let page: LibraryPage<T> =
             serde_json::from_str(&body).map_err(|e| bad_reply(format!("bad JSON: {e}")))?;
+        if cursor.is_none() {
+            seq = page.event_seq;
+        }
         games.extend(page.items);
         match page.next_cursor {
             // A cursor that does not move would ask for the same page forever.
@@ -360,11 +381,11 @@ pub fn walk_pages<T: serde::de::DeserializeOwned, E>(
             _ => break,
         }
     }
-    Ok(games)
+    Ok((games, seq))
 }
 
 /// How long the stream port gets to answer a management connection before HTTPS is asked.
-#[cfg(desktop)]
+#[cfg(fetch)]
 const TUNNEL_WAIT: Duration = Duration::from_secs(3);
 
 /// A management answer: its status and body.
@@ -385,8 +406,9 @@ impl Reply {
 }
 
 /// A paired host's management API as this device: over the stream port's tunnel when
-/// `stream_port` is known (non-zero), which needs no TCP 47990, else over HTTPS on `mgmt_port`.
-#[cfg(desktop)]
+/// `stream_port` is known (non-zero), which needs no TCP connection to `mgmt_port`, else over
+/// HTTPS on `mgmt_port`.
+#[cfg(fetch)]
 #[derive(Clone)]
 pub struct HostApi {
     pub addr: String,
@@ -396,7 +418,7 @@ pub struct HostApi {
     pub pin: Option<[u8; 32]>,
 }
 
-#[cfg(desktop)]
+#[cfg(fetch)]
 impl HostApi {
     pub fn new(
         addr: &str,
@@ -419,11 +441,21 @@ impl HostApi {
         base_url(&self.addr, self.mgmt_port)
     }
 
+    /// Where calls go: [`LOOPBACK`](crate::trust::local::LOOPBACK) for this device's own host,
+    /// so it sees a loopback peer, else `addr`.
+    fn dial(&self) -> &str {
+        use crate::trust::local;
+        match self.pin {
+            Some(p) if local::is_this_device(&crate::trust::hex(&p)) => local::LOOPBACK,
+            _ => &self.addr,
+        }
+    }
+
     /// `method` `path` with `body` as (content type, bytes), over the tunnel and then over
-    /// HTTPS with `https`. The tunnel's answer stands, except 401, 403 and 405: a host that
-    /// predates stamping the client certificate on its tunnel refuses the paired lane there, and
-    /// one before 0.47 carries no `PUT` or `PATCH`. Its refusal stands only when HTTPS can't be
-    /// reached either.
+    /// HTTPS with `https`, both to [`Self::dial`]. The tunnel's answer stands, except 401, 403
+    /// and 405: a host that predates stamping the client certificate on its tunnel refuses the
+    /// paired lane there, and one before 0.47 carries no `PUT` or `PATCH`. Its refusal stands
+    /// only when HTTPS can't be reached either.
     pub(crate) fn call(
         &self,
         https: &ureq::Agent,
@@ -439,10 +471,13 @@ impl HostApi {
                 content_type: body.map(|b| b.0),
                 body: body.map_or(&[], |b| b.1),
             };
-            let id = (self.identity.0.as_str(), self.identity.1.as_str());
-            let (addr, port) = (&self.addr, self.stream_port);
-            match punktfunk_core::client::mgmt::request(addr, port, id, self.pin, TUNNEL_WAIT, &req)
-            {
+            let pinned = self
+                .pin
+                .map(|pin| crate::trust::mgmt_certs(&self.identity, pin));
+            let (identity, pin) = pinned.map_or((&self.identity, None), |(i, p)| (i, Some(p)));
+            let id = (identity.0.as_str(), identity.1.as_str());
+            let (addr, port) = (self.dial(), self.stream_port);
+            match punktfunk_core::client::mgmt::request(addr, port, id, pin, TUNNEL_WAIT, &req) {
                 Ok(r) => {
                     let reply = Reply {
                         status: r.status,
@@ -477,7 +512,7 @@ impl HostApi {
         let unreachable = |e: &dyn std::fmt::Display| LibraryError::Unreachable(e.to_string());
         let mut req = ureq::http::Request::builder()
             .method(method)
-            .uri(format!("{}{path}", self.base()));
+            .uri(format!("{}{path}", base_url(self.dial(), self.mgmt_port)));
         if let Some((content_type, _)) = body {
             req = req.header("Content-Type", content_type);
         }
@@ -490,11 +525,7 @@ impl HostApi {
             .build();
         let mut resp = https.run(req).map_err(classify)?;
         let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(ART_MAX_BYTES)
-            .read_to_vec()
+        let body = pf_update_check::body::read_capped(&mut resp, ART_MAX_BYTES)
             .map_err(|e| LibraryError::Unreachable(format!("read body: {e}")))?;
         Ok(Reply { status, body })
     }
@@ -519,8 +550,20 @@ pub(crate) fn query_value(s: &str) -> String {
 /// `clients/shared/library-profile-vectors.json` pins this here, in Swift and in Kotlin.
 pub fn fetch_catalog(
     profile: Option<&str>,
-    mut get: impl FnMut(&str) -> Result<(u16, Vec<u8>), LibraryError>,
+    get: impl FnMut(&str) -> Result<(u16, Vec<u8>), LibraryError>,
 ) -> Result<(Vec<GameEntry>, Option<&str>), LibraryError> {
+    fetch_catalog_with_seq(profile, get).map(|(games, profile, _)| (games, profile))
+}
+
+/// A fetched catalog, the profile it was fetched as, and where a library watch starts.
+pub type Fetched<'p> = (Vec<GameEntry>, Option<&'p str>, Option<u64>);
+
+/// [`fetch_catalog`], with where a library watch starts: the first page's `event_seq` in the
+/// walk that stood. `None` from a host without the change route, or one that answered whole.
+pub fn fetch_catalog_with_seq(
+    profile: Option<&str>,
+    mut get: impl FnMut(&str) -> Result<(u16, Vec<u8>), LibraryError>,
+) -> Result<Fetched<'_>, LibraryError> {
     let gone = std::cell::Cell::new(false);
     let mut walk = |profile: Option<&str>| {
         let mut body = |mut path: String| {
@@ -536,7 +579,7 @@ pub fn fetch_catalog(
             let body = Reply { status, body }.ok()?;
             Ok(String::from_utf8_lossy(&body).into_owned())
         };
-        let paged = walk_pages(
+        let paged = walk_pages_with_seq(
             |cursor| {
                 let mut path = format!("/api/v1/library/page?limit={PAGE_LIMIT}");
                 if let Some(c) = cursor {
@@ -550,21 +593,22 @@ pub fn fetch_catalog(
         match paged {
             Err(LibraryError::NotPaired | LibraryError::Http(404)) if !gone.get() => {
                 let all = body("/api/v1/library".into())?;
-                serde_json::from_str(&all)
-                    .map_err(|e| LibraryError::Unreachable(format!("bad JSON: {e}")))
+                let whole = serde_json::from_str(&all);
+                let whole = whole.map_err(|e| LibraryError::Unreachable(format!("bad JSON: {e}")));
+                whole.map(|games| (games, None))
             }
             walked => walked,
         }
     };
     match walk(profile) {
-        Err(_) if gone.replace(false) => walk(None).map(|games| (games, None)),
-        walked => walked.map(|games| (games, profile)),
+        Err(_) if gone.replace(false) => walk(None).map(|(games, seq)| (games, None, seq)),
+        walked => walked.map(|(games, seq)| (games, profile, seq)),
     }
 }
 
 /// [`fetch_catalog`] over [`HostApi`]'s lanes. 401/403 → [`LibraryError::NotPaired`]; pin
 /// failure → [`LibraryError::PinMismatch`].
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn fetch_games<'p>(
     addr: &str,
     mgmt_port: u16,
@@ -573,16 +617,42 @@ pub fn fetch_games<'p>(
     pin: Option<[u8; 32]>,
     profile: Option<&'p str>,
 ) -> Result<(Vec<GameEntry>, Option<&'p str>), LibraryError> {
-    let https = agent(identity, pin)?;
     let api = HostApi::new(addr, mgmt_port, stream_port, identity, pin);
-    fetch_catalog(profile, |path| {
-        let reply = api.call(&https, "GET", path, None)?;
-        Ok((reply.status, reply.body))
-    })
+    api.fetch_games_with_seq(profile)
+        .map(|(games, profile, _)| (games, profile))
+}
+
+#[cfg(fetch)]
+impl HostApi {
+    /// [`fetch_games`] with where a library watch starts ([`fetch_catalog_with_seq`]).
+    pub fn fetch_games_with_seq<'p>(
+        &self,
+        profile: Option<&'p str>,
+    ) -> Result<Fetched<'p>, LibraryError> {
+        let https = agent(&self.identity, self.pin)?;
+        fetch_catalog_with_seq(profile, |path| {
+            let reply = self.call(&https, "GET", path, None)?;
+            Ok((reply.status, reply.body))
+        })
+    }
+
+    /// A watch on this host's library from `since`, the seq [`Self::fetch_games_with_seq`]
+    /// answered. `None` with no stream port or pin: the watch runs over the stream port alone,
+    /// on the certificates [`crate::trust::mgmt_certs`] picks.
+    pub fn watch(&self, since: u64) -> Option<punktfunk_core::client::library_watch::LibraryWatch> {
+        use punktfunk_core::client::library_watch::LibraryWatch;
+        let pin = self.pin.filter(|_| self.stream_port != 0)?;
+        let (identity, pin) = crate::trust::mgmt_certs(&self.identity, pin);
+        let id = (identity.0.as_str(), identity.1.as_str());
+        let watch = LibraryWatch::open(self.dial(), self.stream_port, id, Some(pin), since);
+        watch
+            .inspect_err(|e| tracing::debug!(error = %e, "library watch did not start"))
+            .ok()
+    }
 }
 
 /// One title currently launched, from `GET /api/v1/status`. Partial
-/// `ActiveGame`: plane and grace stay undecoded so a shelf does not break when
+/// `ActiveGame`: grace stays undecoded so a shelf does not break when
 /// the operator payload grows.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunningGame {
@@ -607,6 +677,149 @@ pub struct RunningGame {
     /// host that predates the field.
     #[serde(default)]
     pub endable: bool,
+    /// `native` | `gamestream` | `web` | `local`; empty from a host that predates the field.
+    /// `local` is a title the host started on its own screen, with no stream.
+    #[serde(default)]
+    pub plane: String,
+    /// Why a launch on the host's own screen stopped, for a while after it did.
+    #[serde(default)]
+    pub outcome: Option<LaunchVerdict>,
+}
+
+/// A launch that was refused late or died at the start: the host's `LaunchOutcome` id and its
+/// parameters, worded here ([`crate::host_text::word`]).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct LaunchVerdict {
+    pub code: String,
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl LaunchVerdict {
+    /// The sentence for `title`: the host's message in this app's language, `title` filled in
+    /// where the host left it out; a code this build doesn't know reads as "didn't start".
+    pub fn line(&self, title: &str) -> String {
+        let values: Vec<(&str, String)> = (self.params.iter())
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    v.as_str().map_or_else(|| v.to_string(), str::to_string),
+                )
+            })
+            .chain((!self.params.contains_key("title")).then(|| ("title", title.to_string())))
+            .collect();
+        let params: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let fallback = pf_l10n::client::lib_hold_gave_up_not_started(title);
+        crate::host_text::word(&self.code, &params, &fallback)
+    }
+}
+
+/// What asking the host to start a title on its own screen came to
+/// (`POST /api/v1/game/launch`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalLaunch {
+    /// The host took it and starts the title.
+    Started,
+    /// The host already runs it.
+    Running,
+    /// The host's own sentence for why not.
+    Refused(String),
+    /// A host without the route.
+    HostTooOld,
+    Failed(String),
+}
+
+impl LocalLaunch {
+    /// A 2xx is taken: `running: true` in its body means it was already up. Otherwise the
+    /// host's sentence from its `ApiError` body, worded by its code; with none, 404 and 405 mean
+    /// the route is missing and any other status is a failure.
+    pub fn from_reply(code: u16, body: &str) -> LocalLaunch {
+        let running =
+            || serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v["running"] == true);
+        match (code, crate::host_text::api_error(body)) {
+            (200..=299, _) if running() => LocalLaunch::Running,
+            (200..=299, _) => LocalLaunch::Started,
+            (_, Some(m)) => LocalLaunch::Refused(m),
+            (404 | 405, _) => LocalLaunch::HostTooOld,
+            (code, _) => LocalLaunch::Failed(pf_l10n::client::error_mgmt_refused(code)),
+        }
+    }
+
+    /// Whether an answer leaves the host's version open: a refusal with no `code`, which a
+    /// host without the route gives too (401 to a path no device may use).
+    pub fn uncoded(code: u16, body: &str) -> bool {
+        let coded = serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|v| v["code"].as_str().is_some_and(|c| !c.is_empty()));
+        !(200..=299).contains(&code) && !coded
+    }
+
+    /// An uncoded refusal, judged by `host`, the body of `GET /api/v1/host`: a host that does
+    /// not say `local_play: true` has no route, one that does refused for its own reason, and
+    /// no answer is this device's own miss (not paired, unreachable).
+    pub fn judged_by_host(self, host: Result<&[u8], &LibraryError>) -> LocalLaunch {
+        let plays = |body: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v["local_play"] == true)
+        };
+        match host {
+            Ok(body) if plays(body) => self,
+            Ok(_) => LocalLaunch::HostTooOld,
+            Err(e) => LocalLaunch::Failed(e.to_string()),
+        }
+    }
+
+    /// The sentence for a launch that did not happen; `None` when the host took it.
+    pub fn refusal(&self) -> Option<String> {
+        use pf_l10n::client as m;
+        match self {
+            LocalLaunch::Started | LocalLaunch::Running => None,
+            LocalLaunch::Refused(why) => Some(why.clone()),
+            LocalLaunch::HostTooOld => Some(m::error_local_host_too_old().into()),
+            LocalLaunch::Failed(why) => Some(m::dial_connect_failed(why)),
+        }
+    }
+}
+
+/// `POST /api/v1/game/launch` for `app_id` to this device's own host, at
+/// [`LOOPBACK`](crate::trust::local::LOOPBACK) on `mgmt_port` and `stream_port`. The host
+/// starts it on its own screen. An uncoded refusal asks `GET /api/v1/host` once whether the
+/// host has the route at all ([`LocalLaunch::judged_by_host`]). Blocking.
+#[cfg(desktop)]
+pub fn launch_local(
+    mgmt_port: u16,
+    stream_port: u16,
+    identity: &(String, String),
+    pin: [u8; 32],
+    app_id: &str,
+) -> LocalLaunch {
+    let https = match agent(identity, Some(pin)) {
+        Ok(a) => a,
+        Err(e) => return LocalLaunch::Failed(e.to_string()),
+    };
+    let lo = crate::trust::local::LOOPBACK;
+    let api = HostApi::new(lo, mgmt_port, stream_port, identity, Some(pin));
+    let body = serde_json::json!({ "app_id": app_id }).to_string();
+    // The host's game is not this process's child: Windows lets it take the foreground only
+    // when the window in front says so first.
+    #[cfg(windows)]
+    {
+        use windows::Win32::winuser::{AllowSetForegroundWindow, ASFW_ANY};
+        // SAFETY: takes a process id by value and touches no memory of ours.
+        if !unsafe { AllowSetForegroundWindow(ASFW_ANY) }.as_bool() {
+            tracing::debug!("foreground not handed on");
+        }
+    }
+    let json = Some(("application/json", body.as_bytes()));
+    let reply = match api.call(&https, "POST", "/api/v1/game/launch", json) {
+        Ok(r) => r,
+        Err(e) => return LocalLaunch::Failed(e.to_string()),
+    };
+    let said = String::from_utf8_lossy(&reply.body);
+    let answer = LocalLaunch::from_reply(reply.status, &said);
+    if !LocalLaunch::uncoded(reply.status, &said) {
+        return answer;
+    }
+    let host = (api.call(&https, "GET", "/api/v1/host", None)).and_then(Reply::ok);
+    answer.judged_by_host(host.as_deref())
 }
 
 /// One title's download, from `GET /api/v1/status` `downloads[]`.
@@ -680,14 +893,14 @@ impl DownloadProgress {
 
     /// Why a launch that waited on it didn't start the title; `None` while it may still.
     pub fn stopped(&self, title: &str) -> Option<String> {
-        use pf_l10n::client as m;
+        use pf_l10n::host as m;
         Some(match self.state.as_str() {
             "failed" => match self.error.as_deref() {
-                Some(why) => m::lib_download_failed_why(title, why),
-                None => m::lib_download_failed(title),
+                Some(why) => m::launch_download_failed_reason(title, why),
+                None => m::launch_download_failed(title),
             },
-            "cancelled" => m::lib_download_cancelled(title),
-            "paused" => m::lib_download_paused(title),
+            "cancelled" => m::launch_download_cancelled(title),
+            "paused" => m::launch_download_paused(title),
             _ => return None,
         })
     }
@@ -757,7 +970,7 @@ impl InstallAction {
 pub struct TileBadge {
     /// `download`, `pause` or `alert`. Each shell draws its own mark for it.
     pub icon: &'static str,
-    /// `42 %`, `26 GB`, `Not installed`, `Queued`.
+    /// `42%`, `26 GB`, `Not installed`, `Queued`.
     pub text: String,
 }
 
@@ -810,8 +1023,9 @@ pub enum InstallOutcome {
 }
 
 impl InstallOutcome {
-    /// A non-2xx answer: the host's sentence from its `ApiError` body when it sent one,
-    /// worded by its code ([`crate::host_text::api_error`]), else the route is missing.
+    /// A 2xx is done. Otherwise the host's sentence from its `ApiError` body when it sent one,
+    /// worded by its code ([`crate::host_text::api_error`]); with none, 401/404/405 mean the
+    /// route is missing and any other status is a failure.
     pub fn from_reply(code: u16, body: &str) -> InstallOutcome {
         match (code, crate::host_text::api_error(body)) {
             (200..=299, _) => InstallOutcome::Done,
@@ -843,7 +1057,7 @@ impl InstallOutcome {
 }
 
 /// Ask the host to start, resume, pause or remove a title's download. Blocking.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn change_install(
     addr: &str,
     mgmt_port: u16,
@@ -941,6 +1155,17 @@ impl GameEnd {
         }
     }
 
+    /// The outcome as an id, for a plugin that words it in its own language.
+    pub fn id(&self) -> &'static str {
+        match self {
+            GameEnd::Ended => "ended",
+            GameEnd::NotRunning => "not_running",
+            GameEnd::Unsupported => "unsupported",
+            GameEnd::Expired => "expired",
+            GameEnd::Failed(_) => "failed",
+        }
+    }
+
     /// The player-facing line. The Swift, Kotlin and web clients use the same words.
     pub fn notice(&self, title: &str) -> String {
         use pf_l10n::client as m;
@@ -956,7 +1181,7 @@ impl GameEnd {
 
 /// `POST /api/v1/game/end` for one title, live session included. The host ends
 /// it only if this device launched it. Blocking.
-#[cfg(all(feature = "desktop", any(target_os = "linux", windows)))]
+#[cfg(fetch)]
 pub fn end_game(
     addr: &str,
     mgmt_port: u16,
@@ -980,7 +1205,7 @@ pub fn end_game(
 
 /// `/status` slice the shelf needs. Other operator fields stay undecoded so a
 /// schema change there cannot break the library screen.
-#[cfg(desktop)]
+#[cfg(fetch)]
 #[derive(Deserialize, Default)]
 pub struct HostStatus {
     #[serde(default)]
@@ -996,7 +1221,7 @@ pub struct HostStatus {
 
 /// `GET {path}` on the host's mgmt API, decoded. Any miss (unreachable, an older host
 /// without the route, an unknown shape) is `T::default()`, never an error.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub(crate) fn get_json<T: serde::de::DeserializeOwned + Default>(
     addr: &str,
     mgmt_port: u16,
@@ -1018,7 +1243,7 @@ pub(crate) fn get_json<T: serde::de::DeserializeOwned + Default>(
 /// `GET /api/v1/status` `games[]`. Best-effort: older host, unreachable, or
 /// unknown shape → empty list, never an error. A missing Resume badge is
 /// cheaper than failing the library screen.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn fetch_running(
     addr: &str,
     mgmt_port: u16,
@@ -1030,7 +1255,7 @@ pub fn fetch_running(
 }
 
 /// `GET /api/v1/status`. Best-effort, as [`fetch_running`].
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn fetch_status(
     addr: &str,
     mgmt_port: u16,
@@ -1042,24 +1267,241 @@ pub fn fetch_status(
     get_json::<HostStatus>(addr, mgmt_port, stream_port, identity, pin, path)
 }
 
+/// One step of a shelf's open, in the order [`open_shelf`] hands them out.
+#[derive(Debug)]
+pub enum ShelfStep<'a> {
+    /// The catalog this device last stored for the shelf, before the host is asked.
+    Cached(&'a [GameEntry]),
+    /// The host is being woken: after the first magic packet, then after each silent ask.
+    Waking,
+    /// The host's catalog, already stored on disk.
+    Live(&'a [GameEntry]),
+    /// What the host has up, read after its catalog.
+    Running(&'a [RunningGame]),
+    /// The host did not answer with a catalog; the cached shelf stays.
+    Offline(&'a LibraryError),
+    /// The host did not answer with a catalog, and none is cached.
+    Failed(&'a LibraryError),
+}
+
+/// What an open of a shelf reaches outside itself: the host, the magic packet and the clock.
+/// [`open_shelf`] hands in the real ones; the shelf table hands in a script.
+#[cfg(any(desktop, test))]
+struct ShelfIo<'o> {
+    /// The host's catalog, stored on disk when it answers.
+    catalog: &'o mut dyn FnMut() -> Result<Vec<GameEntry>, LibraryError>,
+    running: &'o mut dyn FnMut() -> Vec<RunningGame>,
+    /// A magic packet to these MACs.
+    packet: &'o mut dyn FnMut(&[String]),
+    /// How long the open has run.
+    elapsed: &'o mut dyn FnMut() -> Duration,
+    sleep: &'o mut dyn FnMut(Duration),
+}
+
+/// [`open_shelf`] over `io`. `cached` is the stored catalog; an empty one is none.
+#[cfg(any(desktop, test))]
+fn open_on(
+    host: &crate::connect::HostTarget,
+    cached: Option<Vec<GameEntry>>,
+    wake: bool,
+    io: ShelfIo<'_>,
+    each: &mut dyn FnMut(ShelfStep) -> bool,
+) {
+    use crate::connect::{WAKE_RESEND_SECS, WAKE_TIMEOUT_SECS};
+    let cached = cached.filter(|games| !games.is_empty());
+    if let Some(games) = &cached {
+        if !each(ShelfStep::Cached(games)) {
+            return;
+        }
+    }
+    let waking = wake && !host.mac.is_empty();
+    if waking {
+        (io.packet)(&host.mac);
+        if !each(ShelfStep::Waking) {
+            return;
+        }
+    }
+    let resend = Duration::from_secs(WAKE_RESEND_SECS);
+    let mut sent = Duration::ZERO;
+    let answer = loop {
+        let e = match (io.catalog)() {
+            Ok(games) => break Ok(games),
+            Err(e) => e,
+        };
+        // A refusal stays a refusal however long it is asked: only silence is waited out.
+        let silent = matches!(e, LibraryError::Unreachable(_));
+        if !waking || !silent || (io.elapsed)() >= Duration::from_secs(WAKE_TIMEOUT_SECS) {
+            break Err(e);
+        }
+        if !each(ShelfStep::Waking) {
+            return;
+        }
+        if (io.elapsed)().saturating_sub(sent) >= resend {
+            (io.packet)(&host.mac);
+            sent = (io.elapsed)();
+        }
+        (io.sleep)(resend);
+    };
+    match &answer {
+        Ok(games) => {
+            if each(ShelfStep::Live(games)) {
+                each(ShelfStep::Running(&(io.running)()));
+            }
+        }
+        Err(e) if cached.is_some() => {
+            each(ShelfStep::Offline(e));
+        }
+        Err(e) => {
+            each(ShelfStep::Failed(e));
+        }
+    }
+}
+
+/// Open `host`'s shelf as `profile`, on this thread: the cached catalog first, then the host's,
+/// stored on disk, then what the host has up. With `wake` (Auto-wake) and a MAC on the target,
+/// a magic packet goes out first, and a silent host is asked again every [`WAKE_RESEND_SECS`]
+/// for [`WAKE_TIMEOUT_SECS`]; a refusal is asked once. `each` takes every step and returns
+/// `false` once a newer open owns the shelf, which ends this one. Answers the host catalog's
+/// `event_seq`, where [`watch_shelf`] starts; `None` without a live catalog or from a host
+/// without the change route.
+///
+/// [`WAKE_RESEND_SECS`]: crate::connect::WAKE_RESEND_SECS
+/// [`WAKE_TIMEOUT_SECS`]: crate::connect::WAKE_TIMEOUT_SECS
+#[cfg(desktop)]
+pub fn open_shelf(
+    host: &crate::connect::HostTarget,
+    profile: Option<&str>,
+    identity: &(String, String),
+    wake: bool,
+    mut each: impl FnMut(ShelfStep) -> bool,
+) -> Option<u64> {
+    let fp = host.pin();
+    let pin = fp.and_then(crate::trust::parse_hex32);
+    let mgmt = host.mgmt_port.unwrap_or(DEFAULT_MGMT_PORT);
+    let cached = fp.and_then(|fp| crate::library_cache::load(fp, profile));
+    let api = host.api(identity);
+    let started = Instant::now();
+    let mut seq = None;
+    {
+        let io = ShelfIo {
+            catalog: &mut || {
+                let (games, served, at) = api.fetch_games_with_seq(profile)?;
+                // Stored before the shelf shows it: a title's launch reads its overrides here.
+                if let Some(fp) = fp {
+                    crate::library_cache::store(fp, served, &games);
+                }
+                seq = at;
+                Ok(games)
+            },
+            running: &mut || fetch_running(&host.addr, mgmt, host.port, identity, pin),
+            packet: &mut |macs| crate::wol::wake(macs, host.addr.parse().ok()),
+            elapsed: &mut || started.elapsed(),
+            sleep: &mut std::thread::sleep,
+        };
+        open_on(host, cached.map(|c| c.games), wake, io, &mut each);
+    }
+    seq
+}
+
+/// How long a refetch that failed after a change waits before it is tried again.
+#[cfg(any(desktop, test))]
+const REFETCH_RETRY: Duration = Duration::from_secs(5);
+
+/// What [`watch_shelf`] reaches outside itself: the watch, the host's catalog and the clock.
+#[cfg(any(desktop, test))]
+struct WatchIo<'o> {
+    /// The watch's next answer, within a second.
+    next: &'o mut dyn FnMut() -> punktfunk_core::client::library_watch::Next,
+    /// The host's catalog, stored on disk when it answers.
+    catalog: &'o mut dyn FnMut() -> Result<Vec<GameEntry>, LibraryError>,
+    elapsed: &'o mut dyn FnMut() -> Duration,
+}
+
+/// [`watch_shelf`] over `io`, until `live` turns false, the watch stops, or `each` declines.
+#[cfg(any(desktop, test))]
+fn watch_on(io: WatchIo<'_>, live: &dyn Fn() -> bool, each: &mut dyn FnMut(&[GameEntry]) -> bool) {
+    use punktfunk_core::client::library_watch::Next;
+    // When the refetch a change asked for is due: at once, or after a failed one.
+    let mut owed: Option<Duration> = None;
+    while live() {
+        match (io.next)() {
+            Next::Unsupported => return,
+            Next::Changed => owed = Some((io.elapsed)()),
+            Next::Idle => {}
+        }
+        if owed.is_none_or(|due| (io.elapsed)() < due) {
+            continue;
+        }
+        match (io.catalog)() {
+            Err(e) => {
+                tracing::debug!(error = %e, "library not fetched after a change; trying again");
+                owed = Some((io.elapsed)() + REFETCH_RETRY);
+            }
+            Ok(games) => {
+                owed = None;
+                // An empty answer keeps the shelf: it is a host between scans more often than
+                // a library with nothing in it.
+                if !games.is_empty() && (!live() || !each(&games)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Watches `host`'s library from `since`, the seq [`open_shelf`] answered, on this thread. On
+/// each change the catalog is fetched again as `profile`, quietly: no cached step, no wake, and
+/// nothing on screen when it fails, which is tried again shortly. A catalog with titles is
+/// stored on disk and handed to `each`; an empty one keeps the shelf. Ends once `live` turns
+/// false or `each` returns false, which a shell does when a newer open owns the shelf, or when
+/// the host refuses the watch or no watch opens.
+#[cfg(desktop)]
+pub fn watch_shelf(
+    host: &crate::connect::HostTarget,
+    profile: Option<&str>,
+    identity: &(String, String),
+    since: u64,
+    live: impl Fn() -> bool,
+    mut each: impl FnMut(&[GameEntry]) -> bool,
+) {
+    let api = host.api(identity);
+    let Some(mut watch) = api.watch(since) else {
+        return;
+    };
+    let fp = host.pin();
+    let started = Instant::now();
+    let io = WatchIo {
+        next: &mut || watch.next(Duration::from_secs(1)),
+        catalog: &mut || {
+            let (games, served, _) = api.fetch_games_with_seq(profile)?;
+            if let Some(fp) = fp {
+                crate::library_cache::store(fp, served, &games);
+            }
+            Ok(games)
+        },
+        elapsed: &mut || started.elapsed(),
+    };
+    watch_on(io, &live, &mut each);
+}
+
 /// A process-wide list per host fingerprint, so every tile, shelf and menu reading it
 /// agrees. [`FpCache::refresh`] fetches on a worker at most once a `ttl`, stamping the
 /// entry before the request so a hung host cannot spawn a worker per tick.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub(crate) struct FpCache<T> {
     map: std::sync::OnceLock<Mutex<FpEntries<T>>>,
     ttl: Duration,
     thread: &'static str,
 }
 
-#[cfg(desktop)]
+#[cfg(fetch)]
 type FpEntries<T> = std::collections::HashMap<String, (Instant, Vec<T>)>;
 
 /// A best-effort mgmt GET: address, mgmt port, stream port, identity, pin.
-#[cfg(desktop)]
+#[cfg(fetch)]
 type FpFetch<T> = fn(&str, u16, u16, &(String, String), Option<[u8; 32]>) -> Vec<T>;
 
-#[cfg(desktop)]
+#[cfg(fetch)]
 impl<T: Clone + Send + 'static> FpCache<T> {
     pub(crate) const fn new(ttl: Duration, thread: &'static str) -> Self {
         FpCache {
@@ -1139,10 +1581,10 @@ impl<T: Clone + Send + 'static> FpCache<T> {
 /// 20 s. What a host has up changes minute to minute, unlike the grants
 /// [`crate::host_actions::TTL`] governs — but a home carousel ticks far faster
 /// than that, so this is the rate limit, not the display cadence.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub const RUNNING_TTL: Duration = Duration::from_secs(20);
 
-#[cfg(desktop)]
+#[cfg(fetch)]
 static RUNNING: FpCache<RunningGame> = FpCache::new(RUNNING_TTL, "punktfunk-nowplaying");
 
 /// The title to name on a host tile: what this host last said it has up.
@@ -1150,7 +1592,7 @@ static RUNNING: FpCache<RunningGame> = FpCache::new(RUNNING_TTL, "punktfunk-nowp
 /// Empty until [`refresh_running`] answers, for a host running nothing, and for
 /// one whose entry carries no title — a shell renders the empty string as "no
 /// line", which is also the right answer for a host too old to be asked.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn now_playing(fp_hex: &str) -> String {
     RUNNING
         .get(fp_hex)
@@ -1162,14 +1604,31 @@ pub fn now_playing(fp_hex: &str) -> String {
 
 /// Ask the host what it has up unless [`RUNNING_TTL`] says the last answer still
 /// stands. Idempotent; call it on whatever tick a shell already refreshes host rows on.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn refresh_running(addr: &str, mgmt_port: u16, stream_port: u16, fp_hex: &str) {
     let ports = (mgmt_port, stream_port);
     RUNNING.refresh(addr, ports, fp_hex, fetch_running, RunningGame::is_up);
 }
 
+/// Keep each paired host that `online` says answers warm: its own actions, its screens and
+/// what it has up, asked at the port `mgmt_port` names, so a menu, a page or a status is built
+/// from a settled answer. Every cache is TTL-gated and fetches on a worker.
+#[cfg(fetch)]
+pub fn refresh_host_state(
+    hosts: &[crate::trust::KnownHost],
+    online: impl Fn(&crate::trust::KnownHost) -> bool,
+    mgmt_port: impl Fn(&crate::trust::KnownHost) -> u16,
+) {
+    for k in hosts.iter().filter(|k| k.paired && online(k)) {
+        let mgmt = mgmt_port(k);
+        crate::host_actions::refresh(&k.addr, mgmt, k.port, &k.fp_hex);
+        crate::display_targets::refresh(&k.addr, mgmt, k.port, &k.fp_hex);
+        refresh_running(&k.addr, mgmt, k.port, &k.fp_hex);
+    }
+}
+
 /// What this host last said it has up, from the [`refresh_running`] cache.
-#[cfg(all(feature = "desktop", any(target_os = "linux", windows)))]
+#[cfg(fetch)]
 pub fn running(fp_hex: &str) -> Vec<RunningGame> {
     RUNNING.get(fp_hex)
 }
@@ -1177,7 +1636,7 @@ pub fn running(fp_hex: &str) -> Vec<RunningGame> {
 /// Drop what this host said — the caller just ended a session on it, so the
 /// answer is about to change and the next tick must ask rather than wait out
 /// [`RUNNING_TTL`].
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn invalidate_running(fp_hex: &str) {
     RUNNING.invalidate(fp_hex);
 }
@@ -1185,13 +1644,13 @@ pub fn invalidate_running(fp_hex: &str) {
 /// 16 MiB. Steam heroes are a few MB; larger is not an image for the decoder.
 /// [`crate::art_cache`] holds the same ceiling, so disk never serves what the
 /// network would have refused.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub(crate) const ART_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Host-origin URLs (under [`HostApi::base`]) go over `api` with the pinned mTLS agent; the art
 /// proxy requires the paired cert. Any other origin (custom-entry CDN) uses ureq's default
 /// agent: webpki trust, no client cert.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn fetch_art(api: &HostApi, pinned: &ureq::Agent, url: &str) -> Result<Vec<u8>, LibraryError> {
     let base = api.base();
     if let Some(path) = url.strip_prefix(&base).filter(|p| p.starts_with('/')) {
@@ -1206,11 +1665,8 @@ pub fn fetch_art(api: &HostApi, pinned: &ureq::Agent, url: &str) -> Result<Vec<u
         .build()
         .call()
         .map_err(classify)?;
-    // ureq 3's default body cap is below a legitimate Steam hero; raise it.
-    resp.body_mut()
-        .with_config()
-        .limit(ART_MAX_BYTES)
-        .read_to_vec()
+    // ureq 3 reads at most 10 MiB by default; `ART_MAX_BYTES` is this call's ceiling.
+    pf_update_check::body::read_capped(&mut resp, ART_MAX_BYTES)
         .map_err(|e| LibraryError::Unreachable(format!("read image: {e}")))
 }
 
@@ -1240,10 +1696,9 @@ pub fn spawn_art_fetch(
                     return;
                 };
                 loop {
-                    // Asked before every request, not only on a hit: a title whose posters all
-                    // miss never reaches `send_blocking`, so a run of misses used to grind
-                    // through the whole queue against a page that had already been closed —
-                    // or a host that had gone away.
+                    // Checked before every job, not only after a hit: a title whose posters all
+                    // miss never reaches `send_blocking`, so a run of misses would otherwise
+                    // grind through the whole queue after the page closed.
                     if tx.is_closed() {
                         return;
                     }
@@ -1407,7 +1862,7 @@ impl<H> Drop for ArtPool<H> {
     }
 }
 
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub(crate) fn classify(e: ureq::Error) -> LibraryError {
     // `PinVerify`'s fingerprint-mismatch error, and only that: a broader cert arm would also
     // catch unrelated TLS failures. The pinned connector hands it back inside an io error.
@@ -1470,9 +1925,21 @@ mod tests {
         );
     }
 
+    /// A host with no pin has no certificate to be checked against: no call goes out, and the
+    /// caller reads it as not paired, whatever the identity holds.
+    #[cfg(fetch)]
+    #[test]
+    fn a_management_call_needs_the_hosts_pin() {
+        let identity = (String::new(), String::new());
+        assert!(matches!(
+            agent(&identity, None),
+            Err(LibraryError::NotPaired)
+        ));
+    }
+
     /// A changed host certificate is a pin mismatch however ureq wraps it, never a host that
     /// could not be reached.
-    #[cfg(desktop)]
+    #[cfg(fetch)]
     #[test]
     fn a_failed_pin_is_a_pin_mismatch() {
         let pin = || {
@@ -1504,6 +1971,249 @@ mod tests {
 
     fn row(json: &str) -> RunningGame {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// One open over a scripted host: each ask takes 8 s and pops the next answer (`Ok(n)` is a
+    /// catalog of `n` titles), a sleep moves the clock, and `each` refuses its call number
+    /// `stop`, counted from 0. The steps seen, a repeat shown once, the asks made, and the second
+    /// each packet went out at.
+    fn open_script(
+        cached: Option<usize>,
+        (wake, mac): (bool, bool),
+        answers: Vec<Result<usize, LibraryError>>,
+        stop: Option<usize>,
+    ) -> (Vec<String>, usize, Vec<u64>) {
+        let titles = |n: usize| -> Vec<GameEntry> {
+            let title =
+                |i| serde_json::json!({"id": format!("t{i}"), "store": "steam", "title": "T"});
+            (0..n)
+                .map(|i| serde_json::from_value(title(i)).unwrap())
+                .collect()
+        };
+        let mut host = crate::connect::HostTarget::typed("Desk".into(), "10.0.0.5".into(), 47984);
+        if mac {
+            host.mac = vec!["aa:bb:cc:dd:ee:ff".into()];
+        }
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut answers = std::collections::VecDeque::from(answers);
+        let (mut asks, mut packets, mut steps, mut calls) = (0, Vec::new(), Vec::new(), 0);
+        let io = ShelfIo {
+            catalog: &mut || {
+                asks += 1;
+                clock.set(clock.get() + Duration::from_secs(8));
+                answers
+                    .pop_front()
+                    .expect("an answer for each ask")
+                    .map(titles)
+            },
+            running: &mut || vec![row(r#"{"app_id":"t0","state":"running"}"#)],
+            // The packet goes to the MACs of the target the shelf opens (d6601f7ebc).
+            packet: &mut |macs| {
+                assert_eq!(macs, host.mac);
+                packets.push(clock.get().as_secs());
+            },
+            elapsed: &mut || clock.get(),
+            sleep: &mut |d| clock.set(clock.get() + d),
+        };
+        open_on(&host, cached.map(titles), wake, io, &mut |step| {
+            let label = match step {
+                ShelfStep::Cached(g) => format!("cached {}", g.len()),
+                ShelfStep::Waking => "waking".into(),
+                ShelfStep::Live(g) => format!("live {}", g.len()),
+                ShelfStep::Running(r) => format!("running {}", r.len()),
+                ShelfStep::Offline(_) => "offline".into(),
+                ShelfStep::Failed(_) => "failed".into(),
+            };
+            if steps.last() != Some(&label) {
+                steps.push(label);
+            }
+            calls += 1;
+            stop != Some(calls - 1)
+        });
+        (steps, asks, packets)
+    }
+
+    /// Every open of a shelf, against a host that answers, stays silent or refuses. A row: why,
+    /// the cached titles, (Auto-wake, a MAC), the host's answers, the step a newer open refuses,
+    /// then the steps seen, the asks and the second each packet went out at.
+    #[test]
+    fn open_shelf_table() {
+        let silent = || Err(LibraryError::Unreachable("no route to host".into()));
+        let (off, on, no_mac) = ((false, true), (true, true), (true, false));
+        let rows = vec![
+            (
+                "the cached shelf, then the host's, then what it has up",
+                (Some(2), off, vec![Ok(3)], None),
+                (vec!["cached 2", "live 3", "running 1"], 1, vec![]),
+            ),
+            (
+                "Auto-wake off: no packet, one ask, the cached shelf stays (7d3e2605d8)",
+                (Some(2), off, vec![silent()], None),
+                (vec!["cached 2", "offline"], 1, vec![]),
+            ),
+            (
+                "no MAC: no packet, one ask",
+                (None, no_mac, vec![silent()], None),
+                (vec!["failed"], 1, vec![]),
+            ),
+            (
+                "an empty cache is no cache",
+                (Some(0), off, vec![silent()], None),
+                (vec!["failed"], 1, vec![]),
+            ),
+            (
+                "a silent waking host is asked across the wake window",
+                (Some(1), on, (0..7).map(|_| silent()).collect(), None),
+                (
+                    vec!["cached 1", "waking", "offline"],
+                    7,
+                    vec![0, 8, 22, 36, 50, 64, 78],
+                ),
+            ),
+            (
+                "a waking host that answers fills the shelf",
+                (Some(1), on, vec![silent(), silent(), Ok(4)], None),
+                (
+                    vec!["cached 1", "waking", "live 4", "running 1"],
+                    3,
+                    vec![0, 8, 22],
+                ),
+            ),
+            (
+                "a refusal is not waited out",
+                (None, on, vec![Err(LibraryError::NotPaired)], None),
+                (vec!["waking", "failed"], 1, vec![0]),
+            ),
+            (
+                "an error status is not waited out either",
+                (Some(1), on, vec![Err(LibraryError::Http(500))], None),
+                (vec!["cached 1", "waking", "offline"], 1, vec![0]),
+            ),
+            (
+                "a newer open ends this one before it asks",
+                (Some(2), on, vec![], Some(0)),
+                (vec!["cached 2"], 0, vec![]),
+            ),
+            (
+                "a newer open ends a wait before its first ask",
+                (None, on, vec![], Some(0)),
+                (vec!["waking"], 0, vec![0]),
+            ),
+            (
+                "a newer open ends a wait between its asks",
+                (None, on, vec![silent()], Some(1)),
+                (vec!["waking"], 1, vec![0]),
+            ),
+            (
+                "a newer open drops what the host has up (3aa204daa2)",
+                (None, off, vec![Ok(2)], Some(0)),
+                (vec!["live 2"], 1, vec![]),
+            ),
+        ];
+        for (why, (cached, wake, answers, stop), (steps, asks, packets)) in rows {
+            let steps = steps.into_iter().map(String::from).collect();
+            let seen = open_script(cached, wake, answers, stop);
+            assert_eq!(seen, (steps, asks, packets), "{why}");
+        }
+    }
+
+    /// One watch over a script: each tick is one answer of the watch and one second, the watch
+    /// ends with the script, an ask pops the next catalog (`Ok(n)` is `n` titles), and `each`
+    /// declines its call number `stop`. The sizes handed on, and the second of each ask.
+    fn watch_script(
+        ticks: &str,
+        catalogs: Vec<Result<usize, LibraryError>>,
+        stop: Option<usize>,
+    ) -> (Vec<usize>, Vec<u64>) {
+        use punktfunk_core::client::library_watch::Next;
+        let ticks: Vec<Next> = (ticks.chars())
+            .map(|c| match c {
+                'c' => Next::Changed,
+                'u' => Next::Unsupported,
+                _ => Next::Idle,
+            })
+            .collect();
+        let titles = |n: usize| -> Vec<GameEntry> {
+            let title =
+                |i| serde_json::json!({"id": format!("t{i}"), "store": "custom", "title": "T"});
+            (0..n)
+                .map(|i| serde_json::from_value(title(i)).unwrap())
+                .collect()
+        };
+        let clock = std::cell::Cell::new(0usize);
+        let mut catalogs = std::collections::VecDeque::from(catalogs);
+        let (mut asks, mut shown) = (Vec::new(), Vec::new());
+        let io = WatchIo {
+            next: &mut || {
+                clock.set(clock.get() + 1);
+                ticks[clock.get() - 1]
+            },
+            catalog: &mut || {
+                asks.push(clock.get() as u64);
+                catalogs
+                    .pop_front()
+                    .expect("a catalog for each ask")
+                    .map(titles)
+            },
+            elapsed: &mut || Duration::from_secs(clock.get() as u64),
+        };
+        watch_on(io, &|| clock.get() < ticks.len(), &mut |games| {
+            shown.push(games.len());
+            stop != Some(shown.len() - 1)
+        });
+        (shown, asks)
+    }
+
+    /// Every change refetches once, a failure is tried again after [`REFETCH_RETRY`], an empty
+    /// answer keeps the shelf, and a refusing host or a gone shelf ends the watch.
+    #[test]
+    fn watch_shelf_table() {
+        let silent = || Err(LibraryError::Unreachable("no route to host".into()));
+        let rows = vec![
+            (
+                "a change refetches",
+                ("..c..", vec![Ok(3)], None),
+                (vec![3], vec![3]),
+            ),
+            (
+                "no change, no ask",
+                (".....", vec![], None),
+                (vec![], vec![]),
+            ),
+            (
+                "two changes, two asks",
+                ("c.c..", vec![Ok(2), Ok(4)], None),
+                (vec![2, 4], vec![1, 3]),
+            ),
+            (
+                "a failed ask is tried again five seconds later",
+                ("c........", vec![silent(), Ok(5)], None),
+                (vec![5], vec![1, 6]),
+            ),
+            (
+                "a change during the wait asks at once",
+                ("c.c......", vec![silent(), Ok(5)], None),
+                (vec![5], vec![1, 3]),
+            ),
+            (
+                "an empty answer keeps the shelf",
+                ("c..", vec![Ok(0)], None),
+                (vec![], vec![1]),
+            ),
+            (
+                "a host without the route stops the watch",
+                ("u.c..", vec![], None),
+                (vec![], vec![]),
+            ),
+            (
+                "a gone shelf stops the watch",
+                ("c.c..", vec![Ok(2)], Some(0)),
+                (vec![2], vec![1]),
+            ),
+        ];
+        for (why, (ticks, catalogs, stop), want) in rows {
+            assert_eq!(watch_script(ticks, catalogs, stop), want, "{why}");
+        }
     }
 
     /// Only a game this device launched and still streams is the in-stream End game's.
@@ -1547,7 +2257,7 @@ mod tests {
         assert_eq!(human_bytes(512_000), "512 kB");
     }
 
-    #[cfg(desktop)]
+    #[cfg(fetch)]
     #[test]
     fn status_downloads_decode_beside_the_games_and_an_older_host_sends_none() {
         let json = r#"{"games":[{"app_id":"custom:a","state":"launching"}],
@@ -1712,7 +2422,7 @@ mod tests {
                 r#"{"message":"not the envelope"}"#,
                 InstallAction::Pause
             ),
-            "Couldn't pause Quail \u{2014} the host refused it (500)"
+            "Couldn't pause Quail's download \u{2014} the host refused the request (500)"
         );
     }
 
@@ -1727,6 +2437,102 @@ mod tests {
             GameEnd::NotRunning.notice("Hades"),
             "Hades isn't running anymore."
         );
+    }
+
+    /// A plugin words each outcome by its id; no two share one.
+    #[test]
+    fn a_game_end_has_an_id_for_each_outcome() {
+        let all = [
+            GameEnd::Ended,
+            GameEnd::NotRunning,
+            GameEnd::Unsupported,
+            GameEnd::Expired,
+            GameEnd::Failed("why".into()),
+        ];
+        let ids: Vec<_> = all.iter().map(GameEnd::id).collect();
+        assert_eq!(
+            ids,
+            ["ended", "not_running", "unsupported", "expired", "failed"]
+        );
+    }
+
+    /// A launch on this device reads every answer of the route: taken, already up, the host's
+    /// coded sentence, an old host's bare 404 or 405, anything else a failure.
+    #[test]
+    fn a_local_launch_reads_each_answer_of_the_route() {
+        let from = LocalLaunch::from_reply;
+        assert_eq!(from(202, r#"{"via":"host"}"#), LocalLaunch::Started);
+        assert_eq!(from(202, r#"{"via":"steam"}"#), LocalLaunch::Started);
+        assert_eq!(
+            from(200, r#"{"via":"host","running":true}"#),
+            LocalLaunch::Running
+        );
+        let coded = r#"{"error":"This game is no longer in the library.","code":"local_no_such_game","params":{}}"#;
+        assert_eq!(
+            from(404, coded),
+            LocalLaunch::Refused("This game is no longer in the library.".into())
+        );
+        assert_eq!(from(404, ""), LocalLaunch::HostTooOld);
+        assert_eq!(from(405, "<html></html>"), LocalLaunch::HostTooOld);
+        assert_eq!(
+            from(500, ""),
+            LocalLaunch::Failed("the host refused the request (500)".into())
+        );
+        assert_eq!(LocalLaunch::Started.refusal(), None);
+        assert_eq!(LocalLaunch::Running.refusal(), None);
+        assert_eq!(
+            LocalLaunch::HostTooOld.refusal().as_deref(),
+            Some("Update Punktfunk on this device to play here.")
+        );
+    }
+
+    /// An uncoded refusal, as a host without the route gives one, asks the host what it is: no
+    /// `local_play` is an old host, `local_play` keeps the refusal, no answer is this device's
+    /// miss. A coded refusal or a 2xx never asks.
+    #[test]
+    fn an_uncoded_refusal_is_judged_by_what_the_host_says_it_is() {
+        let old =
+            r#"{"error":"missing or invalid credentials (a paired device, or a bearer token)"}"#;
+        assert!(LocalLaunch::uncoded(401, old));
+        assert!(LocalLaunch::uncoded(404, ""));
+        let coded = r#"{"error":"No desk.","code":"local_no_desk","params":{}}"#;
+        assert!(!LocalLaunch::uncoded(409, coded));
+        assert!(!LocalLaunch::uncoded(202, "{}"));
+
+        let refused = LocalLaunch::from_reply(401, old);
+        let judged = |host: Result<&[u8], &LibraryError>| refused.clone().judged_by_host(host);
+        assert_eq!(
+            judged(Ok(br#"{"name":"Desk"}"#)),
+            LocalLaunch::HostTooOld,
+            "a host that does not say local_play"
+        );
+        assert_eq!(judged(Ok(br#"{"local_play":true}"#)), refused);
+        assert_eq!(
+            judged(Err(&LibraryError::NotPaired)),
+            LocalLaunch::Failed(
+                "the host doesn't recognize this device, so pair with it first".into()
+            )
+        );
+    }
+
+    /// A row's outcome words the host's launch id with the title filled in; an id this build
+    /// doesn't know still says the title didn't start.
+    #[test]
+    fn a_launch_outcome_reads_in_this_apps_words() {
+        let local = row(
+            r#"{"app_id":"rom-manager:a","state":"exited","plane":"local",
+            "outcome":{"code":"launch_download_failed","params":{}}}"#,
+        );
+        assert_eq!(local.plane, "local");
+        let outcome = local.outcome.expect("decoded");
+        assert_eq!(outcome.line("Quail"), "Quail didn't download.");
+        let unknown = LaunchVerdict {
+            code: "launch_from_the_future".into(),
+            ..Default::default()
+        };
+        assert_eq!(unknown.line("Quail"), "The host didn't start Quail.");
+        let old = row(r#"{"app_id":"steam:1","state":"running"}"#);
+        assert!(old.outcome.is_none() && old.plane.is_empty());
     }
 
     #[test]
@@ -1777,7 +2583,7 @@ mod tests {
         );
     }
 
-    #[cfg(desktop)]
+    #[cfg(fetch)]
     #[test]
     fn running_games_decode_and_untracked_counts_as_up() {
         // Host `/status` shape: extra operator fields present; typed command omits `app_id`.
@@ -1925,6 +2731,8 @@ mod tests {
         #[serde(rename = "as")]
         served: Option<String>,
         ids: Option<Vec<String>>,
+        #[serde(default)]
+        event_seq: Option<u64>,
     }
 
     #[test]
@@ -1934,18 +2742,23 @@ mod tests {
         assert!(!v.cases.is_empty());
         for c in v.cases {
             let mut asked = Vec::new();
-            let shown = fetch_catalog(c.pick.as_deref(), |path| {
+            let shown = fetch_catalog_with_seq(c.pick.as_deref(), |path| {
                 asked.push(path.to_string());
                 Ok(c.host.get(path).map_or((404, Vec::new()), |a| {
                     (a.status, a.body.to_string().into_bytes())
                 }))
             });
             assert_eq!(asked, c.expect.asked, "{}: asked", c.name);
-            let served = shown.as_ref().ok().and_then(|(_, p)| p.map(str::to_string));
+            let served = shown
+                .as_ref()
+                .ok()
+                .and_then(|(_, p, _)| p.map(str::to_string));
             assert_eq!(served, c.expect.served, "{}: as", c.name);
+            let seq = shown.as_ref().ok().and_then(|(.., seq)| *seq);
+            assert_eq!(seq, c.expect.event_seq, "{}: event_seq", c.name);
             let shown = shown
                 .ok()
-                .map(|(g, _)| g.into_iter().map(|g| g.id).collect());
+                .map(|(g, ..)| g.into_iter().map(|g| g.id).collect());
             assert_eq!(shown, c.expect.ids, "{}: ids", c.name);
         }
     }
@@ -1990,6 +2803,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(host_line(&beyond), None, "the option alone shows nothing");
+    }
+
+    /// `host_line` in `clients/shared/game-override-vectors.json`: the order every client joins.
+    #[test]
+    fn the_host_line_joins_in_the_shared_order() {
+        let raw = include_str!("../../../../clients/shared/game-override-vectors.json");
+        let file: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for row in file["host_line"].as_array().unwrap() {
+            let o: GameOverrides = serde_json::from_value(row["overrides"].clone()).unwrap();
+            let part = |p: &str| match p {
+                "name" => o.name.clone(),
+                "mode" => Some(format!("{}p{}", o.lines.unwrap(), o.hz.unwrap())),
+                "hdr" => override_value(&o, "hdr_enabled"),
+                "gamepad" => override_value(&o, "gamepad"),
+                _ => panic!("unknown part {p}"),
+            };
+            let parts: Vec<String> = row["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| part(p.as_str().unwrap()).unwrap())
+                .collect();
+            let want = pf_l10n::client::lib_host_override(parts.join(", "));
+            assert_eq!(host_line(&o), Some(want), "{}", row["name"]);
+        }
     }
 
     /// A catalog entry keeps the host's overrides through the cache's write and read.

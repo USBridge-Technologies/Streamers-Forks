@@ -1,11 +1,15 @@
-//! The commands of a seat on a person's own Linux account: the supervisor, never the door,
-//! decides which device opens the person's desktop (CONTRACT §4, rules in [`crate::unlock`]).
+//! The commands for a seat on a person's own Linux account. The supervisor decides which device
+//! opens the person's desktop; the door never does. The multi-seat contract page lists the
+//! commands under "Who opens a person's seat". The rules are in [`crate::unlock`].
 //!
-//! A password goes through the attempt limits and the PAM child outside `ops`, then everything it
-//! rested on is read again under `ops`, where a stopped session is started through the same path
-//! as a `start` and the device is let on once it runs. A key proof costs its device's allowance
-//! alone and never reaches PAM. Every unlock writes one `punktfunk::audit` line; nothing in it,
-//! or in any other line, carries the secret.
+//! A password unlock runs in two parts. First, outside `ops`, the password passes the attempt
+//! limits and the PAM child checks it. Then, under `ops`, every fact the first part relied on is
+//! read again, a stopped session is started the same way `start` starts it, and the device is
+//! let on once the session runs.
+//!
+//! A key proof counts only against its own device's allowance and never reaches PAM. Every
+//! unlock writes one `punktfunk::audit` log line. No log line, that one included, carries a
+//! secret.
 
 use super::{not_found, SeatService};
 use crate::attempts::Target;
@@ -49,13 +53,12 @@ fn checked_fingerprint(fingerprint: &str) -> Result<[u8; 32], ApiError> {
 
 /// The code an answer leads with: a backend refusal's own, else the error's.
 fn code_of(error: &ApiError) -> String {
-    match (error.code, error.message.split_once(": ")) {
-        (ErrorCode::Backend, Some((code, _))) => code.to_owned(),
-        (code, _) => serde_json::to_value(code)
+    error.refusal_code().map(str::to_owned).unwrap_or_else(|| {
+        serde_json::to_value(error.code)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-    }
+            .unwrap_or_default()
+    })
 }
 
 impl<B: PlatformBackend> SeatService<B> {
@@ -97,7 +100,7 @@ impl<B: PlatformBackend> SeatService<B> {
     /// `id`'s row, when it is on a person's own Linux account.
     fn person(&self, id: &SeatId) -> Result<Seat, ApiError> {
         let seat = self.lock().seat(id).cloned().ok_or_else(|| not_found(id))?;
-        if seat.adopted_uid.is_none() {
+        if !seat.kind.starts_on_proof() {
             return Err(invalid(
                 "only a seat on a person's own Linux account unlocks",
             ));
@@ -109,7 +112,7 @@ impl<B: PlatformBackend> SeatService<B> {
     /// account no longer resolves to the recorded uid. Called before anything starts or is granted.
     fn still(&self, checked: &Seat) -> Result<Seat, ApiError> {
         let seat = self.person(&checked.id)?;
-        if seat.adopted_uid != checked.adopted_uid || seat.account != checked.account {
+        if seat.kind.uid() != checked.kind.uid() || seat.account != checked.account {
             return Err(ApiError::new(
                 ErrorCode::Conflict,
                 format!("account {} changed while it was unlocked", checked.account),
@@ -164,7 +167,7 @@ impl<B: PlatformBackend> SeatService<B> {
                 "enroll key is not a P-256 point or a 2048-bit RSA key",
             ));
         }
-        let account = format!("uid:{}", checked.adopted_uid.unwrap_or_default());
+        let account = format!("uid:{}", checked.kind.uid().unwrap_or_default());
         let target = Target {
             device: Some((checked.id.as_str(), &device.fingerprint)),
             account: Some(&account),
@@ -350,7 +353,11 @@ impl<B: PlatformBackend> SeatService<B> {
         } else {
             "malformed"
         };
-        let uid = seat.as_ref().and_then(|s| s.adopted_uid);
+        // A person's uid: an unlock of any other row names none.
+        let uid = seat
+            .as_ref()
+            .filter(|s| s.kind.is_person())
+            .and_then(|s| s.kind.uid());
         let key = format!("uid:{}", uid.unwrap_or_default());
         let target = Target {
             device: Some((id.as_str(), fp)),
@@ -385,4 +392,20 @@ fn full() -> ApiError {
         "This profile has too many signed-in devices. Sign one out in the console, then try again.",
     )
     .said("devices_full")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An audit line names a backend refusal by its own code, whether the answer carries it as
+    /// a field or only in its message, and any other error by the error's code.
+    #[test]
+    fn an_audit_line_names_a_backend_refusal_by_its_own_code() {
+        let current = ApiError::from(BackendError::new("credential_wrong", "No."));
+        assert_eq!(code_of(&current), "credential_wrong");
+        let older = ApiError::new(ErrorCode::Backend, "credential_wrong: No.");
+        assert_eq!(code_of(&older), "credential_wrong");
+        assert_eq!(code_of(&invalid("bad")), "invalid_request");
+    }
 }

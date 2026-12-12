@@ -1,8 +1,8 @@
-//! Network: the bind and exposure answer.
+//! Network: the Public-network answer (D12).
 
 use super::*;
 
-pub(super) fn network_page(w: &Wizard, cx: &ViewContext<'_, Wizard>) -> View {
+pub(super) fn network_page(w: &Wizard, cx: &ViewContext<Wizard>) -> View {
     let name = w.network_name();
     let (title, make_private) = match &name {
         Some(name) => (

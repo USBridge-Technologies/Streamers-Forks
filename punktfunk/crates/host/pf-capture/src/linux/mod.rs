@@ -119,8 +119,8 @@ enum StreamStatus {
     Paused,
     /// The stream reached `Error` (e.g. "no more input formats"). It never delivers again.
     Errored,
-    /// GPU import is gone for this capture (worker death, or a tiled or planar frame the
-    /// CPU de-pad cannot read).
+    /// The capture must rebuild: GPU import is gone (worker death, or a tiled or planar frame
+    /// the CPU de-pad cannot read), or the direct capture failed once streaming.
     Broken,
 }
 
@@ -188,7 +188,8 @@ struct StreamShared {
     /// Failure memory scoped to this producer identity and shared with encoder frames.
     health: pf_zerocopy::ZeroCopyHealth,
     /// [`crate::Feed::set_active`]: the PipeWire thread's per-frame de-pad runs only while
-    /// set, so pooling a 5K capturer is cheap between streams. The direct capturer has none.
+    /// set, and the stream is paused while clear, so a pooled capturer costs nothing between
+    /// streams. The direct capturer has none.
     active: Arc<AtomicBool>,
     /// The producer's last reported [`StreamStatus`], written by its thread alone. An atomic:
     /// `.process` reads the status per buffer and must not wait on the consumer.
@@ -263,6 +264,7 @@ fn health_identity(base: u64, policy: &ZeroCopyPolicy) -> u64 {
     policy.pyrowave_session.hash(&mut hash);
     policy.nvenc_raw_dmabuf.hash(&mut hash);
     policy.encoder_modifiers.hash(&mut hash);
+    policy.planar_modifiers.hash(&mut hash);
     hash.finish()
 }
 

@@ -3,6 +3,7 @@ package io.unom.punktfunk
 import android.os.SystemClock
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -50,7 +51,7 @@ sealed class DialEvent {
 private const val KB_SWIPE_FRACTION = 0.10f
 
 // Trackpad-mode pointer ballistics (relative one-finger motion). POINTER_SENS: base finger-px →
-// host-px gain (~1:1, never twitchy). The rest is mild acceleration so a flick crosses the screen
+// host-px gain. The rest is mild acceleration so a flick crosses the screen
 // while a slow drag stays precise: above ACCEL_SPEED_FLOOR px/ms the gain ramps by ACCEL_GAIN per
 // px/ms, capped at ACCEL_MAX (so a fast swipe can't fling the cursor uncontrollably).
 private const val POINTER_SENS = 1.3f
@@ -81,36 +82,13 @@ internal object TouchTuning {
 }
 
 /**
- * Touch → mouse, run inside the stream overlay's `pointerInput`. Two models, chosen by the
- * Trackpad-mode setting:
- *  * trackpad (default): the cursor STAYS where it is on touch-down and moves by the finger's
- *    relative delta (MouseMove) with mild pointer acceleration — swipe to nudge, lift and
- *    re-swipe to walk it across, tap to click where it is. This is what makes the cursor
- *    reachable on a small screen.
- *  * direct (opt-out): the cursor jumps to the finger and follows it (MouseMoveAbs,
- *    host-normalized against the overlay size), the old "direct pointing" behaviour.
- *
- * Both share the same gesture vocabulary: tap = left click; two-finger tap = right click;
- * two-finger drag = scroll; tap-then-press-and-drag OR press-and-hold-then-drag = left-drag
- * (text selection / moving windows); three-finger tap = [onCycleStats] (cycle the stats-HUD tier);
- * three-finger swipe up/down = [onKeyboard] (summon/dismiss the local soft keyboard, for
- * typing on the host).
- */
-/**
- * Real multi-touch passthrough ([TouchMode.TOUCH]): every finger forwards as a host touchscreen
- * contact (down/move/up with a stable per-finger id), with NO gesture interpretation — taps,
- * drags and multi-finger input mean whatever the remote app decides. Coordinates are overlay
- * pixels with the overlay size as the surface, exactly like the absolute-mouse path (the host
- * normalizes and maps into the output). On teardown (stream leaves composition) every still-held
- * contact is lifted so nothing stays stuck on the host.
- */
-/**
  * The stream frame the gesture layer maps into: how it fills the container ([fit]) and its size
  * — or, when the picture spans two screens, the [span] rows from [originY] down that this
  * container shows of the [height]-row frame. The video SurfaceView is laid out with the same
  * placement, so every absolute mapping — direct pointer, passthrough, the pen lane, the mouse —
- * lands where the picture is. A frame of unknown size (an older native lib) maps the container
- * onto itself.
+ * lands where the picture is. On a fold, [otherHalf] is the box in the same window that shows
+ * the rest of the picture. A frame of unknown size (an older native lib) maps the container onto
+ * itself.
  */
 internal class VideoFrame(
     val fit: VideoFit,
@@ -118,19 +96,47 @@ internal class VideoFrame(
     val height: Int,
     val originY: Int = 0,
     val span: Int = height,
+    val otherHalf: OtherHalf? = null,
 ) {
-    fun at(size: IntSize): FrameMap =
-        if (width > 0 && span > 0) {
-            FrameMap(VideoFit.place(fit, size.width, size.height, width, span), width, height, originY, span)
-        } else {
-            FrameMap(VideoFit.place(fit, size.width, size.height, size.width, size.height), size.width, size.height)
+    fun at(size: IntSize): FrameMap {
+        if (width <= 0 || span <= 0) {
+            val self = VideoFit.place(fit, size.width, size.height, size.width, size.height)
+            return FrameMap(self, size.width, size.height)
         }
+        val own = FrameMap(VideoFit.place(fit, size.width, size.height, width, span), width, height, originY, span)
+        val o = otherHalf?.takeIf { it.frame.width > 0 && it.frame.span > 0 } ?: return own
+        // The other box is as wide as this one: both sit in one column under the same side insets.
+        val m = o.frame.at(IntSize(size.width, o.height))
+        val shifted = m.copy(placement = m.placement.copy(dstY = m.placement.dstY + o.top))
+        return own.copy(other = shifted, otherTop = o.top, otherBottom = o.top + o.height)
+    }
+}
+
+/**
+ * The other box of a picture spanned across a fold's hinge, in the same window: [height] px
+ * tall, its top [top] px below this box's top (negative: above), showing [frame].
+ */
+internal class OtherHalf(val top: Int, val height: Int, val frame: VideoFrame)
+
+/**
+ * The two boxes of [frame] spanned at frame row [row]: the rows above it, then the rows from it
+ * down. On a fold ([fold], in a [height]-px window) each half also carries the other's box.
+ */
+internal fun spannedHalves(frame: VideoFrame, row: Int, fold: FoldSplit?, height: Int): Pair<VideoFrame, VideoFrame> {
+    val upper = VideoFrame(frame.fit, frame.width, frame.height, 0, row)
+    val lower = VideoFrame(frame.fit, frame.width, frame.height, row, frame.height - row)
+    if (fold == null) return upper to lower
+    val top = fold.videoPx + fold.hingePx
+    return VideoFrame(frame.fit, frame.width, frame.height, 0, row, OtherHalf(top, height - top, lower)) to
+        VideoFrame(frame.fit, frame.width, frame.height, row, frame.height - row, OtherHalf(-top, fold.videoPx, upper))
 }
 
 /**
  * One placement of the [span] rows from [originY] of a [width]×[height] frame in a container.
  * Container points clamp onto the visible rows: a contact on a bar or on a cropped-away edge has
- * no host position of its own. The host always sees the whole frame's size.
+ * no host position of its own. The exception is a point over the other half of a fold's spanned
+ * picture, which [forY] maps through that half. A point over the hinge keeps this half's edge
+ * row. The host always sees the whole frame's size.
  */
 internal data class FrameMap(
     val placement: VideoPlacement,
@@ -138,8 +144,14 @@ internal data class FrameMap(
     val height: Int,
     val originY: Int = 0,
     val span: Int = height,
+    private val other: FrameMap? = null,
+    private val otherTop: Int = 0,
+    private val otherBottom: Int = 0,
 ) {
     val isEmpty: Boolean get() = placement.isEmpty || width <= 0 || span <= 0
+
+    /** The map for a pressed pointer at container [viewY]: the other half's map while the point is over that box. */
+    fun forY(viewY: Float): FrameMap = other?.takeIf { !it.isEmpty && viewY >= otherTop && viewY < otherBottom } ?: this
 
     /** Container x → frame pixel. */
     fun x(viewX: Float): Int = placement.frameX(viewX.toDouble()).roundToInt().coerceIn(0, width - 1)
@@ -172,15 +184,11 @@ internal data class FrameMap(
 private fun isStylus(c: PointerInputChange, stylus: StylusStream?): Boolean =
     stylus != null && (c.type == PointerType.Stylus || c.type == PointerType.Eraser)
 
-/** [awaitFirstDown] with the stylus lane split out: pen events feed [stylus] and never start a
- *  mouse/touch gesture. Toward a pen-less host ([stylus] == null) a stylus stays a finger. */
-private suspend fun AwaitPointerEventScope.awaitFirstFingerDown(
-    stylus: StylusStream?,
-    video: () -> VideoFrame,
-): PointerInputChange {
+/** [awaitFirstDown] that skips the pen lane's pointers: a pen never starts a mouse or touch
+ *  gesture. Toward a pen-less host ([stylus] == null) a stylus stays a finger. */
+private suspend fun AwaitPointerEventScope.awaitFirstFingerDown(stylus: StylusStream?): PointerInputChange {
     while (true) {
         val ev = awaitPointerEvent()
-        stylus?.intercept(ev, video().at(size))
         val down = ev.changes.firstOrNull {
             it.changedToDownIgnoreConsumed() && !isStylus(it, stylus)
         }
@@ -188,6 +196,16 @@ private suspend fun AwaitPointerEventScope.awaitFirstFingerDown(
     }
 }
 
+/**
+ * Real multi-touch passthrough ([TouchMode.TOUCH]): every finger forwards as a host touchscreen
+ * contact (down/move/up with a stable per-finger id), with NO gesture interpretation — taps,
+ * drags and multi-finger input mean whatever the remote app decides. Coordinates are frame
+ * pixels ([FrameMap]) with the frame size as the surface, exactly like the absolute-mouse path
+ * (the host normalizes and maps into the output). A finger pressed in one half of a fold's
+ * spanned picture and dragged over the other half maps through that half. On teardown (stream
+ * leaves composition) every still-held contact is lifted so nothing stays stuck on the host. A
+ * non-null [stylus] only marks the pen pointers skipped here; [streamStylus] carries them.
+ */
 internal suspend fun PointerInputScope.streamTouchPassthrough(
     sink: TouchSink,
     stylus: StylusStream?,
@@ -205,14 +223,14 @@ internal suspend fun PointerInputScope.streamTouchPassthrough(
             while (true) {
                 val ev = awaitPointerEvent()
                 val r = video().at(size)
-                stylus?.intercept(ev, r)
                 if (r.isEmpty) continue
                 val sw = r.width
                 val sh = r.height
                 for (c in ev.changes) {
                     if (isStylus(c, stylus)) continue // the pen plane owns it
-                    val x = r.x(c.position.x)
-                    val y = r.y(c.position.y)
+                    val m = r.forY(c.position.y)
+                    val x = m.x(c.position.x)
+                    val y = m.y(c.position.y)
                     when {
                         c.changedToDownIgnoreConsumed() ->
                             sink.touch(alloc(c.id), 0, x, y, sw, sh)
@@ -227,8 +245,9 @@ internal suspend fun PointerInputScope.streamTouchPassthrough(
                                 // its real curvature on the host (usually empty during a stream:
                                 // unbuffered dispatch is requested, so this costs nothing).
                                 for (hs in c.historical) {
+                                    val hm = r.forY(hs.position.y)
                                     sink.touch(id, 1,
-                                        r.x(hs.position.x), r.y(hs.position.y),
+                                        hm.x(hs.position.x), hm.y(hs.position.y),
                                         sw, sh,
                                     )
                                 }
@@ -245,6 +264,24 @@ internal suspend fun PointerInputScope.streamTouchPassthrough(
     }
 }
 
+/**
+ * Touch → mouse, run inside the stream overlay's `pointerInput`. Two models, chosen by [trackpad]
+ * ([TouchMode.TRACKPAD] or [TouchMode.POINTER]):
+ *  * trackpad (default): the cursor STAYS where it is on touch-down and moves by the finger's
+ *    relative delta (MouseMove) with mild pointer acceleration — swipe to nudge, lift and
+ *    re-swipe to walk it across, tap to click where it is. This is what makes the cursor
+ *    reachable on a small screen. Toward a host with a touchpad of its own the fingers go there
+ *    instead ([TouchpadFrames]) and the host OS moves the cursor.
+ *  * direct: the cursor jumps to the finger and follows it (MouseMoveAbs in frame pixels; the
+ *    host normalizes against the frame size).
+ *
+ * Both share the same gesture vocabulary: tap = left click; two-finger tap = right click;
+ * two-finger drag = scroll; tap-then-press-and-drag OR press-and-hold-then-drag = left-drag
+ * (text selection / moving windows); three-finger tap = [onCycleStats] (cycle the stats-HUD tier);
+ * three-finger swipe up/down = [onKeyboard] (summon/dismiss the local soft keyboard, for
+ * typing on the host). A non-null [stylus] only marks the pen pointers skipped here;
+ * [streamStylus] carries them.
+ */
 internal suspend fun PointerInputScope.streamTouchInput(
     sink: TouchSink,
     stylus: StylusStream?,
@@ -254,31 +291,39 @@ internal suspend fun PointerInputScope.streamTouchInput(
      *  thresholds); a lone finger passes unconsumed to whatever scrolls beneath, and no click,
      *  cursor move or tap is ever synthesized. */
     dialOnly: Boolean = false,
+    /** Frame mode, read as each gesture starts: every finger goes to the host's touchpad after
+     *  the gesture machine has seen it, and of the machine's own output only clicks still go
+     *  ([FrameModeSink]). A refused update ends it until the decision is read anew. */
+    frames: () -> TouchpadFrames? = { null },
     onCycleStats: () -> Unit,
     onKeyboard: (show: Boolean) -> Unit,
     onDial: (DialEvent) -> Unit,
 ) {
+    var refused: TouchpadFrames? = null
     var lastTapUp = 0L
     var lastTapX = 0f
     var lastTapY = 0f
     awaitEachGesture {
-        val down = awaitFirstFingerDown(stylus, video)
+        val down = awaitFirstFingerDown(stylus)
+        val feed = frames()?.takeIf { it !== refused }?.let { SurfaceFeed(it, stylus, sink) }
+        val wire = feed?.wire ?: sink
         // A touch landing just after a quick tap nearby = tap-and-drag: hold the left
         // button for this whole gesture (laptop-trackpad convention).
         val isDrag = down.uptimeMillis - lastTapUp < TAP_DRAG_MS &&
             abs(down.position.x - lastTapX) < TAP_SLOP && abs(down.position.y - lastTapY) < TAP_SLOP
         lastTapUp = 0L // consume the arming either way
         val g = Gesture(
-            sink, down, trackpad, density, dialOnly, size.height, onDial, onKeyboard,
+            wire, down, trackpad, density, dialOnly, size.height, onDial, onKeyboard,
         ) { video().at(size) }
         // Direct mode jumps the cursor to the finger; trackpad mode leaves it put (the
         // whole point — you nudge it with swipes instead).
         if (!trackpad) g.moveAbs(down.position.x, down.position.y)
         if (isDrag) g.holdButton()
+        feed?.send(currentEvent, size, keep = false)
         var upTime = down.uptimeMillis
         try {
             while (true) {
-                // A still finger raises no event, so the long press is a timeout: while one finger
+                // A still finger may raise no event, so the long press is a timeout: while one finger
                 // is down and nothing has moved, wait at most until the hold time; running out
                 // means "held still that long" and picks up the drag.
                 val ev = if (g.awaitingLongPress()) {
@@ -291,27 +336,30 @@ internal suspend fun PointerInputScope.streamTouchInput(
                     g.holdButton()
                     continue
                 }
-                stylus?.intercept(ev, video().at(size))
+                // A new decision mid-gesture: the rest of it takes the path without frames.
+                if (feed != null && frames() !== feed.frames) feed.wire.framing = false
                 val pressed = ev.changes.filter { it.pressed && !isStylus(it, stylus) }
                     .sortedBy { it.id.value }
                 if (pressed.isEmpty()) {
                     g.pairEnded()
+                    feed?.send(ev, size, keep = false)
                     upTime = ev.changes.firstOrNull()?.uptimeMillis ?: upTime
                     break
                 }
                 if (g.step(pressed)) ev.changes.forEach { it.consume() }
+                feed?.send(ev, size, g.keeps())
             }
             if (g.tap()) {
                 g.rollBackProvisional() // a tap's jitter must not leave the page nudged
                 when {
                     g.maxFingers >= 3 -> onCycleStats() // in-stream HUD verbosity cycle
                     g.maxFingers == 2 -> { // two-finger tap → right click
-                        sink.button(3, true)
-                        sink.button(3, false)
+                        wire.button(3, true)
+                        wire.button(3, false)
                     }
                     else -> { // tap → left click (at the cursor's current spot), arm tap-drag
-                        sink.button(1, true)
-                        sink.button(1, false)
+                        wire.button(1, true)
+                        wire.button(1, false)
                         lastTapUp = upTime
                         lastTapX = down.position.x
                         lastTapY = down.position.y
@@ -322,6 +370,44 @@ internal suspend fun PointerInputScope.streamTouchInput(
             }
         } finally {
             g.release() // end a held drag exactly once, teardown mid-drag included
+            if (feed?.wire?.framing == false) refused = feed.frames
+        }
+    }
+}
+
+/** Fingers read per update; the JNI side reads as many. Past the contact limit the count alone
+ *  keeps a gesture, so more need not be listed. */
+private const val SURFACE_MAX_TOUCHES = 16
+
+/**
+ * One gesture's frame mode: each pointer event as updates, every finger down with x/y in 0…1 of
+ * the view, its batched samples first, each at its own capture time to the millisecond Compose
+ * reports. A refused update turns [wire] back to the path without frames for the rest of it.
+ */
+private class SurfaceFeed(val frames: TouchpadFrames, private val stylus: StylusStream?, sink: TouchSink) {
+    val wire = FrameModeSink(sink, frames.hostTaps)
+    private val ids = LongArray(SURFACE_MAX_TOUCHES)
+    private val xs = FloatArray(SURFACE_MAX_TOUCHES)
+    private val ys = FloatArray(SURFACE_MAX_TOUCHES)
+
+    fun send(ev: PointerEvent, view: IntSize, keep: Boolean) {
+        val w = view.width
+        val h = view.height
+        if (!wire.framing || w <= 0 || h <= 0) return
+        val down = ev.changes.filter { it.pressed && !isStylus(it, stylus) }.take(SURFACE_MAX_TOUCHES)
+        down.forEachIndexed { i, c -> ids[i] = c.id.value }
+        val batched = down.minOfOrNull { it.historical.size } ?: 0
+        for (k in 0..batched) {
+            down.forEachIndexed { i, c ->
+                val at = if (k < batched) c.historical[k].position else c.position
+                xs[i] = at.x / w
+                ys[i] = at.y / h
+            }
+            val ms = if (k < batched) down[0].historical[k].uptimeMillis else ev.changes.firstOrNull()?.uptimeMillis
+            if (!frames.surface(down.size, ids, xs, ys, keep, (ms ?: SystemClock.uptimeMillis()) * 1000, w, h)) {
+                wire.framing = false
+                return
+            }
         }
     }
 }
@@ -394,10 +480,12 @@ private class Gesture(
     private var accX = 0f
     private var accY = 0f
 
+    /** Puts the host cursor under container point ([x], [y]), through the fold half it is over. */
     fun moveAbs(x: Float, y: Float) {
         val r = frame()
         if (r.isEmpty) return
-        sink.pointerAbs(r.x(x), r.y(y), r.width, r.height)
+        val m = r.forY(y)
+        sink.pointerAbs(m.x(x), m.y(y), r.width, r.height)
     }
 
     fun holdButton() {
@@ -441,6 +529,10 @@ private class Gesture(
 
     /** Nothing disqualified a tap: the finish classifies it by [maxFingers]. */
     fun tap() = !dialOnly && !dragHeld && !moved
+
+    /** The twist armed, so the ring owns these fingers, not the host's touchpad. Three or more
+     *  fingers need no flag: the contact limit keeps them. */
+    fun keeps() = dialArmed
 
     /** Every finger lifted: a twist short of commit winds the ring back in. */
     fun pairEnded() {
@@ -531,9 +623,9 @@ private class Gesture(
             if (dialOnly && !scrollLocked) return true
         }
         // Two fingers → scroll by the centroid delta as a precise distance; never move the
-        // cursor. (Re-)anchor whenever the finger COUNT changes, not just on scroll start: the
-        // centroid of three fingers sits far from the centroid of two, and real fingers never land
-        // (or lift) in the same input frame — so the 2→3 transition would otherwise read as travel.
+        // cursor. (Re-)anchor on scroll start: threeFingers clears `scrolling`, because the
+        // centroid of three fingers sits far from the centroid of two and the 3→2 transition
+        // would otherwise read as travel.
         if (!scrolling || pressed.size != scrollCount) {
             scrolling = true
             scrollCount = pressed.size

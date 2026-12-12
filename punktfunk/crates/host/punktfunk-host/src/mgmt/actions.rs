@@ -1,14 +1,19 @@
 //! `/api/v1/actions` — discovery of what this host can run, filtered per caller, and the
-//! id-only invoke. See `design/host-actions.md`. Built-ins: four power actions and
-//! `display.next`; later host- or plugin-provided actions reuse these two routes.
+//! id-only invoke. See `design/host-actions.md`. Built-ins: four power actions, `host.update`
+//! and `display.next`; later host- or plugin-provided actions reuse these two routes.
 //!
 //! Admin bearer: both routes, everything permitted. Paired streaming cert: both routes; a
-//! power invoke re-reads `effective(fp, now)` and demands `GRANT_POWER`, `display.next`
-//! demands the caller's own live session and `GRANT_DISPLAY`. Plugin token: neither.
+//! power invoke re-reads `effective(fp, now)` and demands `GRANT_POWER`, `host.update` the
+//! manage grant (`GRANT_MANAGE_GAMES`), `display.next` the caller's own live session and
+//! `GRANT_DISPLAY`. Plugin token: neither.
 //!
 //! Invoke is a trigger: the id selects a fixed host-side behavior, the body is empty, and no
 //! request field reaches the privileged path. Power on accept: `202` → typed `HostPower`
-//! close of every session → ~1 s so the reply flushes → act. `display.next` ends nothing.
+//! close of every session → ~1 s so the reply flushes → act. `host.update` installs the
+//! signed release the host's own check offers. `display.next` ends nothing.
+//!
+//! The manage grant covers upkeep by action id. It never covers pairing, access, plugins,
+//! hooks or host settings: those widen access or run new code, and stay the operator's.
 
 use super::auth::{AuthLane, PairedDevice};
 use super::shared::*;
@@ -21,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy)]
 enum Verb {
     Power(PowerVerb),
+    /// Start the update one click installs ([`invoke_update`]).
+    Update,
     /// Move the streamed-monitor pin to the next head ([`next_monitor`]).
     DisplayNext,
 }
@@ -37,7 +44,7 @@ struct Builtin {
     verb: Verb,
 }
 
-const BUILTINS: [Builtin; 5] = [
+const BUILTINS: [Builtin; 6] = [
     Builtin {
         id: "power.sleep",
         title: "Sleep host",
@@ -65,6 +72,13 @@ const BUILTINS: [Builtin; 5] = [
         danger: true,
         group: "host",
         verb: Verb::Power(PowerVerb::Restart),
+    },
+    Builtin {
+        id: "host.update",
+        title: "Update host",
+        danger: true,
+        group: "host",
+        verb: Verb::Update,
     },
     Builtin {
         id: "display.next",
@@ -95,7 +109,7 @@ pub(crate) struct ActionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_code: Option<String>,
     /// Whether THIS caller may invoke it. Admin: always. Cert: the live `GRANT_POWER` bit for
-    /// power, its own live session for `display.next`.
+    /// power, the manage grant for `host.update`, its own live session for `display.next`.
     pub permitted: bool,
 }
 
@@ -146,23 +160,34 @@ fn display_permitted(st: &MgmtState, lane: AuthLane, fp: Option<&str>) -> bool {
     }
 }
 
+/// Admin always; a paired cert iff its live mask carries the manage grant
+/// ([`punktfunk_core::quic::GRANT_MANAGE_GAMES`]). Any other lane: no.
+fn manage_permitted(st: &MgmtState, lane: AuthLane, fp: Option<&str>) -> bool {
+    match lane {
+        AuthLane::Admin => true,
+        AuthLane::Cert => {
+            super::downloads::granted(st, fp, punktfunk_core::quic::GRANT_MANAGE_GAMES)
+        }
+        AuthLane::Plugin | AuthLane::Person | AuthLane::PersonVouched | AuthLane::Public => false,
+    }
+}
+
 /// Platform probe per verb. Blocking (logind D-Bus, compositor IPC): call it off the worker.
 fn probe(verb: Verb) -> Availability {
     match verb {
         Verb::Power(v) if crate::power::supported() => crate::power::probe(v),
-        Verb::Power(_) => Availability::refused(POWER_UNSUPPORTED.0, POWER_UNSUPPORTED.1),
+        Verb::Power(_) => Availability::refused(POWER_UNSUPPORTED.0),
+        // Listed only while an update is on offer ([`list_actions`]), and then it can run.
+        Verb::Update => Availability::yes(),
         Verb::DisplayNext => match next_monitor_target() {
             Ok(_) => Availability::yes(),
-            Err((code, reason)) => Availability::refused(code, reason),
+            Err(said) => Availability::refused(said.0),
         },
     }
 }
 
 /// What a power action answers on a host with no power backend.
-const POWER_UNSUPPORTED: (&str, &str) = (
-    "host_power_unsupported",
-    "Host power actions are not supported on this host platform",
-);
+const POWER_UNSUPPORTED: Code = Code("host_power_unsupported");
 
 /// The enabled, unmanaged head after `current` in `(x, y, connector)` order, wrapping; the
 /// first one when `current` is not among them. `None` below two: nothing to switch to.
@@ -180,9 +205,6 @@ fn next_monitor(heads: &[PhysicalMonitor], current: &str) -> Option<String> {
     Some(heads[next].connector.clone())
 }
 
-/// A sentence for the person: the code of its host message `apierr_<code>`, and its English.
-type Said = (&'static str, &'static str);
-
 /// `(current, next)` for `display.next`, or the user-facing reason it is unavailable.
 ///
 /// The env pin outranks the stored one, so a policy write would not take effect under it.
@@ -191,33 +213,23 @@ fn plan_display_next(
     env_pin: Option<&str>,
     stored_pin: Option<String>,
     heads: impl FnOnce() -> anyhow::Result<Vec<PhysicalMonitor>>,
-) -> Result<(String, String), Said> {
+) -> Result<(String, String), Code> {
     if env_pin.is_some() {
-        return Err((
-            "display_next_fixed_by_settings",
-            "The host's settings file fixes which monitor is streamed.",
-        ));
+        return Err(Code("display_next_fixed_by_settings"));
     }
-    let current = stored_pin.ok_or((
-        "display_next_virtual",
-        "The host streams a virtual display, not one of its monitors.",
-    ))?;
-    let heads = heads().map_err(|_| {
-        (
-            "display_next_monitors_unread",
-            "Couldn't read the host's monitors.",
-        )
-    })?;
-    let next = next_monitor(&heads, &current).ok_or((
-        "display_next_no_other_monitor",
-        "The host has no other monitor to stream.",
-    ))?;
+    let current = stored_pin.ok_or(Code("display_next_virtual"))?;
+    let heads = heads().map_err(|_| Code("display_next_monitors_unread"))?;
+    let next = next_monitor(&heads, &current).ok_or(Code("display_next_no_other_monitor"))?;
     Ok((current, next))
 }
 
 /// [`plan_display_next`] on this host. Blocking: one monitor-list IPC when a pin is stored.
-fn next_monitor_target() -> Result<(String, String), Said> {
-    if !cfg!(any(target_os = "linux", target_os = "windows")) {
+fn next_monitor_target() -> Result<(String, String), Code> {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    )) {
         return Err(NO_MIRROR);
     }
     plan_display_next(
@@ -231,10 +243,7 @@ fn next_monitor_target() -> Result<(String, String), Said> {
 }
 
 /// What `display.next` answers on a host with no mirror backend.
-const NO_MIRROR: Said = (
-    "display_next_unsupported",
-    "Switching the streamed monitor needs a Linux or Windows host.",
-);
+const NO_MIRROR: Code = Code("display_next_unsupported");
 
 /// The heads `display.next` cycles through.
 fn host_monitors() -> anyhow::Result<Vec<crate::vdisplay::monitors::PhysicalMonitor>> {
@@ -252,8 +261,10 @@ fn host_monitors() -> anyhow::Result<Vec<crate::vdisplay::monitors::PhysicalMoni
 ///
 /// Per-caller view: platform availability plus whether this caller may invoke each one.
 /// Admin: everything permitted. Paired cert: power per the device's live Host-power grant,
-/// `display.next` while the device streams a session of its own and may choose its screen.
-/// Unknown ids still render with the server-supplied title.
+/// `host.update` per its Manage-host grant, `display.next` while the device streams a session
+/// of its own and may choose its screen. `host.update` is listed only while a newer release is
+/// out and this install updates in one click. Unknown ids still render with the
+/// server-supplied title.
 #[utoipa::path(
     get,
     path = "/actions",
@@ -271,22 +282,29 @@ pub(crate) async fn list_actions(
 ) -> Result<Json<ActionList>, Response> {
     let fp = device.as_ref().map(|e| e.0 .0.as_str());
     let power = power_permitted(&st, lane, fp);
+    let manage = manage_permitted(&st, lane, fp);
     let display = display_permitted(&st, lane, fp);
+    let update_offered = super::update::one_click_offer(&st).await.is_some();
     // D-Bus and compositor round trips — off the async worker, all of them in one hop.
     let probed = blocking("action_check", || BUILTINS.map(|b| probe(b.verb))).await?;
     let actions = BUILTINS
         .iter()
         .zip(probed)
+        // No row for an update this host can't start: none is out, or it updates by a command.
+        .filter(|(b, _)| update_offered || !matches!(b.verb, Verb::Update))
         .map(|(b, avail)| ActionInfo {
             id: b.id.into(),
             title: b.title.into(),
             group: b.group.into(),
             danger: b.danger,
             available: avail.available,
-            unavailable_reason: avail.reason,
+            unavailable_reason: avail
+                .reason
+                .or_else(|| avail.code.map(|code| ApiError::coded(code).error)),
             unavailable_code: avail.code.map(str::to_string),
             permitted: match b.verb {
                 Verb::Power(_) => power,
+                Verb::Update => manage,
                 Verb::DisplayNext => display,
             },
         })
@@ -299,8 +317,8 @@ pub(crate) async fn list_actions(
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Once per (fingerprint, action) per boot — a retrying client must not turn the host log
-/// into the DoS (`GrantDrops`).
-fn log_denial_once(fp: &str, action: &str, device: &str) {
+/// into the DoS (`GrantDrops`). `grant` names what the device's access lacks.
+fn log_denial_once(fp: &str, action: &str, device: &str, grant: &str) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static LOGGED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
@@ -313,8 +331,9 @@ fn log_denial_once(fp: &str, action: &str, device: &str) {
             device,
             fingerprint = fp,
             action,
-            "denied a host action — this device's access lacks the Host power grant \
-             (further denials of this pair are silent this boot)"
+            grant,
+            "host action denied: the device's access lacks the grant (further denials of \
+             this pair are silent this boot)"
         );
     }
 }
@@ -326,6 +345,9 @@ fn log_denial_once(fp: &str, action: &str, device: &str) {
 /// flushes, then act; paired-cert callers need Host power and are `409` while another
 /// device's session is live or a seat host doesn't answer, the admin console never is. One
 /// power action at a time.
+/// `host.update` answers `202` and starts the update the host's own check offers, which ends
+/// every stream when the host restarts; a paired cert needs Manage host and is `409` while
+/// another device's session is live. Progress and outcome are on `GET /update/status`.
 /// `display.next` answers `200` with the monitor now streamed and ends nothing; a paired
 /// cert needs a live session of its own and the Choose-its-screen grant.
 #[utoipa::path(
@@ -333,13 +355,13 @@ fn log_denial_once(fp: &str, action: &str, device: &str) {
     path = "/actions/{id}",
     tag = "actions",
     operation_id = "invokeAction",
-    params(("id" = String, Path, description = "Action id (`power.sleep`, `power.reboot`, `power.shutdown`, `host.restart`, `display.next`)")),
+    params(("id" = String, Path, description = "Action id (`power.sleep`, `power.reboot`, `power.shutdown`, `host.restart`, `host.update`, `display.next`)")),
     responses(
         (status = OK, description = "Done (`display.next`): the monitor streamed from now on", body = ActionOutcome),
-        (status = ACCEPTED, description = "Accepted — sessions are being ended and the action follows in about a second"),
-        (status = FORBIDDEN, description = "This caller's access does not include this action (no Host power grant; for `display.next`, no live session of its own or no Choose-its-screen grant)", body = ApiError),
+        (status = ACCEPTED, description = "Accepted — sessions are being ended and the action follows in about a second; for `host.update`, the update has started"),
+        (status = FORBIDDEN, description = "This caller's access does not include this action (no Host power grant; for `host.update`, no Manage host grant; for `display.next`, no live session of its own or no Choose-its-screen grant)", body = ApiError),
         (status = NOT_FOUND, description = "Unknown action id", body = ApiError),
-        (status = CONFLICT, description = "Refused: an action is already in flight, another device's session is live or a seat host doesn't answer (cert lane), or the platform said no (a foreign sleep inhibitor, a second local user, a single monitor, …)", body = ApiError),
+        (status = CONFLICT, description = "Refused: an action is already in flight, another device's session is live or a seat host doesn't answer (cert lane), the platform said no (a foreign sleep inhibitor, a second local user, a single monitor, …), or `host.update` has nothing to install or no one-click update on this install", body = ApiError),
         (status = NOT_IMPLEMENTED, description = "This host platform has no executor for it (macOS host)", body = ApiError),
         (status = INTERNAL_SERVER_ERROR, description = "`display.next` could not store the new monitor", body = ApiError),
         (status = UNAUTHORIZED, description = "Missing or invalid credentials", body = ApiError),
@@ -369,63 +391,35 @@ pub(crate) async fn invoke_action(
     });
     let verb = match builtin.verb {
         Verb::Power(verb) => verb,
+        Verb::Update => return invoke_update(&st, builtin.id, lane, fp, device).await,
         Verb::DisplayNext => return invoke_display_next(&st, builtin.id, lane, fp, device).await,
     };
     if !power_permitted(&st, lane, fp) {
         let device_name = device.as_ref().map(|d| d.name.as_str()).unwrap_or("");
-        log_denial_once(fp.unwrap_or(""), builtin.id, device_name);
-        return api_error_coded(
-            StatusCode::FORBIDDEN,
-            "device_not_allowed_host_power",
-            "This device's access does not include host power — ask the host's operator to \
-             enable the Host power grant",
-        );
+        log_denial_once(fp.unwrap_or(""), builtin.id, device_name, "Host power");
+        return api_error_coded(StatusCode::FORBIDDEN, "device_not_allowed_host_power");
     }
     if !crate::power::supported() {
-        let (code, text) = POWER_UNSUPPORTED;
-        return api_error_coded(StatusCode::NOT_IMPLEMENTED, code, text);
+        return api_error_coded(StatusCode::NOT_IMPLEMENTED, POWER_UNSUPPORTED.0);
     }
-    // Another device's LIVE session blocks a cert-lane invoke; your own does not. Admin is
-    // never blocked. A GameStream stream is always another device: its cert is never native.
-    // On a box with seats, a stream on any seat host counts too.
-    if lane == AuthLane::Cert {
-        let fp_hex = fp.unwrap_or("").to_string();
-        let others_native = crate::session_status::other_client_live(&fp_hex);
-        let gamestream = st.app.streaming.load(Ordering::SeqCst);
-        let on_seat = match blocking("seat_check", move || {
-            crate::seats::other_client_on_a_seat(&fp_hex)
-        })
-        .await
-        {
-            Ok(busy) => busy,
-            Err(resp) => return resp,
-        };
-        if others_native || gamestream || on_seat {
-            return api_error_coded(
-                StatusCode::CONFLICT,
-                "host_power_busy_other_device",
-                "Another device is streaming from this host, or a seat that isn't answering might \
-                 be. Try again in a moment.",
-            );
-        }
+    if let Some(busy) = busy_with_another_device(&st, lane, fp).await {
+        return busy;
     }
     let avail = match blocking("power_check", move || crate::power::probe(verb)).await {
         Ok(avail) => avail,
         Err(resp) => return resp,
     };
     if !avail.available {
-        let reason = avail.reason.as_deref().unwrap_or("the platform said no");
-        return match avail.code {
-            Some(code) => api_error_coded(StatusCode::CONFLICT, code, reason),
-            None => api_error(StatusCode::CONFLICT, reason),
+        return match (avail.code, avail.reason) {
+            (Some(code), _) => api_error_coded(StatusCode::CONFLICT, code),
+            (None, reason) => api_error(
+                StatusCode::CONFLICT,
+                reason.as_deref().unwrap_or("the platform said no"),
+            ),
         };
     }
     if IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return api_error_coded(
-            StatusCode::CONFLICT,
-            "host_action_in_flight",
-            "A host action is already in flight — the host is on its way down",
-        );
+        return api_error_coded(StatusCode::CONFLICT, "host_action_in_flight");
     }
     let invoker = device
         .as_ref()
@@ -471,7 +465,7 @@ pub(crate) async fn invoke_action(
             // Reboot/shutdown ends this process shortly; sleep resumes here on wake.
             Ok(()) => tracing::info!(action = %id_owned, "host power action handed to the OS"),
             Err(e) => {
-                tracing::warn!(action = %id_owned, error = %e, "host power action FAILED");
+                tracing::warn!(action = %id_owned, error = %e, "host power action failed");
                 crate::events::emit(crate::events::EventKind::ActionInvoked {
                     id: id_owned,
                     device,
@@ -481,6 +475,67 @@ pub(crate) async fn invoke_action(
         }
         crate::power::set_closing(false);
         IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// The `409` for a paired cert while another device streams, else `None`. The caller's own
+/// session never blocks it, and the admin lane is never blocked. A GameStream stream is always
+/// another device: its cert is never native. On a box with seats, a stream on any seat host
+/// counts, and so does a seat that doesn't answer.
+async fn busy_with_another_device(
+    st: &MgmtState,
+    lane: AuthLane,
+    fp: Option<&str>,
+) -> Option<Response> {
+    if lane != AuthLane::Cert {
+        return None;
+    }
+    let fp_hex = fp.unwrap_or("").to_string();
+    let others_native = crate::session_status::other_client_live(&fp_hex);
+    let gamestream = st.app.streaming.load(Ordering::SeqCst);
+    let on_seat = match blocking("seat_check", move || {
+        crate::seats::other_client_on_a_seat(&fp_hex)
+    })
+    .await
+    {
+        Ok(busy) => busy,
+        Err(resp) => return Some(resp),
+    };
+    (others_native || gamestream || on_seat)
+        .then(|| api_error_coded(StatusCode::CONFLICT, "host_power_busy_other_device"))
+}
+
+/// `host.update`: start the update one click installs, as **Update now** does in the console.
+/// The host restarts at the end, which ends every stream, so a paired cert is refused while
+/// another device streams. The update job is its own in-flight guard, not [`IN_FLIGHT`].
+async fn invoke_update(
+    st: &MgmtState,
+    id: &'static str,
+    lane: AuthLane,
+    fp: Option<&str>,
+    device: Option<crate::events::DeviceRef>,
+) -> Response {
+    if !manage_permitted(st, lane, fp) {
+        let device_name = device.as_ref().map(|d| d.name.as_str()).unwrap_or("");
+        log_denial_once(fp.unwrap_or(""), id, device_name, "Manage host");
+        return api_error_coded(StatusCode::FORBIDDEN, "device_not_allowed_to_manage_host");
+    }
+    if let Some(busy) = busy_with_another_device(st, lane, fp).await {
+        return busy;
+    }
+    if let Some(refusal) = super::update::start_for_action(st).await {
+        return refusal;
+    }
+    let invoker = device
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "the host console".into());
+    tracing::info!(action = id, invoked_by = %invoker, "host update started");
+    crate::events::emit(crate::events::EventKind::ActionInvoked {
+        id: id.into(),
+        device,
+        outcome: "accepted".into(),
     });
     StatusCode::ACCEPTED.into_response()
 }
@@ -497,18 +552,17 @@ async fn invoke_display_next(
 ) -> Response {
     let streaming = lane == AuthLane::Admin || (lane == AuthLane::Cert && streams_own_session(fp));
     if !streaming {
-        return api_error_coded(
-            StatusCode::FORBIDDEN,
-            "display_next_not_streaming",
-            "Only the device that is streaming can switch the monitor.",
-        );
+        return api_error_coded(StatusCode::FORBIDDEN, "display_next_not_streaming");
     }
     if !display_permitted(st, lane, fp) {
         return super::display::screen_choice_refused();
     }
-    if !cfg!(any(target_os = "linux", target_os = "windows")) {
-        let (code, text) = NO_MIRROR;
-        return api_error_coded(StatusCode::NOT_IMPLEMENTED, code, text);
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    )) {
+        return api_error_coded(StatusCode::NOT_IMPLEMENTED, NO_MIRROR.0);
     }
     let switched = blocking("monitor_switch", || {
         let (from, to) = next_monitor_target().map_err(|r| (StatusCode::CONFLICT, r))?;
@@ -517,18 +571,15 @@ async fn invoke_display_next(
             tracing::warn!(error = %format!("{e:#}"), "streamed monitor not saved");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                (
-                    "display_next_not_saved",
-                    "Couldn't save the streamed monitor",
-                ),
+                Code("display_next_not_saved"),
             )
         })?;
-        Ok::<_, (StatusCode, Said)>((from, to))
+        Ok::<_, (StatusCode, Code)>((from, to))
     })
     .await;
     let (from, to) = match switched {
         Ok(Ok(pair)) => pair,
-        Ok(Err((status, (code, text)))) => return api_error_coded(status, code, text),
+        Ok(Err((status, said))) => return api_error_coded(status, said.0),
         Err(resp) => return resp,
     };
     let invoker = device
@@ -548,8 +599,8 @@ async fn invoke_display_next(
 const SEATS_END_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wait for signaled sessions to drop their virtual displays before going under anyway.
-/// Longer than the 1.5 s handshake release grace, short enough a wedged teardown cannot
-/// strand the sleep.
+/// Longer than the handshake's release grace (`RELEASE_CAP` in `native/handshake.rs`), short
+/// enough a wedged teardown cannot strand the sleep.
 const DISPLAY_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const DISPLAY_DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -576,7 +627,7 @@ fn drain_plan<'a>(displays: impl Iterator<Item = (&'a str, u64)>) -> (Vec<u64>, 
 ///
 /// [`crate::session_status::stop_all_quit`] marks teardown deliberate so the display should
 /// skip linger, but that drop is async and the 1 s reply-flush grace is shorter than the
-/// 1.5 s the same wait gets in `native/handshake.rs`.
+/// `RELEASE_CAP` the same wait gets in `native/handshake.rs`.
 ///
 /// Going under on a still-up display is not a transient. The linger deadline is
 /// `std::time::Instant`; on Linux that clock does not advance while suspended, so the box
@@ -647,6 +698,7 @@ mod tests {
             scale: 1.0,
             primary: false,
             enabled,
+            extent: None,
             managed,
         }
     }

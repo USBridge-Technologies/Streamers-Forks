@@ -25,7 +25,8 @@ fn on_both_seats(name: &str) -> String {
     made
 }
 
-/// A person session on `app`, opened from a ticket its person token signed.
+/// A person session on `app`, opened from a ticket its person token signed, with the admin
+/// token the box's seat proxy redeems it with.
 async fn person_session(app: &Router) -> String {
     let now = crate::clock::unix_secs_u64();
     let ticket = crate::person_token::sign(TOKEN, now, &"0".repeat(32), MINE);
@@ -34,7 +35,11 @@ async fn person_session(app: &Router) -> String {
         "/api/v1/auth/person/session",
         json!({ "ticket": ticket }),
     );
-    let resp = app.clone().oneshot(open).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(with_bearer(open, "test-secret"))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -61,7 +66,7 @@ async fn a_seat_s_plugins_publish_on_its_own_shelf() {
     assert!(own[0].get("launch").is_none(), "{own}");
 
     // The box keeps the names for the seat's profile, and starts none of them.
-    use super::profile_view::{profiles, profiles_state, write_fixture, SEAT_P};
+    use super::profile_view::{profiles, profiles_state, write_fixture, SEAT, SEAT_P};
     let tmp = ConfigDirOverride::new();
     write_fixture(tmp.path());
     let app = test_app(profiles_state(tmp.path(), profiles()), None);
@@ -75,7 +80,7 @@ async fn a_seat_s_plugins_publish_on_its_own_shelf() {
     let quake = rows.iter().find(|g| g["title"] == "Quake").expect("listed");
     assert_eq!((&quake["id"], &quake["own"]), (&own[0]["id"], &json!(true)));
     assert!(quake.get("launch").is_none(), "{quake}");
-    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false));
+    let view = crate::library::View::of(SEAT_P, false, crate::library::Reach::seat(false, SEAT));
     let id = quake["id"].as_str().unwrap();
     assert!(crate::library::resolve_launch(&view, id).is_none());
 }
@@ -203,7 +208,7 @@ fn install(plugins: &std::path::Path, id: &str, reads: &str) {
 
 /// On a seat a plugin of its own runner reads its manifest and grants from the seat's own
 /// folder, never the box's for a plugin of the same id; a plugin the seat doesn't have reads
-/// the box's copy as before. A grant names only a folder the seat's account can list. The
+/// the box's copy. A grant names only a folder the seat's account can list. The
 /// operator and the person grant on a made seat, the person alone on a person's own account.
 #[tokio::test]
 async fn a_seat_s_own_plugin_reads_its_own_grants() {

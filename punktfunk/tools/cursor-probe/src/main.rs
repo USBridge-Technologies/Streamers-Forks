@@ -55,7 +55,8 @@ mod linux {
         let compositor = pf_vdisplay::detect()?;
         println!("cursor-probe: compositor = {compositor:?}");
         let mut vd = pf_vdisplay::open(compositor)?;
-        // The cursor-channel session's request: out-of-band cursor (Mutter/KWin metadata mode).
+        // The cursor-channel session's request: out-of-band cursor (the compositor stops
+        // embedding the pointer).
         vd.set_hw_cursor(!embedded);
         println!(
             "cursor-probe: virtual output with {} cursor",
@@ -65,21 +66,19 @@ mod linux {
                 "METADATA (out-of-band)"
             }
         );
+        let mode = pf_vdisplay::Mode {
+            width: W,
+            height: H,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
         let vout = vd
-            .create(pf_vdisplay::Mode {
-                width: W,
-                height: H,
-                refresh_hz: 60,
-            })
+            .create(&pf_vdisplay::Screen::without_client(vd.kind(), mode))
             .context("create the virtual output")?;
         println!("cursor-probe: node_id = {}", vout.node_id);
 
         // Encode-backend facts don't matter to the metadata question; all-off = CPU-friendly.
-        let producer = match compositor {
-            pf_vdisplay::Compositor::Kwin => pf_capture::Producer::Kwin,
-            pf_vdisplay::Compositor::Gamescope => pf_capture::Producer::Gamescope,
-            _ => pf_capture::Producer::Other,
-        };
+        let producer = pf_capture::Producer::of(compositor);
         let mut cap = pf_capture::open_virtual_output(
             vout.remote_fd,
             vout.node_id,
@@ -89,6 +88,7 @@ mod linux {
                 allow_zerocopy: gpu,
                 expect_exact_dims: vout.expect_exact_dims,
                 producer,
+                deferred_cast: vout.deferred_cast,
                 ..Default::default()
             },
             || pf_capture::ZeroCopyPolicy {
@@ -100,9 +100,8 @@ mod linux {
         if let Some(feed) = cap.feed() {
             feed.set_active(true);
         }
-        // A cursor-channel session in capture mode: the HOST composites, so the capturer must
-        // keep surfacing the overlay (this is a no-op on the Linux portal capturer, but state it
-        // the way the encode loop does).
+        // A cursor-channel session in capture mode: the HOST composites. On the Linux capturer
+        // either `set_forward` value makes the host place the pointer from `overlay()`.
         if let Some(cursor) = cap.cursor() {
             cursor.set_forward(false);
         }

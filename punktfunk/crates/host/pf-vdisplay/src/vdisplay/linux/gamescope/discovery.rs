@@ -58,10 +58,10 @@ pub(crate) fn steam_appid_from_launch(cmd: &str) -> Option<u32> {
 }
 
 /// [`SteamGameWatch::Exited`] only after the game was seen on screen; a cold Steam boot is
-/// [`Cancelled`]. Both edges come from gamescope's own root atoms, never from process shape:
-/// Steam wraps its pre-launch work (shader precompile, the install-script evaluator) in the same
-/// `reaper SteamLaunch AppId=` the game gets, so a `/proc` match adopts a tree that was never the
-/// game and reads its exit as the game exiting.
+/// [`SteamGameWatch::Cancelled`]. Both edges come from gamescope's own root atoms, never from
+/// process shape: Steam wraps its pre-launch work (shader precompile, the install-script
+/// evaluator) in the same `reaper SteamLaunch AppId=` the game gets, so a `/proc` match adopts a
+/// tree that was never the game and reads its exit as the game exiting.
 pub(crate) fn wait_for_steam_game_exit(
     appid: u32,
     seat: Option<&str>,
@@ -159,10 +159,34 @@ fn focused_app(display: &str) -> Option<u32> {
 }
 
 /// Is `appid` in `GAMESCOPECTRL_BASELAYER_APPID`? Steam adds it as the launch starts and removes
-/// it within a second of the game process going (measured on .21). The list also carries ids no
-/// game is running, so this only decides *going away* for an appid already seen focused.
+/// it within a second of the game process going. The list also carries ids no game is running,
+/// so this only decides *going away* for an appid already seen focused.
 fn baselayer_has(display: &str, appid: u32) -> bool {
     root_cardinals(display, b"GAMESCOPECTRL_BASELAYER_APPID").is_some_and(|v| v.contains(&appid))
+}
+
+/// Steam owns the box's own session: it is gamescope, a root of it carries Steam's baselayer
+/// atom, and this home's Steam runs. A gamescope a person started around an app has no such atom.
+pub(crate) fn steam_owns_desk() -> bool {
+    let home = std::env::var_os("HOME");
+    owns_desk(
+        crate::detect_active_session().kind,
+        || {
+            xwayland_cursor_targets(None).iter().any(|(display, _)| {
+                root_cardinals(display, b"GAMESCOPECTRL_BASELAYER_APPID").is_some()
+            })
+        },
+        || home.is_some_and(|h| home_steam_pid(std::path::Path::new(&h)).is_some()),
+    )
+}
+
+/// [`steam_owns_desk`] on its inputs, each read only once the ones before it hold.
+fn owns_desk(
+    kind: crate::ActiveKind,
+    baselayer: impl FnOnce() -> bool,
+    steam: impl FnOnce() -> bool,
+) -> bool {
+    kind == crate::ActiveKind::Gaming && baselayer() && steam()
 }
 
 /// Whether the focused app presents an HDR surface on `display`, from gamescope's
@@ -258,8 +282,8 @@ pub(super) fn poll_managed_node(unit: &str) -> Option<ManagedNode> {
 }
 
 /// Log line first: `node.name=gamescope` sits on both the adapter and the stream.
-/// `&mut Child` so a `vkCreateDevice` death (under a second) returns `None` now;
-/// polling the corpse for the full timeout blamed the GPU.
+/// `&mut Child` so a gamescope that dies before publishing (a `vkCreateDevice` failure) ends
+/// the wait at once instead of polling the corpse for the full `timeout`.
 pub(super) fn wait_for_node(
     timeout: Duration,
     log: &std::path::Path,
@@ -317,9 +341,10 @@ fn node_from_log(log: &std::path::Path) -> Option<u32> {
 }
 
 /// This instance's `GAMESCOPE_WAYLAND_DISPLAY` name, from `Running compositor on wayland
-/// display 'gamescope-N'`. It is the seat key: every discovery below filters on it, because a
-/// concurrent seat's gamescope is equally discoverable and taking the first match delivers one
-/// seat's launch (and cursor) to another's screen.
+/// display 'gamescope-N'`. It is the seat key: [`xwayland_cursor_targets`] and
+/// [`discover_session_display_env`] filter on it, because a concurrent seat's gamescope is
+/// equally discoverable and taking the first match delivers one seat's launch (and cursor) to
+/// another's screen.
 pub(super) fn wayland_name_from_log(log: &std::path::Path) -> Option<String> {
     const MARK: &str = "Running compositor on wayland display ";
     let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
@@ -564,9 +589,10 @@ pub(crate) fn is_available() -> bool {
     .unwrap_or(false)
 }
 
-/// Absolute path: the session-plus wrapper and the SteamOS PATH shim run outside this `PATH`.
-/// Rungs: `PUNKTFUNK_GAMESCOPE_BIN` → `punktfunk-gamescope` on `PATH`, then beside the host →
-/// stock `gamescope`. A SteamOS seat's host finds the owner's build only beside itself.
+/// An absolute path when one resolves, since the session-plus wrapper and the SteamOS PATH shim
+/// run outside this `PATH`. Rungs: `PUNKTFUNK_GAMESCOPE_BIN` (taken as given) →
+/// `punktfunk-gamescope` on `PATH`, then beside the host → stock `gamescope` on `PATH`, else the
+/// bare name. A SteamOS seat's host finds the owner's build only beside itself.
 pub(crate) fn gamescope_bin() -> &'static str {
     static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
@@ -618,6 +644,11 @@ fn prepend_path_dir(dir: &str, path: &str) -> String {
     }
 }
 
+/// `--mangoapp` makes gamescope exec this name from its `PATH`, which is ours plus [`REAPER_DIR`].
+pub(super) fn mangoapp_installed() -> bool {
+    which_in_path("mangoapp").is_some()
+}
+
 /// A bare name would look resolved and then fail at spawn.
 fn which_in_path(name: &str) -> Option<String> {
     which_in(&crate::with_env_lock(|| std::env::var("PATH").ok())?, name)
@@ -639,9 +670,8 @@ fn which_in(dirs: &str, name: &str) -> Option<String> {
 }
 
 /// A probe's answer, kept for the process once it answered. A probe that could not run
-/// (its budget passed, no binary) returns `miss` and is asked again next time. Keeping a
-/// miss turned one slow `gamescope --version` at boot into a host with no HDR, no in-node
-/// cursor and no custom refresh until a restart.
+/// (its budget passed, no binary) returns `miss` and is asked again next time. A kept miss
+/// would leave the host with no HDR, no in-node cursor and no custom refresh until a restart.
 pub(super) fn remember_once<T: Copy>(
     cell: &std::sync::OnceLock<T>,
     probe: impl FnOnce() -> Option<T>,
@@ -658,8 +688,8 @@ pub(super) fn remember_once<T: Copy>(
 
 /// Process-cached `+pfhdr<N>` (`packaging/gamescope/README.md`). `0` is stock.
 /// Bit depth and cursor compositing are locked before the display exists, so this
-/// is asked once it answers ([`remember_once`]). Monotonic: 1 HDR, 2 cursor,
-/// 3 custom refresh, 4 overlay, 8 XKB on the seat, 9 paint-on-commit.
+/// is asked once it answers ([`remember_once`]). Monotonic: each capability below names its
+/// floor, and `packaging/gamescope/README.md` has the full level table.
 fn gamescope_patch_level() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     remember_once(
@@ -690,7 +720,7 @@ fn gamescope_patch_level() -> u32 {
                      cursor composited into the capture stream"
                 );
             } else {
-                // INFO, matching the capable branch. A DEBUG miss hid why `capture_supports_hdr` was false.
+                // INFO, matching the capable branch: it says why `capture_supports_hdr` is false.
                 tracing::info!(
                     bin = %gamescope_bin(),
                     "gamescope has no {PFHDR_MARKER} marker — sessions on this backend stay 8-bit SDR \
@@ -752,16 +782,34 @@ pub(crate) fn gamescope_planar_capture_in_vram() -> bool {
     gamescope_patch_level() >= 25 && !flags_lost()
 }
 
+/// A planar capture lists tiled modifiers too. Below this it lists LINEAR alone, which
+/// fixates our default as [`gamescope_offers_tiled_capture`] says.
+pub(crate) fn gamescope_offers_tiled_planar_capture() -> bool {
+    gamescope_patch_level() >= 40 && !flags_lost()
+}
+
 /// The 10-bit capture formats are offered under BT.709 as well as PQ. Below this every 10-bit
 /// negotiation is HDR, so a 10-bit SDR session captures 8-bit and the encoder widens it.
 pub(crate) fn gamescope_captures_sdr10() -> bool {
     gamescope_patch_level() >= 26 && !flags_lost()
 }
 
+/// `-r` reads a decimal and the frame limiter paces off the exact refresh. Below this a
+/// gamescope refuses a refresh with a fraction and does not start.
+pub(crate) fn gamescope_runs_exact_rates() -> bool {
+    gamescope_patch_level() >= 37 && !flags_lost()
+}
+
 /// `GAMESCOPE_SET_OUTPUT_MODE`. Below this a spawn serves the one mode it was started at, and
 /// a client asking for another retires it.
 pub(crate) fn gamescope_can_resize_output() -> bool {
     gamescope_patch_level() >= 19 && !flags_lost()
+}
+
+/// `--output-size-mm` and `GAMESCOPE_SET_OUTPUT_SIZE_MM`. Below this a gamescope refuses the
+/// flag and does not start.
+pub(crate) fn gamescope_takes_output_size() -> bool {
+    gamescope_patch_level() >= 44 && !flags_lost()
 }
 
 /// The resize lands on the compositor's next pass, so this is tens of milliseconds. The
@@ -779,11 +827,7 @@ pub(crate) fn resize_kept_output(seat: Option<&str>, mode: crate::Mode) -> bool 
         return false;
     };
     // `-r` at spawn is `game_hz`, so the resize asks for the rate a fresh spawn would.
-    let want = [
-        mode.width,
-        mode.height,
-        super::game_hz(mode.refresh_hz.max(1)) * 1000,
-    ];
+    let want = [mode.width, mode.height, super::game_mhz(mode)];
     xwayland_cursor_targets(Some(seat))
         .into_iter()
         .any(|(dpy, _xauth)| set_output_mode(&dpy, want))
@@ -836,6 +880,58 @@ fn set_output_mode(display: &str, want: [u32; 3]) -> bool {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Tell the gamescope on `seat` the size its picture has on the screen now showing it, in
+/// millimetres. Its display reports that size, and Steam scales its interface for it. `None`
+/// is a screen that states no size.
+///
+/// `seat` is required, as in [`resize_kept_output`]. A gamescope that never interned the atom
+/// keeps the size it was started with.
+pub(crate) fn set_output_size(seat: Option<&str>, mm: Option<(u16, u16)>) {
+    let Some(seat) = seat else {
+        return;
+    };
+    let (w, h) = mm.unwrap_or_default();
+    let told = xwayland_cursor_targets(Some(seat))
+        .into_iter()
+        .any(|(dpy, _xauth)| set_output_size_on(&dpy, [w.into(), h.into()]));
+    tracing::debug!(
+        seat,
+        w_mm = w,
+        h_mm = h,
+        told,
+        "gamescope: client screen size"
+    );
+}
+
+/// Write `mm` to `display`'s root window. `false`: no such display, or its gamescope has no
+/// such atom.
+fn set_output_size_on(display: &str, mm: [u32; 2]) -> bool {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let Some((conn, root)) = root_atoms(display) else {
+        return false;
+    };
+    let atom = conn
+        .intern_atom(true, b"GAMESCOPE_SET_OUTPUT_SIZE_MM")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map_or(0, |r| r.atom);
+    atom != 0
+        && conn
+            .change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &mm)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some()
+}
+
+/// The seat key of the gamescope in `scope`: its Wayland display's name, which its EIS socket
+/// carries with `-ei` appended.
+pub(super) fn seat_in(scope: Scope<'_>) -> Option<String> {
+    find_gamescope_eis_socket(scope)?
+        .strip_suffix("-ei")
+        .map(str::to_string)
 }
 
 /// Latched when a spawn's gamescope did not receive our flags.
@@ -892,7 +988,7 @@ const MIN_GAMESCOPE: (u32, u32, u32) = (3, 16, 22);
 const MIN_GAMESCOPE_OVERLAY: (u32, u32, u32) = (3, 16, 23);
 
 /// Warn below [`MIN_GAMESCOPE`] / [`MIN_GAMESCOPE_OVERLAY`], once per host: the binary does
-/// not change under a running host, and the exec sat on every bare-spawn connect.
+/// not change under a running host, and the exec would otherwise run on every bare-spawn connect.
 pub(super) fn check_gamescope_version() -> Option<(u32, u32, u32)> {
     static CHECKED: std::sync::OnceLock<Option<(u32, u32, u32)>> = std::sync::OnceLock::new();
     *CHECKED.get_or_init(check_gamescope_version_now)
@@ -1042,8 +1138,9 @@ fn refresh_envs<'a>(
 }
 
 /// `(DISPLAY, WAYLAND_DISPLAY, XAUTHORITY)` from a same-uid process on `seat` — matched by its
-/// `GAMESCOPE_WAYLAND_DISPLAY`. Any one can be absent. Without the key this took the first
-/// gamescope in `/proc`, which on a multi-seat host launches into somebody else's session.
+/// `GAMESCOPE_WAYLAND_DISPLAY`. `DISPLAY` and `XAUTHORITY` can be absent. With `seat` `None` it
+/// takes the first gamescope in `/proc`, which on a multi-seat host launches into somebody else's
+/// session.
 pub(super) fn discover_session_display_env(
     seat: Option<&str>,
 ) -> Option<(Option<String>, Option<String>, Option<String>)> {
@@ -1143,6 +1240,21 @@ mod live_probe {
 #[cfg(test)]
 mod tests {
     use super::{node_from_log, wayland_name_from_log};
+
+    /// Steam owns the desk only in a gamescope session whose root carries its atom and with this
+    /// home's Steam running; a desktop never reads the X root.
+    #[test]
+    fn steam_owns_the_desk_only_in_its_own_gamescope() {
+        use crate::ActiveKind::{DesktopKde, Gaming, None as Nothing};
+        let owns = |kind, atom: bool, steam: bool| super::owns_desk(kind, || atom, || steam);
+        assert!(owns(Gaming, true, true));
+        assert!(!owns(Gaming, false, true), "a gamescope a person started");
+        assert!(!owns(Gaming, true, false), "Steam is not running");
+        assert!(!owns(DesktopKde, true, true));
+        assert!(!owns(Nothing, true, true));
+        let read = |_: bool| -> bool { panic!("a desktop reads no gamescope atom") };
+        assert!(!super::owns_desk(DesktopKde, || read(true), || read(true)));
+    }
 
     /// `environ` is read once per `(pid, start ticks)`: a steady sweep reads nothing, a restarted
     /// pid reads again, a gone pid leaves the cache.

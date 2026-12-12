@@ -139,9 +139,25 @@ pub fn art_sampling() -> skia_safe::SamplingOptions {
     skia_safe::SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear)
 }
 
-/// Status red (GTK `#ff938a`). A warning must not follow the wallpaper.
+/// Status red. A warning must not follow the wallpaper.
 pub const ERROR: Color4f = Color4f::new(1.0, 0.576, 0.541, 1.0);
 pub const ONLINE_GREEN: Color4f = Color4f::new(0.20, 0.84, 0.29, 1.0);
+/// A failure toast's mark and a low battery's cell, darker than [`ERROR`]'s text red.
+pub(crate) const FAILURE_RED: Color4f = Color4f::new(0.93, 0.31, 0.28, 1.0);
+/// A modal card's plate over its scrim: the ring editor's picker, the shortcut recorder.
+pub(crate) const SHEET_FILL: Color4f = Color4f::new(0.06, 0.055, 0.1, 0.96);
+/// A key tray's plate: the on-screen keyboard's and the key combination editor's.
+pub(crate) const TRAY_FILL: Color4f = Color4f::new(0.05, 0.045, 0.09, 0.55);
+
+/// A stored `#RRGGBB` accent, opaque; `None` for any other text, so the caller picks the
+/// fallback its surface needs.
+pub(crate) fn hex_rgb(hex: &str) -> Option<Color4f> {
+    let v = (hex.strip_prefix('#'))
+        .filter(|h| h.len() == 6)
+        .and_then(|h| u32::from_str_radix(h, 16).ok())?;
+    let channel = |shift: u32| ((v >> shift) & 0xff) as f32 / 255.0;
+    Some(Color4f::new(channel(16), channel(8), channel(0), 1.0))
+}
 
 /// Glyph stroke, dp: every Lucide mark and device silhouette, whatever its box, so a 44 dp
 /// mark and a 20 dp chevron on one screen share a weight. `icons::draw_icon` and
@@ -157,8 +173,8 @@ pub const HAIRLINE: f64 = 1.2;
 pub struct Ink {
     fg: Color4f,
     accent: Color4f,
-    /// Glass at a panel's top and at its foot. The shell draws no glass since the panel became
-    /// a line; the theme lab's data (`dump_theme_lab`) still carries both for its preview.
+    /// Glass at a panel's top and at its foot. The shell draws none; the theme lab's data
+    /// (`dump_theme_lab`) carries both for its preview.
     #[allow(dead_code)]
     glass: Color4f,
     #[allow(dead_code)]
@@ -218,7 +234,8 @@ const PALE_INK: Ink = Ink {
 /// A white-ink field whose ground is brighter than this takes [`VIVID_INK`].
 const VIVID_GROUND: f64 = 0.3;
 
-/// Relative luminance of an sRGB colour, for picking ink against a ground.
+/// Rec. 709 luma of the components as given, for picking ink against a ground. Unlike
+/// `Rgb::luminance` in pf-client-core it does not linearise first.
 pub(crate) fn luma((r, g, b): (f64, f64, f64)) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
@@ -280,17 +297,20 @@ impl Ink {
 }
 
 /// What one frame draws with: the palette's ink, whether motion and the interface are reduced,
-/// the safe area's left inset, the element layer's focus ledger, and the text an input method
-/// is composing. The shell builds one a frame with [`Frame::next`] and hands it down in
-/// [`crate::screens::Ctx`]; whatever draws takes it as `ui`. A host drawing the kit on its own
-/// makes one with [`Frame::new`].
+/// the safe area's left inset, the legend, the element layer's focus ledger, and the text an
+/// input method is composing. The shell builds one a frame with [`Frame::next`] and hands it
+/// down in [`crate::screens::Ctx`]; whatever draws takes it as `ui`. A host drawing the kit on
+/// its own makes one with [`Frame::new`].
 pub struct Frame {
     pub ink: Ink,
+    /// The legend of the device in hand: what the hint bar draws and what a sentence calls a
+    /// button ([`crate::glyphs::button_name`]). [`Frame::new`] starts at Xbox letters.
+    pub glyphs: crate::glyphs::GlyphStyle,
     /// Travel suppressed this frame. Callers keep the state change and drop the glide.
     /// Never used to skip a haptic: the pulse replaces the motion.
     pub reduce_motion: bool,
-    /// The reduced interface: a TV-class GPU. Passes that read back what is already drawn
-    /// (a backdrop blur) break a tiled GPU's render pass and are skipped.
+    /// The reduced interface: a TV-class GPU, as the setting resolves for this frame
+    /// (`reduce_ui_res`). What draws cheaper there reads this, never the setting.
     pub reduced_ui: bool,
     /// The safe area's left inset, px ([`Frame::edge`]).
     pub side_inset: f64,
@@ -317,6 +337,7 @@ impl Frame {
     pub fn new(ink: Ink, reduce_motion: bool, reduced_ui: bool, side_inset: f64) -> Frame {
         Frame {
             ink,
+            glyphs: crate::glyphs::GlyphStyle::Letters,
             reduce_motion,
             reduced_ui,
             side_inset,
@@ -501,7 +522,7 @@ pub fn focus_ring(canvas: &Canvas, ui: &Frame, rect: Rect, corner: f32, k: f32) 
 /// [`focus_halo`] growth past the card, design units. Applied to both rect and corner radius.
 const HALO_OUTSET: f32 = 4.0;
 
-/// Accent glow under the focused card. Drawn behind [`drop_shadow`].
+/// Accent glow under the focused card. Draw it before [`drop_shadow`] so the shadow lies over it.
 pub fn focus_halo(canvas: &Canvas, ui: &Frame, rect: Rect, corner: f32, k: f32, f: f32) {
     if f <= 0.01 {
         return;
@@ -521,7 +542,7 @@ pub fn focus_halo(canvas: &Canvas, ui: &Frame, rect: Rect, corner: f32, k: f32, 
     };
     let mut p = fill(Color4f::new(c.r, c.g, c.b, alpha));
     // Outer, not Normal: Normal keeps the interior, so the halo fills the card
-    // at full accent and shows through translucent glass (α 0.62 / 0.66).
+    // at full accent and shows through a translucent card.
     p.set_mask_filter(MaskFilter::blur(
         skia_safe::BlurStyle::Outer,
         10.0 * k,
@@ -601,6 +622,9 @@ pub struct Fonts {
     collection: FontCollection,
     /// The collection's asset manager, kept to register faces added later.
     provider: TypefaceFontProvider,
+    /// Makes every face from bytes. Production shares it with the system fallback: each
+    /// system manager is a whole fontconfig load on Linux.
+    mgr: FontMgr,
     /// The host's own faces ([`build_fonts_with`], [`Fonts::add_fallback`]), tried before
     /// the system's.
     extra: Vec<Typeface>,
@@ -629,8 +653,8 @@ struct Fallback {
     pages: HashMap<(u32, W), Typeface>,
 }
 
-/// The language hint a font manager reads. Android's fallback list tags Chinese by script,
-/// fontconfig by region; each spelling picks the other's wrong Han face.
+/// The language hint a font manager reads. Android's fallback list (Android 15) tags Chinese by
+/// script, fontconfig (2.18) by region; each spelling picks the other's wrong Han face.
 fn font_lang(lang: &'static str) -> &'static str {
     const CHINESE: [(&str, &str); 3] = [
         ("zh-Hans", "zh-CN"),
@@ -770,23 +794,25 @@ pub fn build_fonts() -> Result<Fonts> {
 
 /// Geist, then `fallback`'s faces for the chars it lacks, then the system's. A host with no
 /// system fonts (a console, the browser) hands a CJK face here, or every Han, kana and Hangul
-/// char draws as a box. Each blob is one face; of a collection, its first.
+/// char draws as a box. Each blob is one face; of a collection, its first. One system
+/// manager makes the faces and serves the system's.
 pub fn build_fonts_with(fallback: &[&[u8]]) -> Result<Fonts> {
-    build(fallback, FontMgr::new())
+    let system = FontMgr::new();
+    build(fallback, system.clone(), system)
 }
 
 /// Fonts with no system faces: what a test draws does not hang on the machine's fonts.
 #[cfg(test)]
 pub(crate) fn test_fonts(fallback: &[&[u8]]) -> Fonts {
-    build(fallback, FontMgr::empty()).expect("faces load")
+    build(fallback, FontMgr::new(), FontMgr::empty()).expect("faces load")
 }
 
-/// A face for chars Geist lacks: Lucide's icons, at private-use codepoints from U+E000.
+/// A face for chars Geist lacks: Lucide's icons, at private-use-area codepoints.
 #[cfg(test)]
 pub(crate) const TEST_FALLBACK: &[u8] = include_bytes!("../../../../assets/lucide/font/lucide.ttf");
 
-fn build(fallback: &[&[u8]], system: FontMgr) -> Result<Fonts> {
-    let mgr = FontMgr::new();
+/// Geist and `fallback` made by `mgr`; `system` draws the chars none of them has.
+fn build(fallback: &[&[u8]], mgr: FontMgr, system: FontMgr) -> Result<Fonts> {
     let geist = |bytes, which: &str| {
         (mgr.new_from_data(Data::new_copy(bytes), None))
             .ok_or_else(|| anyhow!("embedded Geist face rejected: {which}"))
@@ -812,6 +838,7 @@ fn build(fallback: &[&[u8]], system: FontMgr) -> Result<Fonts> {
         bold,
         collection,
         provider,
+        mgr,
         extra: Vec::new(),
         families: vec!["Geist".to_owned()],
         fallback: RefCell::default(),
@@ -833,14 +860,13 @@ impl Fonts {
         }
     }
 
-    /// Register `faces` after the fallback faces already held; each blob is one face. What was
-    /// found or shaped without them is dropped, so the next draw uses them. On an error none
-    /// is added.
+    /// Register `faces` after the fallback faces already held; each blob is one face, made by
+    /// the manager that made Geist. What was found or shaped without them is dropped, so the
+    /// next draw uses them. On an error none is added.
     pub fn add_fallback(&mut self, faces: &[&[u8]]) -> Result<()> {
-        let mgr = FontMgr::new();
         let loaded = (faces.iter().enumerate())
             .map(|(i, bytes)| {
-                (mgr.new_from_data(Data::new_copy(bytes), None))
+                (self.mgr.new_from_data(Data::new_copy(bytes), None))
                     .ok_or_else(|| anyhow!("fallback face rejected: {i}"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -955,7 +981,7 @@ impl Fonts {
         }
     }
 
-    /// `draw_str` at a baseline, not a top edge. Returns the advance so callers can chain runs.
+    /// `draw_str` at a baseline, not a top edge.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -966,12 +992,13 @@ impl Fonts {
         w: W,
         size: f64,
         color: Color4f,
-    ) -> f32 {
+    ) {
         self.put(canvas, text, x, baseline, w, size, color, None)
     }
 
     /// [`draw`](Self::draw) for a run its caller gave `boxed` width. Each face's run sits on
-    /// the one baseline. The text probe checks the run against `boxed`, else the canvas clip.
+    /// the one baseline, after the runs before it. The text probe checks the run against
+    /// `boxed`, else the canvas clip.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(unused_variables))]
     fn put(
@@ -984,14 +1011,13 @@ impl Fonts {
         size: f64,
         color: Color4f,
         boxed: Option<f64>,
-    ) -> f32 {
+    ) {
         let paint = fill(color);
         let runs = self.runs(text, w);
-        let advance = match &runs {
+        match &runs {
             None => {
                 let font = self.font(w, size);
                 canvas.draw_str(text, Point::new(x as f32, baseline as f32), &font, &paint);
-                font.measure_str(text, None).0
             }
             Some(runs) => {
                 let mut pen = x as f32;
@@ -1000,14 +1026,16 @@ impl Fonts {
                     canvas.draw_str(t, Point::new(pen, baseline as f32), &font, &paint);
                     pen += font.measure_str(t, None).0;
                 }
-                pen - x as f32
             }
-        };
+        }
         #[cfg(test)]
         {
             let whole = [(text, self.face(w).clone())];
-            let missing = (runs.as_deref().unwrap_or(&whole).iter())
-                .any(|(t, face)| t.chars().any(|c| !has(face, c)));
+            let runs = runs.as_deref().unwrap_or(&whole);
+            let missing = (runs.iter()).any(|(t, face)| t.chars().any(|c| !has(face, c)));
+            let advance: f32 = (runs.iter())
+                .map(|(t, face)| sized(face, size).measure_str(t, None).0)
+                .sum();
             crate::textprobe::run(
                 canvas,
                 text,
@@ -1020,7 +1048,6 @@ impl Fonts {
                 missing,
             );
         }
-        advance
     }
 
     /// Bump the paragraph-cache clock. Entries not drawn this frame or the last
@@ -1243,6 +1270,15 @@ pub(crate) fn contrast(a: Color4f, b: Color4f) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_accent_is_six_hex_digits_after_a_hash() {
+        let c = hex_rgb("#ff8000").expect("well formed");
+        assert_eq!((c.r, c.g, c.b, c.a), (1.0, 128.0 / 255.0, 0.0, 1.0));
+        for bad in ["ff8000", "#ff80", "#ff800000", "#gg8000", ""] {
+            assert_eq!(hex_rgb(bad), None, "{bad}");
+        }
+    }
+
     /// `cargo test -p pf-console-ui --lib dump_theme_lab -- --ignored` refreshes
     /// `tools/theme-lab/lab-data.json`: the palette table, the inks [`Ink::of`] picks from, and
     /// the field shader around its gradient, which the lab rebuilds from edited stops.
@@ -1348,8 +1384,10 @@ mod tests {
         assert_ne!(bare, latin + lucide);
         let mut surface = skia_safe::surfaces::raster_n32_premul((200, 40)).unwrap();
         let ink = Color4f::new(1.0, 1.0, 1.0, 1.0);
-        let drawn = fonts.draw(surface.canvas(), text, 0.0, 30.0, W::Regular, 16.0, ink);
-        assert_eq!(drawn, latin + lucide);
+        crate::textprobe::begin();
+        fonts.draw(surface.canvas(), text, 0.0, 30.0, W::Regular, 16.0, ink);
+        let drawn = &crate::textprobe::end()[0];
+        assert_eq!(drawn.x1 - drawn.x0, latin + lucide);
     }
 
     /// A face added to live fonts draws, on both text paths, the char that drew as a box,
@@ -1377,6 +1415,29 @@ mod tests {
         assert_eq!(fonts.take_missing(), "");
         assert!(fonts.add_fallback(&[b"not a font"]).is_err());
         assert_eq!(fonts.extra.len(), 1);
+    }
+
+    /// One system manager making the faces and serving the fallback resolves every char,
+    /// added faces included, to the face separate managers did.
+    #[test]
+    fn a_shared_manager_resolves_the_faces_separate_ones_did() {
+        let mut shared = build_fonts_with(&[]).unwrap();
+        let mut separate = build(&[], FontMgr::new(), FontMgr::new()).unwrap();
+        for fonts in [&mut shared, &mut separate] {
+            fonts.add_fallback(&[TEST_FALLBACK]).unwrap();
+        }
+        let text = "Punktfunk Ж \u{e58a} 日本 한국 ①";
+        for w in [W::Regular, W::Bold] {
+            for c in text.chars() {
+                let (a, b) = (shared.face_for(c, w), separate.face_for(c, w));
+                assert_eq!(a.family_name(), b.family_name(), "{c:?}");
+                assert_eq!(has(&a, c), has(&b, c), "{c:?}");
+            }
+            assert_eq!(
+                shared.measure(text, w, 16.0),
+                separate.measure(text, w, 16.0)
+            );
+        }
     }
 
     /// A long line of chars Geist lacks ellipsizes inside its box: Lucide icons always, and

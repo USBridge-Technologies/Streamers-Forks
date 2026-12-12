@@ -1,6 +1,6 @@
-//! A title's details (design §2.5): its cover and facts, what this device has played of it, and
-//! what it does — play, favorite, the preset it always streams with, its link. An `AdwDialog`,
-//! so a narrow window gets it as a bottom sheet.
+//! A title's details (design/linux-client-overhaul.md §2.5): its cover and facts, what this
+//! device has played of it, and what it does — play, favorite, the preset it always streams
+//! with, its link. An `AdwDialog`, so a narrow window gets it as a bottom sheet.
 
 use super::{LibraryMsg, Shelf, View};
 use crate::store::Store;
@@ -10,17 +10,16 @@ use pf_client_core::library_layout::stats_line;
 use pf_l10n::{client, common, desktop};
 use std::rc::Rc;
 
+/// Presents title `id`'s details over `parent`; `None` for a title the shelf does not list.
 pub fn show(
     parent: &impl IsA<gtk::Widget>,
     view: &Rc<View>,
     store: &Rc<Store>,
     shelf: &Shelf,
     id: &str,
-) {
+) -> Option<adw::Dialog> {
     let games = view.games.borrow();
-    let Some(g) = games.iter().find(|g| g.id == id) else {
-        return;
-    };
+    let g = games.iter().find(|g| g.id == id)?;
     let running = view.running.borrow().get(id).cloned();
     let dialog = adw::Dialog::builder()
         .title(&g.title)
@@ -84,8 +83,9 @@ pub fn show(
         body.append(&dim(&line));
     }
 
+    // A title up on this device's own host is played, not resumed.
     let play = gtk::Button::builder()
-        .label(if running.is_some() {
+        .label(if running.is_some() && !view.here.get() {
             client::lib_resume()
         } else {
             common::common_play()
@@ -161,10 +161,12 @@ pub fn show(
     toolbar.set_content(Some(&scroll));
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
+    Some(dialog)
 }
 
 /// The preset this title always streams with, beating the host's own binding; "Same as the
-/// host" clears it. The session resolves it on every launch of the title (design D6).
+/// host" clears it. The session resolves it on every launch of the title
+/// (design/linux-client-overhaul.md D6).
 fn preset_row(store: &Rc<Store>, shelf: &Shelf, id: &str) -> adw::ComboRow {
     let presets: Vec<(String, String)> = store
         .presets()

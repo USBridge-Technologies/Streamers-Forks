@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuDefaults
@@ -111,12 +112,12 @@ import kotlinx.coroutines.withContext
  * persist immediately; [onBack] returns to the connect screen.
  *
  * **Structure mirrors the desktop/Apple settings revamp** ([SettingsCategory], and the Windows
- * client's `app/settings.rs`), so every client reads the same way: General = session/app behaviour,
+ * client's `app/settings/`), so every client reads the same way: General = session/app behaviour,
  * Display = everything about the picture, Input = touch/keyboard/mouse, Audio, Controllers, About.
  * Each field carries its explanation DIRECTLY under it (the `described()` idiom — see
  * [SettingDropdown]'s `caption` and [ToggleRow]'s `subtitle`) rather than as loose paragraphs
- * floating between controls; the only form-level notes are the "applies from the next session"
- * footers, one per affected category.
+ * floating between controls; the form-level notes are the "applies from the next session"
+ * footers, one per affected category, and the Interface group's console-unavailable footer.
  *
  * **One settings UI, not two.** The scope switcher on top edits either the global defaults
  * ([onChange], the base layer every preset inherits from) or one preset's overrides — the same
@@ -167,12 +168,10 @@ fun SettingsScreen(
      *
      * [update] and [resetField] reach the rows as `::update` / `::resetField` — callable references,
      * and two of those compare EQUAL however different the scope they captured. Compose therefore
-     * sees an unchanged callback and skips [CategoryDetail] on a scope switch that doesn't move any
-     * value on screen — which is the ordinary case, since a preset inherits the globals until it
-     * overrides something. The row then kept calling the reference it was first handed and wrote
-     * into the scope the user had just LEFT: edit a default, switch to a preset, edit the same row
-     * — the globals move again and the preset records nothing; switch back and the next edit lands
-     * on the preset. Reading the live state here is what makes the write follow the chips.
+     * may see an unchanged callback and skip a row on a scope switch that doesn't move any value
+     * on screen — the ordinary case, since a preset inherits the globals until it overrides
+     * something — and that row keeps calling the reference it was first handed. Reading the live
+     * state here is what makes the write follow the chips.
      */
     fun scopePreset(): StreamPreset? = scopeId?.let { id -> presets.firstOrNull { it.id == id } }
 
@@ -206,6 +205,14 @@ fun SettingsScreen(
     fun resetAll() {
         globals = globals.reset(isTvDevice(context))
         onChange(globals)
+    }
+
+    /** HDR on for a display with no headroom, on the player's yes to the warning. */
+    fun allowHdrWithoutHeadroom() {
+        val preset = scopePreset()
+        globals = globals.allowingHdrWithoutHeadroom(inPreset = preset != null)
+        onChange(globals)
+        if (preset != null) update("hdr_enabled", globals.effectiveFor(preset).copy(hdrEnabled = true))
     }
 
     // Mic uplink — turning it on requests RECORD_AUDIO; if denied, the toggle stays off.
@@ -246,8 +253,8 @@ fun SettingsScreen(
         QuickActionsScreen(
             blob = s.overlayActions,
             onChange = { update("overlay_actions", s.copy(overlayActions = it)) },
-            // Reset drops the override in preset scope (design §3.3) and clears the global
-            // otherwise; an empty blob is the platform default.
+            // Reset drops the override in preset scope (design/touch-client-overlay.md §3.3) and
+            // clears the global otherwise; an empty blob is the platform default.
             onReset = {
                 if (active != null) {
                     resetField("overlay_actions")
@@ -329,7 +336,7 @@ fun SettingsScreen(
                     onBack = onBack,
                 ) { cat ->
                     // Keyed on the scope: switching chips rebuilds the page rather than recomposing
-                    // it in place. Correctness no longer depends on it (see [scopePreset]), but a
+                    // it in place. Correctness does not depend on it (see [scopePreset]), but a
                     // row's own `remember` is per-scope state too — "Custom…" picked while editing
                     // a preset has no business still being picked over on the defaults.
                     key(active?.id) {
@@ -339,6 +346,7 @@ fun SettingsScreen(
                             onChange = ::update,
                             context = context,
                             onMicChange = onMicChange,
+                            onHdrWithoutHeadroom = ::allowHdrWithoutHeadroom,
                             onOpenControllers = { showControllers = true },
                             onOpenQuickActions = { showQuickActions = true },
                             onOpenLicenses = { showLicenses = true },
@@ -516,9 +524,9 @@ private val LocalSettingsScope = compositionLocalOf {
 
 /**
  * Wraps rows that are facts about THIS DEVICE or this app rather than about a stream — the console
- * UI toggle, the library browser, auto-wake, the controller diagnostics, rumble mirroring, SC2
- * capture (design §3, tiers G and H). They never belong to a preset, so in preset scope they
- * simply don't render.
+ * UI toggle, the library browser, auto-wake, the controller diagnostics, rumble mirroring,
+ * DualSense capture (design/client-settings-profiles.md §3, tiers G and H). They never belong to a
+ * preset, so in preset scope they simply don't render.
  */
 @Composable
 private fun DeviceScopeOnly(content: @Composable () -> Unit) {
@@ -562,9 +570,9 @@ private fun changedCount(vararg flags: Boolean) = flags.count { it }
 private fun OverrideBadge(field: String?) {
     val scope = LocalSettingsScope.current
     if (!scope.presetScope || field == null || field !in scope.overridden) return
-    // One compact line. A `TextButton` here carried its own 48dp touch target and dwarfed both the
-    // control it annotates and the caption under it; the reset keeps a generous padded hit area
-    // instead, which is the right trade for a secondary action inside a dense settings list.
+    // One compact line, not a `TextButton`: its own 48dp touch target would dwarf both the control
+    // it annotates and the caption under it. The reset keeps a generous padded hit area instead,
+    // the right trade for a secondary action inside a dense settings list.
     Row(
         verticalAlignment = Alignment.CenterVertically,
         // No vertical padding of its own: this row is the FIRST thing in a card whose column
@@ -671,6 +679,7 @@ private fun CategoryDetail(
     onChange: (String, Settings) -> Unit,
     context: android.content.Context,
     onMicChange: (Boolean) -> Unit,
+    onHdrWithoutHeadroom: () -> Unit,
     onOpenControllers: () -> Unit,
     onOpenQuickActions: () -> Unit,
     onOpenLicenses: () -> Unit,
@@ -688,7 +697,7 @@ private fun CategoryDetail(
         if (titled) Text(stringResource(category.title), style = MaterialTheme.typography.headlineMedium)
         when (category) {
             SettingsCategory.General -> GeneralSettings(settings, onChange, onResetAll)
-            SettingsCategory.Display -> DisplaySettings(settings, onChange, context)
+            SettingsCategory.Display -> DisplaySettings(settings, onChange, context, onHdrWithoutHeadroom)
             SettingsCategory.Input -> InputSettings(settings, onChange, onOpenQuickActions, onOpenShortcuts)
             SettingsCategory.Audio -> AudioSettings(settings, onChange, onMicChange)
             SettingsCategory.Controllers -> ControllerSettings(settings, onChange, onOpenControllers)
@@ -891,12 +900,21 @@ private fun ResetAllGroup(onReset: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, context: android.content.Context) {
-    val (nw, nh, nhz) = nativeDisplayMode(context, secondScreen = s.secondScreen)
+private fun DisplaySettings(
+    s: Settings,
+    update: (String, Settings) -> Unit,
+    context: android.content.Context,
+    onHdrWithoutHeadroom: () -> Unit,
+) {
+    val nhz = nativeDisplayMode(context, secondScreen = s.secondScreen).third
+    // The native row and Custom's seed carry the size a connect asks for: within the decoder.
+    val (nw, nh, _) = s.copy(width = 0, height = 0).effectiveMode(context)
+    // Native names the rate it asks for, fraction and all: "Native (59.94 Hz)".
+    val nativeRate = hzLabel(nativeRefreshMilliHz(context, secondScreen = s.secondScreen))
     // The safe-area row carries its resolved size the same way the native row does. On a display with
     // no cutout this equals the native mode — the row stays, honestly showing that it changes nothing
     // here, rather than silently vanishing on some devices and not others.
-    val (sw, sh, _) = safeDisplayMode(context, secondScreen = s.secondScreen)
+    val (sw, sh, _) = s.copy(width = SAFE_AREA_MODE, height = SAFE_AREA_MODE).effectiveMode(context)
     // "Custom…" picked while the stored size is still a preset — keeps the size fields visible
     // until an edit actually makes it custom (or a preset is re-picked). Custom itself is detected
     // from the stored size, never flagged (see [isCustomResolution]), so nothing new persists.
@@ -923,8 +941,16 @@ private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, con
                     selected = i == family,
                     onClick = {
                         customPicked = false
-                        val (w, h) = Resolutions.nearestIn(a, s.height)
-                        update(SettingsOverlay.FIELD_RESOLUTION, s.copy(width = w, height = h))
+                        // With Native or safe area stored, a device chip picks its own native row and
+                        // the shown family's chip keeps the row: both stay within the decoder.
+                        val size = when {
+                            s.width > 0 -> Resolutions.nearestIn(a, s.height)
+                            a.id == Resolutions.SCREEN -> 0 to 0
+                            a.id == Resolutions.SAFE_AREA -> SAFE_AREA_MODE to SAFE_AREA_MODE
+                            i == family -> null
+                            else -> Resolutions.nearestIn(a, s.height)
+                        }
+                        size?.let { (w, h) -> update(SettingsOverlay.FIELD_RESOLUTION, s.copy(width = w, height = h)) }
                     },
                     label = { Text(a.nameRes?.let { stringResource(it) } ?: a.id) },
                 )
@@ -990,7 +1016,7 @@ private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, con
             label = stringResource(R.string.player_refresh_hz),
             options = REFRESH_OPTIONS.map { hz ->
                 hz to if (hz == 0) {
-                    stringResource(R.string.player_refresh_hz_native_rate, nhz)
+                    stringResource(R.string.player_refresh_hz_native_rate, nativeRate)
                 } else {
                     stringResource(R.string.common_hz, hz)
                 }
@@ -1006,10 +1032,11 @@ private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, con
     // PyroWave sets its own rate: its quality, after the codec row, stands in for Bitrate's, and
     // Bitrate offers Automatic or Fixed. The stored rate is kept for the other codecs.
     val pyrowaveOn = s.codec == "pyrowave" && pyrowaveCapable
-    // HDR is only meaningful on a panel that can present HDR10; on an SDR display the toggle is
-    // disabled (and HDR is never advertised) so the host doesn't send PQ the panel mis-tone-maps.
-    val hdrCapable = remember { displaySupportsHdr(context) }
-    val hdrOn = s.hdrEnabled && hdrCapable
+    // The toggle is off and locked without an HDR10 listing. With one but no headroom it works,
+    // and turning it on asks first, once: the picture comes out darker than SDR.
+    val hdrDisplay = remember { displayHdr(context) }
+    val hdrOn = s.hdrOn(hdrDisplay)
+    var hdrWarning by remember { mutableStateOf(false) }
     SettingsGroup(
         stringResource(R.string.prefs_group_picture),
         footer = stringResource(R.string.prefs_applies_next_session),
@@ -1071,12 +1098,22 @@ private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, con
         ToggleRow(
             title = stringResource(R.string.player_hdr_enabled),
             subtitle = stringResource(
-                if (hdrCapable) R.string.player_hdr_enabled_hint else R.string.android_hdr_unsupported_hint,
+                when (hdrDisplay) {
+                    DisplayHdr.None -> R.string.android_hdr_unsupported_hint
+                    DisplayHdr.NoHeadroom -> R.string.player_hdr_enabled_no_headroom_hint
+                    DisplayHdr.Full -> R.string.player_hdr_enabled_hint
+                },
             ),
             checked = hdrOn,
-            enabled = hdrCapable,
+            enabled = hdrDisplay != DisplayHdr.None,
             field = "hdr_enabled",
-            onCheckedChange = { on -> update("hdr_enabled", s.copy(hdrEnabled = on)) },
+            onCheckedChange = { on ->
+                if (on && hdrDisplay == DisplayHdr.NoHeadroom && !s.hdrWithoutHeadroom) {
+                    hdrWarning = true
+                } else {
+                    update("hdr_enabled", s.copy(hdrEnabled = on))
+                }
+            },
         )
         // The timeline presenter's intent — the Apple client's "Prioritize" pair, same stored
         // values, so a preset written on one platform means the same thing here.
@@ -1212,6 +1249,19 @@ private fun DisplaySettings(s: Settings, update: (String, Settings) -> Unit, con
             caption = stringResource(R.string.player_compositor_hint),
         ) { c -> update("compositor", s.copy(compositor = c)) }
     }
+    if (hdrWarning) {
+        PunktfunkDialog(
+            title = stringResource(R.string.player_hdr_enabled_no_headroom_title),
+            onDismiss = { hdrWarning = false },
+            actions = listOf(
+                DialogAction(stringResource(R.string.player_hdr_enabled_no_headroom_confirm)) {
+                    hdrWarning = false
+                    onHdrWithoutHeadroom()
+                },
+                DialogAction(stringResource(R.string.common_cancel)) { hdrWarning = false },
+            ),
+        ) { PromptText(stringResource(R.string.player_hdr_enabled_no_headroom_body)) }
+    }
 }
 
 /**
@@ -1231,7 +1281,7 @@ private fun HostScreenGroup(s: Settings, update: (String, Settings) -> Unit) {
             val id = IdentityHolder.shared(context).await() ?: return@withContext emptyList()
             hosts.map { kh ->
                 async {
-                    DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.port)
+                    DisplayTargets.fetch(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.port)
                         ?.let { kh.name.ifBlank { kh.address } to it }
                 }
             }.awaitAll().filterNotNull()
@@ -1321,19 +1371,21 @@ private fun InputSettings(
         )
         // Alt+Tab, the Meta chords and the Language key never reach an app; the key service
         // filters them ahead of Android. It is enabled under Accessibility, which we can only
-        // open, and only after [KeyCaptureDisclosure].
+        // open, and only after [KeyCaptureDisclosure]. A build without the service has no row.
         val context = LocalContext.current
         var disclose by remember { mutableStateOf(false) }
         val keysOn = KeyCaptureService.running
-        ClickableRow(
-            title = stringResource(
-                if (keysOn) R.string.android_keyboard_shortcuts_on else R.string.android_keyboard_shortcuts,
-            ),
-            subtitle = stringResource(
-                if (keysOn) R.string.android_keyboard_shortcuts_on_hint else R.string.android_keyboard_shortcuts_hint,
-            ),
-            onClick = { if (KeyCaptureService.running) openAccessibilitySettings(context) else disclose = true },
-        )
+        if (remember { KeyCaptureService.installed(context) }) {
+            ClickableRow(
+                title = stringResource(
+                    if (keysOn) R.string.android_keyboard_shortcuts_on else R.string.android_keyboard_shortcuts,
+                ),
+                subtitle = stringResource(
+                    if (keysOn) R.string.android_keyboard_shortcuts_on_hint else R.string.android_keyboard_shortcuts_hint,
+                ),
+                onClick = { if (KeyCaptureService.running) openAccessibilitySettings(context) else disclose = true },
+            )
+        }
         if (disclose) KeyCaptureDisclosure(onDismiss = { disclose = false })
         // "Shared clipboard" is NOT here: it is a trust decision about one host, so it lives on the
         // host record and is edited from that host's Edit sheet.
@@ -1367,14 +1419,17 @@ private fun AudioSettings(s: Settings, update: (String, Settings) -> Unit, onMic
         ),
         fields = setOf("audio_format", "keep_host_audio", "echo_cancel"),
     ) {
-        // Offered at every channel count: surround negotiates a shorter frame, and only the top of
-        // this list fits nothing. The HUD's `audio lossless …` line reports what a session got.
+        // Offered at every channel count: surround negotiates a shorter frame, or one sent in
+        // parts. 7.1 above 96 kHz fits neither and the host answers Opus, so the caption says so.
+        val hint = stringResource(R.string.player_audio_format_hint)
+        val limit = stringResource(R.string.player_audio_format_surround8_limit_hint)
+        val overLimit = s.audioChannels == 8 && s.audioFormatWire().first > 96_000
         SettingDropdown(
             label = stringResource(R.string.player_audio_format),
             options = AUDIO_FORMAT_OPTIONS.worded(),
             selected = s.audioFormat,
             field = "audio_format",
-            caption = stringResource(R.string.player_audio_format_hint),
+            caption = if (overLimit) "$hint $limit" else hint,
         ) { f -> update("audio_format", s.copy(audioFormat = f)) }
         ToggleRow(
             title = stringResource(R.string.player_keep_host_audio),
@@ -1541,8 +1596,8 @@ private fun AboutSettings(
  * A group of settings rendered inside an outlined card, with an optional sub-section [header]
  * above it and an optional form-level [footer] beneath it. The header is what turns a long
  * category into the scannable sub-sections the desktop clients have ("Resolution", "Quality",
- * "Host output"); the footer carries the one "applies from the next session" note per category —
- * per-field guidance lives on the fields themselves.
+ * "Host output"); the footer carries a form-level note, such as a category's one "applies from
+ * the next session" — per-field guidance lives on the fields themselves.
  */
 @Composable
 internal fun SettingsGroup(
@@ -1822,8 +1877,8 @@ private fun RenderScaleField(scale: Double, onCommit: (Double) -> Unit) {
 
 /**
  * Names the host the Start in row resolves to, and says when it resolves to nothing — which is
- * what every value does until one host is paired. The pointer is written from a host's own card
- * menu, not from this screen, so the caption is where the two meet.
+ * what every value does until one host is paired. The pointer is written from a host's own page
+ * ([HostDetailScreen]), not from this screen, so the caption is where the two meet.
  */
 @Composable
 private fun startInCaption(s: Settings, context: android.content.Context): String {

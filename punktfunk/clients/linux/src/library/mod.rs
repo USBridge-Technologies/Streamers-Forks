@@ -1,7 +1,8 @@
-//! The Library destination (design §2.5): one shelf at a time — a paired host, or a host with
-//! one of its pinned presets — laid out in the sections this device keeps. The catalog comes
-//! from the disk first, then the host; posters load as their rows are drawn. The rows are one
-//! virtualized list, so a library of thousands scrolls like one of ten.
+//! The Library destination (design/linux-client-overhaul.md §2.5): one shelf at a time — a
+//! paired host, or a host with one of its pinned presets — laid out in the sections this
+//! device keeps. The catalog comes from the disk first, then the host; posters load as their
+//! rows are drawn. The rows are one virtualized list, so a library of thousands scrolls like
+//! one of ten.
 
 pub mod art;
 mod canvas;
@@ -16,7 +17,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use pf_client_core::collate::{GroupBy, SortKey};
 use pf_client_core::hide;
-use pf_client_core::library::{self, GameEntry, LibraryError, RunningGame};
+use pf_client_core::library::{self, GameEntry, LibraryError, RunningGame, ShelfStep};
 use pf_client_core::library_layout as layout;
 use pf_client_core::library_rows::{self as rows, Row};
 use pf_client_core::orchestrate::HostTarget;
@@ -25,6 +26,8 @@ use relm4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// The widest the page's content grows; a wider window centres it.
 const MAX_WIDTH: i32 = 2400;
@@ -35,7 +38,7 @@ const SHELF_KEY: &str = pf_client_core::settings::LIBRARY_SHELF_KEY;
 /// One shelf: a paired host's library, streamed with its binding or a pinned preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
-    /// The host's record id, then `/preset id` for a pinned shelf.
+    /// What the shelf is kept under ([`layout::shelf_key`]).
     pub key: String,
     pub host: HostRef,
     /// "Desk", or "Desk · Work" for a pinned shelf.
@@ -68,6 +71,8 @@ pub struct View {
     pub desktops: RefCell<Vec<Desktop>>,
     /// The grid's columns: every grid row has this many slots.
     pub columns: Cell<usize>,
+    /// A grid column's width and the gap between columns, at the canvas's width ([`grid`]).
+    pub column: Cell<(i32, i32)>,
     pub art: Rc<art::Art>,
     pub sender: relm4::Sender<LibraryMsg>,
     /// The name of the profile this shelf plays as, while the box lets this device hide its
@@ -75,6 +80,9 @@ pub struct View {
     pub hides: RefCell<Option<String>>,
     /// What that profile hides, shown dimmed in the shelf's place while asked for.
     pub hidden: RefCell<Option<Vec<GameEntry>>>,
+    /// The shelf is this device's own host: Play starts a title there, and a title up is not
+    /// resumed by a stream.
+    pub here: Cell<bool>,
 }
 
 impl View {
@@ -99,7 +107,8 @@ pub enum LibraryMsg {
     /// The store changed (hosts, favorites, the sections), or the tab came on screen.
     Refresh,
     Select(String),
-    /// Show this host's shelf: a card's Browse Library, a `browse` link, Start in.
+    /// Show this host's shelf: a card's Browse Library, a link, Start in. On this device's own
+    /// host the request's title then plays as a click on it does.
     Open(ConnectRequest),
     Reload,
     Loaded(u64, Loaded),
@@ -116,6 +125,9 @@ pub enum LibraryMsg {
     Shortcut(String),
     EndGame(String),
     Ended(u64, library::GameEnd, String, Vec<RunningGame>),
+    /// This device's own host answered a Play: why it did not start, if it did not, and what
+    /// it has up now.
+    PlayedHere(u64, Option<String>, Vec<RunningGame>),
     /// Hide a title for the shelf's profile, or show one again (`false`).
     SetHidden(String, bool),
     /// What the host made of it, for the shelf of that generation.
@@ -124,6 +136,8 @@ pub enum LibraryMsg {
     ShowHidden(bool),
     HiddenListed(u64, Result<Vec<GameEntry>, LibraryError>),
     FocusSearch,
+    /// A stream from this device ended: what a host has up has changed.
+    StreamEnded,
     /// The shelf's host no longer takes this device's pin: pair again.
     Pair,
     /// Screenshot scenes: these titles and posters on the selected shelf, no network.
@@ -136,6 +150,8 @@ pub enum LibraryMsg {
 pub enum Loaded {
     Cached(Vec<GameEntry>),
     Fetched(Result<Vec<GameEntry>, library::LibraryError>),
+    /// The host's catalog again after its library changed: the titles alone change.
+    Changed(Vec<GameEntry>),
     Running(Vec<RunningGame>),
     /// The shelf's profile by name, where the box lets this device hide its titles.
     Hides(Option<String>),
@@ -158,6 +174,8 @@ pub struct LibraryPage {
     view: Rc<View>,
     /// Bumped by every load. A result whose generation is stale when it lands is dropped.
     generation: u64,
+    /// The newest load's generation, which a load's worker reads to stop once a newer one began.
+    opening: Arc<AtomicU64>,
     /// The shelf the catalog on screen belongs to, as it was loaded. A re-pair or a new address
     /// changes it, and the shelf loads again.
     loaded: Option<Shelf>,
@@ -177,6 +195,9 @@ pub struct LibraryPage {
     hidden_titles: HashMap<String, GameEntry>,
     /// The page the shelf showed before its hidden titles took its place.
     shelf_page: Option<glib::GString>,
+    /// The last details dialog, its title's id, and whether it is still open: an open one
+    /// closes when the title leaves the shelf. Closing a closed one warns.
+    details: Option<(String, adw::Dialog, Rc<Cell<bool>>)>,
     widgets: Widgets,
 }
 
@@ -231,10 +252,12 @@ impl SimpleComponent for LibraryPage {
             selected: RefCell::default(),
             desktops: RefCell::default(),
             columns: Cell::new(4),
+            column: Cell::new((poster::NATURAL_W, tile::GAP)),
             art: Rc::default(),
             sender: sender.input_sender().clone(),
             hides: RefCell::default(),
             hidden: RefCell::default(),
+            here: Cell::new(false),
         });
 
         let canvas = canvas::Canvas::new(&view, MAX_WIDTH);
@@ -395,6 +418,7 @@ impl SimpleComponent for LibraryPage {
             identity,
             view,
             generation: 0,
+            opening: Arc::default(),
             loaded: None,
             sort: sort_key,
             group: None,
@@ -405,6 +429,7 @@ impl SimpleComponent for LibraryPage {
             drawn: Vec::new(),
             hidden_titles: HashMap::new(),
             shelf_page: None,
+            details: None,
             widgets: Widgets {
                 root,
                 chips,
@@ -441,9 +466,14 @@ impl SimpleComponent for LibraryPage {
                     .map(|s| s.key.clone());
                 match key {
                     Some(key) => self.select(&key),
-                    None => out(LibraryOutput::Toast(desktop::desktop_lib_pair_to_browse(
-                        &req.host.name,
-                    ))),
+                    None => {
+                        return out(LibraryOutput::Toast(desktop::desktop_lib_pair_to_browse(
+                            &req.host.name,
+                        )))
+                    }
+                }
+                if let Some(id) = req.launch.filter(|_| self.here()) {
+                    self.play_here(id);
                 }
             }
             LibraryMsg::Reload if self.view.hidden.borrow().is_some() => self.load_hidden(),
@@ -473,6 +503,7 @@ impl SimpleComponent for LibraryPage {
                 self.group = by;
                 self.relayout();
             }
+            LibraryMsg::Play(id) if self.here() => self.play_here(id),
             LibraryMsg::Play(id) => {
                 if let Some(mut req) = self.shelf().map(|s| s.req) {
                     // A title already up resumes: launching it again is how a second copy starts.
@@ -491,14 +522,22 @@ impl SimpleComponent for LibraryPage {
                 }
             }
             LibraryMsg::ToggleFavorite(id) => {
-                if let Some(fp) = self.shelf().and_then(|s| s.req.host.fp_hex) {
+                if let Some(shelf) = self.shelf() {
+                    let fp = shelf.req.host.pin_or_empty();
                     self.store
-                        .update_settings(|s| layout::toggle_favorite(s, &fp, &id));
+                        .update_settings(|s| layout::toggle_favorite(s, fp, &id));
                 }
             }
             LibraryMsg::Details(id) => {
                 if let Some(shelf) = self.shelf() {
-                    details::show(&self.widgets.root, &self.view, &self.store, &shelf, &id);
+                    let root = &self.widgets.root;
+                    let shown = details::show(root, &self.view, &self.store, &shelf, &id);
+                    self.details = shown.map(|dialog| {
+                        let open = Rc::new(Cell::new(true));
+                        let flag = open.clone();
+                        dialog.connect_closed(move |_| flag.set(false));
+                        (id, dialog, open)
+                    });
                 }
             }
             LibraryMsg::CopyLink(id) => match self.link(&id) {
@@ -546,11 +585,21 @@ impl SimpleComponent for LibraryPage {
                     self.relayout();
                 }
             }
+            LibraryMsg::PlayedHere(generation, refused, running) => {
+                if let Some(why) = refused {
+                    out(LibraryOutput::Toast(why));
+                }
+                if generation == self.generation {
+                    self.set_running(running);
+                    self.relayout();
+                }
+            }
             LibraryMsg::Pair => {
                 if let Some(shelf) = self.shelf() {
                     out(LibraryOutput::Pair(shelf.req));
                 }
             }
+            LibraryMsg::StreamEnded => self.ask_running(),
             LibraryMsg::FocusSearch => {
                 self.widgets.search_bar.set_search_mode(true);
                 self.widgets.search_entry.grab_focus();
@@ -588,13 +637,30 @@ fn connect(req: ConnectRequest) -> LibraryOutput {
     }
 }
 
-/// How many columns a list `width` wide holds at the smallest poster: n posters take
-/// n·150 + (n−1)·16, and the row's margins take the 16 the last gap leaves over. The posters
-/// stretch into whatever is left.
-fn columns_for(width: f64) -> usize {
-    (width / f64::from(poster::NATURAL_W + tile::GAP))
-        .floor()
-        .max(1.0) as usize
+/// The name of the profile `pick`, when its own enumerate row lets this device hide its titles.
+fn hide_offer(host: &HostTarget, mgmt: u16, id: &(String, String), pick: &str) -> Option<String> {
+    let pin = host.pin().and_then(crate::trust::parse_hex32);
+    let listed = pf_client_core::profiles::fetch_enumerate(&host.addr, mgmt, host.port, id, pin);
+    let listed = listed.ok().flatten();
+    hide::offer(listed.as_deref(), Some(pick)).map(|r| r.display_name.clone())
+}
+
+/// The grid on a list `width` wide: its column count, a column's width and the gap. A row's
+/// margins take 8 a side; n posters take n·`NATURAL_W` + (n−1)·`GAP` and stretch into what is
+/// left. A width that holds fewer than three is a phone's: three across from `MIN_W`, with
+/// `COMPACT_GAP`.
+fn grid(width: i32) -> (usize, i32, i32) {
+    let usable = width - 16;
+    let fit = |min: i32, gap: i32| ((usable + gap) / (min + gap)).max(1);
+    let (n, gap) = match fit(poster::NATURAL_W, tile::GAP) {
+        n if n >= 3 => (n, tile::GAP),
+        _ => (
+            fit(poster::MIN_W, tile::COMPACT_GAP).min(3),
+            tile::COMPACT_GAP,
+        ),
+    };
+    let column = ((usable - (n - 1) * gap) / n).max(poster::MIN_W);
+    (n as usize, column, gap)
 }
 
 /// The rows in a scrolled window. The canvas reports its content width as the horizontal page
@@ -609,7 +675,7 @@ fn row_scroller(
         .build();
     let (sender, last) = (sender.clone(), Cell::new(0usize));
     scrolled.hadjustment().connect_page_size_notify(move |adj| {
-        let n = columns_for(adj.page_size());
+        let (n, _, _) = grid(adj.page_size() as i32);
         if n != last.replace(n) {
             sender.input(LibraryMsg::Columns(n));
         }
@@ -760,6 +826,40 @@ fn arrange_menu(
 }
 
 impl LibraryPage {
+    /// The shelf on screen is this device's own host.
+    fn here(&self) -> bool {
+        (self.shelf()).is_some_and(|s| {
+            (s.req.host.pin()).is_some_and(pf_client_core::trust::local::is_this_device)
+        })
+    }
+
+    /// Ask this device's own host to start title `id` on its own screen, on a worker. Why it did
+    /// not, and what the host has up then, come back as [`LibraryMsg::PlayedHere`].
+    fn play_here(&self, id: String) {
+        let Some(shelf) = self.shelf() else {
+            return;
+        };
+        let Some(pin) = shelf.req.host.pin().and_then(crate::trust::parse_hex32) else {
+            return;
+        };
+        let (sender, identity) = (self.view.sender.clone(), self.identity.clone());
+        let generation = self.generation;
+        let (addr, mgmt, port) = (shelf.req.host.addr, shelf.mgmt_port, shelf.req.host.port);
+        std::thread::Builder::new()
+            .name("punktfunk-local-launch".into())
+            .spawn(move || {
+                let answer = library::launch_local(mgmt, port, &identity, pin, &id);
+                tracing::info!(app = %id, ?answer, "local launch");
+                let running = library::fetch_running(&addr, mgmt, port, &identity, Some(pin));
+                let _ = sender.send(LibraryMsg::PlayedHere(
+                    generation,
+                    answer.refusal(),
+                    running,
+                ));
+            })
+            .expect("spawn local-launch thread");
+    }
+
     fn shelf(&self) -> Option<Shelf> {
         let selected = self.view.selected.borrow().clone()?;
         self.view
@@ -795,14 +895,16 @@ impl LibraryPage {
         *self.view.selected.borrow_mut() = pick.clone();
         *self.view.favorites.borrow_mut() = self
             .shelf()
-            .and_then(|s| s.req.host.fp_hex)
-            .map(|fp| layout::favorites(&settings, &fp))
+            .map(|s| layout::favorites(&settings, s.req.host.pin_or_empty()))
             .unwrap_or_default();
         self.sort = SortKey::parse(&settings.library_sort);
         self.widgets.sort.set_state(&self.sort.id().to_variant());
         self.draw_chips();
         match pick {
             None => {
+                // The last shelf's load and watch end with it.
+                self.generation += 1;
+                self.opening.store(self.generation, Ordering::Relaxed);
                 self.loaded = None;
                 self.widgets.banner.set_revealed(false);
                 self.widgets.stack.set_visible_child_name("nohost");
@@ -817,12 +919,13 @@ impl LibraryPage {
         }
     }
 
-    /// A shelf per paired host, then one per preset it pins; a desktop per paired host.
+    /// A shelf per paired host, then one per preset it pins; a desktop per paired host. This
+    /// device's own host has its shelf alone: nothing streams it.
     fn shelves(&self) -> (Vec<Shelf>, Vec<Desktop>) {
         let presets = self.store.presets();
         let (mut shelves, mut desktops) = (Vec::new(), Vec::new());
         for k in self.store.hosts().hosts.iter().filter(|k| k.paired) {
-            let key = k.id.clone().unwrap_or_else(|| k.card_key());
+            let local = pf_client_core::trust::local::is_this_device(&k.fp_hex);
             let req = ConnectRequest {
                 host: HostTarget::from(k),
                 ..ConnectRequest::default()
@@ -836,7 +939,11 @@ impl LibraryPage {
                 mgmt_port: k.mgmt_port.unwrap_or(library::DEFAULT_MGMT_PORT),
                 profile: k.profile.as_ref().map(|p| p.id.clone()),
             };
-            shelves.push(shelf(key.clone(), k.name.clone(), req.clone()));
+            let key = layout::shelf_key(&req.host, None);
+            shelves.push(shelf(key, k.name.clone(), req.clone()));
+            if local {
+                continue;
+            }
             for p in k
                 .pinned_presets
                 .iter()
@@ -845,7 +952,7 @@ impl LibraryPage {
                 let mut pinned = req.clone();
                 pinned.preset = Some(p.id.clone());
                 shelves.push(shelf(
-                    format!("{key}/{}", p.id),
+                    layout::shelf_key(&req.host, Some(&p.id)),
                     format!("{} \u{b7} {}", k.name, p.name),
                     pinned,
                 ));
@@ -873,103 +980,107 @@ impl LibraryPage {
         self.refresh();
     }
 
-    /// Fetch the shelf off the main thread, the disk catalog first. A host that never answers
-    /// keeps the remembered shelf and says so; only a first visit lands on the error page.
+    /// Open the shelf in core off the main thread, the disk catalog first. With Auto-wake a
+    /// sleeping host is woken and asked until it answers. A host that never answers keeps the
+    /// remembered shelf and says so; only a first visit lands on the error page. The worker then
+    /// watches the host's library and sends its catalog again after each change. A newer load
+    /// ends the worker of this one.
     fn load(&mut self, forced: bool) {
         let Some(shelf) = self.shelf() else {
             return;
         };
         self.generation += 1;
         let generation = self.generation;
-        let new_shelf = self.loaded.as_ref() != Some(&shelf);
-        self.loaded = Some(shelf.clone());
-        let pin = shelf
-            .req
-            .host
-            .fp_hex
-            .as_deref()
-            .and_then(crate::trust::parse_hex32);
-        if new_shelf {
-            // Another shelf plays as its own profile, asked anew.
-            *self.view.hidden.borrow_mut() = None;
-            *self.view.hides.borrow_mut() = None;
-            self.hidden_titles.clear();
-            self.shelf_page = None;
-            self.widgets.hidden.set_active(false);
-            self.widgets.hidden.set_visible(false);
-            self.view.games.borrow_mut().clear();
-            self.view.running.borrow_mut().clear();
-            self.view.art.reset(Some(library::HostApi::new(
-                &shelf.req.host.addr,
-                shelf.mgmt_port,
-                shelf.req.host.port,
-                &self.identity,
-                pin,
-            )));
-        }
-        if new_shelf || forced {
+        self.opening.store(generation, Ordering::Relaxed);
+        if self.loaded.as_ref() != Some(&shelf) {
+            self.clear_for(&shelf);
+        } else if forced {
             self.widgets.stack.set_visible_child_name("loading");
             self.widgets.banner.set_revealed(false);
         }
+        self.loaded = Some(shelf.clone());
         if crate::shots::shot_scene().is_some() {
             return;
         }
-        // A sleeping host gets a knock while its remembered shelf is on screen.
-        if self.store.settings().auto_wake && !shelf.req.host.mac.is_empty() {
-            crate::wol::wake(&shelf.req.host.mac, shelf.req.host.addr.parse().ok());
-        }
-        let (sender, identity) = (self.view.sender.clone(), self.identity.clone());
-        let (addr, port, fp) = (shelf.req.host.addr, shelf.mgmt_port, shelf.req.host.fp_hex);
-        let (stream_port, profile) = (shelf.req.host.port, shelf.profile);
+        let wake = self.store.settings().auto_wake;
+        let (sender, opening) = (self.view.sender.clone(), self.opening.clone());
+        let (identity, host, mgmt) = (self.identity.clone(), shelf.req.host, shelf.mgmt_port);
+        let pin = host.pin().and_then(crate::trust::parse_hex32);
+        let profile = shelf.profile;
         std::thread::Builder::new()
             .name("punktfunk-library".into())
             .spawn(move || {
-                let send = |l| sender.send(LibraryMsg::Loaded(generation, l)).is_ok();
-                // Keyed on the pin, so a box on a new DHCP lease is the same library, and on
-                // the profile, so a shelf never shows another profile's titles.
-                if let Some(cached) = fp
-                    .as_deref()
-                    .and_then(|fp| pf_client_core::library_cache::load(fp, profile.as_deref()))
-                    .filter(|c| !c.games.is_empty())
-                {
-                    if !send(Loaded::Cached(cached.games)) {
-                        return;
-                    }
+                let mine = || opening.load(Ordering::Relaxed) == generation;
+                let send = |l| mine() && sender.send(LibraryMsg::Loaded(generation, l)).is_ok();
+                let running =
+                    || library::fetch_running(&host.addr, mgmt, host.port, &identity, pin);
+                let mut open = true;
+                let seq = library::open_shelf(&host, profile.as_deref(), &identity, wake, |step| {
+                    open = match step {
+                        ShelfStep::Cached(games) => send(Loaded::Cached(games.to_vec())),
+                        ShelfStep::Waking => mine(),
+                        ShelfStep::Live(games) => send(Loaded::Fetched(Ok(games.to_vec()))),
+                        ShelfStep::Running(games) => send(Loaded::Running(games.to_vec())),
+                        // A shelf that did not load reads what the host has up all the same.
+                        ShelfStep::Offline(e) | ShelfStep::Failed(e) => {
+                            send(Loaded::Fetched(Err(e.clone())))
+                                && send(Loaded::Running(running()))
+                        }
+                    };
+                    open
+                });
+                if let Some(pick) = profile.as_deref().filter(|_| open) {
+                    send(Loaded::Hides(hide_offer(&host, mgmt, &identity, pick)));
                 }
-                let fetched = library::fetch_games(
-                    &addr,
-                    port,
-                    stream_port,
-                    &identity,
-                    pin,
-                    profile.as_deref(),
-                );
-                if let (Some(fp), Ok((games, served))) = (&fp, &fetched) {
-                    // `store` keeps the last real catalog over an empty answer.
-                    pf_client_core::library_cache::store(fp, *served, games);
-                }
-                if !send(Loaded::Fetched(fetched.map(|(games, _)| games))) {
+                let Some(since) = seq.filter(|_| open) else {
                     return;
-                }
-                let running = library::fetch_running(&addr, port, stream_port, &identity, pin);
-                if !send(Loaded::Running(running)) {
-                    return;
-                }
-                // The profile's own enumerate row says whether this device may hide its titles.
-                if let Some(pick) = profile.as_deref() {
-                    let listed = pf_client_core::profiles::fetch_enumerate(
-                        &addr,
-                        port,
-                        stream_port,
-                        &identity,
-                        pin,
-                    );
-                    let listed = listed.ok().flatten();
-                    let offer = hide::offer(listed.as_deref(), Some(pick));
-                    send(Loaded::Hides(offer.map(|r| r.display_name.clone())));
-                }
+                };
+                let profile = profile.as_deref();
+                library::watch_shelf(&host, profile, &identity, since, mine, |games| {
+                    send(Loaded::Changed(games.to_vec()))
+                });
             })
             .expect("spawn library thread");
+    }
+
+    /// Ask the host of the shelf on screen again what it has up, on a worker: a title left
+    /// running there resumes, and Play never starts a second copy of it.
+    fn ask_running(&self) {
+        let Some(shelf) = self.loaded.clone() else {
+            return;
+        };
+        let (sender, identity, generation) = (
+            self.view.sender.clone(),
+            self.identity.clone(),
+            self.generation,
+        );
+        let (host, mgmt) = (shelf.req.host, shelf.mgmt_port);
+        std::thread::Builder::new()
+            .name("punktfunk-running".into())
+            .spawn(move || {
+                let pin = host.pin().and_then(crate::trust::parse_hex32);
+                let running = library::fetch_running(&host.addr, mgmt, host.port, &identity, pin);
+                let _ = sender.send(LibraryMsg::Loaded(generation, Loaded::Running(running)));
+            })
+            .expect("spawn running thread");
+    }
+
+    /// Another shelf takes the page: it plays as its own profile, asked anew, and the titles,
+    /// the running set and the posters of the one before go.
+    fn clear_for(&mut self, shelf: &Shelf) {
+        *self.view.hidden.borrow_mut() = None;
+        *self.view.hides.borrow_mut() = None;
+        self.hidden_titles.clear();
+        self.shelf_page = None;
+        self.widgets.hidden.set_active(false);
+        self.widgets.hidden.set_visible(false);
+        self.view.games.borrow_mut().clear();
+        self.view.running.borrow_mut().clear();
+        self.view
+            .art
+            .reset(Some(shelf.req.host.api(&self.identity)));
+        self.widgets.stack.set_visible_child_name("loading");
+        self.widgets.banner.set_revealed(false);
     }
 
     fn loaded_step(&mut self, loaded: Loaded) {
@@ -991,8 +1102,20 @@ impl LibraryPage {
             Loaded::Fetched(Ok(games)) => {
                 w.banner.set_revealed(false);
                 *self.view.games.borrow_mut() = games;
+                self.view.art.host_answered();
                 self.drawn.clear();
                 page("rows", &mut self.shelf_page);
+            }
+            // Rows hold indexes into the list, so they are drawn again; the canvas keeps the
+            // scroll and the focused title. The details of a title that left close.
+            Loaded::Changed(games) => {
+                if let Some((id, dialog, open)) = &self.details {
+                    if open.get() && !games.iter().any(|g| &g.id == id) {
+                        dialog.close();
+                    }
+                }
+                *self.view.games.borrow_mut() = games;
+                self.drawn.clear();
             }
             Loaded::Hides(name) => {
                 w.hidden.set_visible(name.is_some());
@@ -1067,9 +1190,12 @@ impl LibraryPage {
         *self.view.running.borrow_mut() = by_id;
     }
 
+    /// The rows for the shelf as it stands. This device's own host leads its grid with no
+    /// desktop, and its titles are played, never resumed.
     fn relayout(&mut self) {
         let started = std::time::Instant::now();
         let sections = layout::sections(&self.store.settings().library_sections);
+        self.view.here.set(self.here());
         let view = Rc::clone(&self.view);
         let rows = if let Some(hidden) = view.hidden.borrow().as_deref() {
             let name = view.hides.borrow().clone().unwrap_or_default();
@@ -1086,8 +1212,12 @@ impl LibraryPage {
                 search: &self.search,
                 columns: self.columns,
                 desktops: (view.desktops.borrow().iter())
-                    .map(|d| format!("{}\0{}\0{}\0{}", d.req.card_key(), d.name, d.os, d.playing))
+                    .map(|d| {
+                        let key = d.req.card_key();
+                        format!("{}\0{}\0{}\0{}", key.as_str(), d.name, d.os, d.playing)
+                    })
                     .collect(),
+                own_desktop: !view.here.get(),
             })
         };
         let built = started.elapsed().as_secs_f64() * 1000.0;
@@ -1114,7 +1244,7 @@ impl LibraryPage {
     fn shelf_api(&self) -> Option<(String, library::HostApi)> {
         let shelf = self.shelf()?;
         let profile = shelf.profile?;
-        let pin = (shelf.req.host.fp_hex.as_deref()).and_then(crate::trust::parse_hex32);
+        let pin = shelf.req.host.pin().and_then(crate::trust::parse_hex32);
         let (addr, port) = (&shelf.req.host.addr, shelf.req.host.port);
         let api = library::HostApi::new(addr, shelf.mgmt_port, port, &self.identity, pin);
         Some((profile, api))
@@ -1157,7 +1287,7 @@ impl LibraryPage {
             back
         };
         if let Some(shelf) = self.shelf() {
-            if let Some(fp) = &shelf.req.host.fp_hex {
+            if let Some(fp) = shelf.req.host.pin() {
                 let profile = shelf.profile.as_deref();
                 pf_client_core::library_cache::note_hidden(fp, profile, id, back.as_ref());
             }
@@ -1249,7 +1379,7 @@ impl LibraryPage {
         let shelf = self.shelf()?;
         let url = pf_client_core::deeplink::saved_host_link(
             &self.store.hosts(),
-            shelf.req.host.fp_hex.as_deref(),
+            shelf.req.host.asked(),
             &shelf.req.host.addr,
             shelf.req.host.port,
             shelf.req.preset.as_deref(),
@@ -1286,12 +1416,7 @@ impl LibraryPage {
                 (sender.clone(), id.clone(), identity.clone(), title.clone());
             let (addr, port) = (shelf.req.host.addr.clone(), shelf.mgmt_port);
             let stream_port = shelf.req.host.port;
-            let pin = shelf
-                .req
-                .host
-                .fp_hex
-                .as_deref()
-                .and_then(crate::trust::parse_hex32);
+            let pin = shelf.req.host.pin().and_then(crate::trust::parse_hex32);
             std::thread::Builder::new()
                 .name("punktfunk-endgame".into())
                 .spawn(move || {
@@ -1307,7 +1432,7 @@ impl LibraryPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{columns_for, failure, LibraryError};
+    use super::{failure, grid, LibraryError};
 
     /// A host's name reaches the error page as text, not as markup.
     #[test]
@@ -1317,13 +1442,25 @@ mod tests {
         assert!(!said.contains('<'));
     }
 
-    /// A row of n tiles is n·150 plus n−1 gaps of 16 plus 8 each side, and must fit.
+    /// A row of n tiles is n·150 plus n−1 gaps of 16 plus 8 each side, and must fit. Below
+    /// three of those, a phone's width holds three from 100 with gaps of 12.
     #[test]
     fn columns_fit_the_width() {
-        for n in 1..12usize {
-            let need = (n * 150 + (n - 1) * 16 + 16) as f64;
-            assert_eq!(columns_for(need), n);
-            assert_eq!(columns_for(need - 1.0), (n - 1).max(1));
+        for n in 3..12usize {
+            let need = (n * 150 + (n - 1) * 16 + 16) as i32;
+            assert_eq!(grid(need), (n, 150, 16));
+            assert_eq!(grid(need - 1).0, (n - 1).max(3));
+        }
+        assert_eq!(grid(360), (3, 106, 12), "three across the narrowest window");
+        assert_eq!(grid(340), (3, 100, 12));
+        assert_eq!(grid(339).0, 2);
+        for width in 340..2400 {
+            let (n, column, gap) = grid(width);
+            let n = n as i32;
+            assert!(
+                n * column + (n - 1) * gap <= width - 16,
+                "{width} overflows"
+            );
         }
     }
 }

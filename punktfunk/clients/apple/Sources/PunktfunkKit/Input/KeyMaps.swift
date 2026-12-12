@@ -13,27 +13,29 @@ extension InputCapture {
     public nonisolated static func vk(keyCode: UInt16) -> UInt32? { keyCodeToVK[keyCode] }
     #endif
 
-    /// Remap one modifier VK for the active location-based [`ModifierLayout`] just before it goes on
-    /// the wire. `.mac` (and every non-modifier VK) is the identity. `.windows` swaps the Alt vs
-    /// Super/Windows ROLE between the Option and Command keys while KEEPING the side, so a Windows
-    /// user's `⌘ = Alt, ⌥ = Win` muscle memory lands correctly:
-    ///   L Command 0x5B ↔ L Alt 0xA4   ·   R Command 0x5C ↔ R Alt 0xA5.
-    /// It's applied ONLY at the send boundary (`InputCapture.emitKey`) — all press/release
-    /// bookkeeping stays on the physical VK, so modifier direction tracking and the client-local
-    /// ⌘-based shortcuts are untouched. The swap is its own inverse: a key that went down remapped
-    /// goes up remapped, so the host never sees a stuck modifier.
+    /// Remap one modifier VK for the session's [`ModifierLayout`] just before it goes on the wire.
+    /// `.mac` and every non-modifier VK pass through. Each other layout trades two roles and
+    /// keeps the side:
+    ///   `.windows`       L Command 0x5B ↔ L Alt 0xA4      ·   R Command 0x5C ↔ R Alt 0xA5
+    ///   `.macShortcuts`  L Command 0x5B ↔ L Control 0xA2  ·   R Command 0x5C ↔ R Control 0xA3
+    /// It applies ONLY at the send boundary (`InputCapture.emitKey`): press/release bookkeeping
+    /// and the client's own ⌘ shortcuts read the physical VK. Each trade is its own inverse, so
+    /// a key that went down remapped goes up remapped and no modifier sticks on the host.
     nonisolated static func applyModifierLayout(_ vk: UInt32, _ layout: ModifierLayout) -> UInt32 {
-        guard layout == .windows else { return vk }
-        switch vk {
-        case 0x5B: return 0xA4 // L Command → L Alt (VK_LWIN → VK_LMENU)
-        case 0x5C: return 0xA5 // R Command → R Alt (VK_RWIN → VK_RMENU)
-        case 0xA4: return 0x5B // L Option  → L Win (VK_LMENU → VK_LWIN)
-        case 0xA5: return 0x5C // R Option  → R Win (VK_RMENU → VK_RWIN)
+        switch (layout, vk) {
+        case (.windows, 0x5B): return 0xA4 // L Command → L Alt (VK_LWIN → VK_LMENU)
+        case (.windows, 0x5C): return 0xA5 // R Command → R Alt (VK_RWIN → VK_RMENU)
+        case (.windows, 0xA4): return 0x5B // L Option  → L Win (VK_LMENU → VK_LWIN)
+        case (.windows, 0xA5): return 0x5C // R Option  → R Win (VK_RMENU → VK_RWIN)
+        case (.macShortcuts, 0x5B): return 0xA2 // L Command → L Ctrl (VK_LWIN → VK_LCONTROL)
+        case (.macShortcuts, 0x5C): return 0xA3 // R Command → R Ctrl (VK_RWIN → VK_RCONTROL)
+        case (.macShortcuts, 0xA2): return 0x5B // L Control → L Win (VK_LCONTROL → VK_LWIN)
+        case (.macShortcuts, 0xA3): return 0x5C // R Control → R Win (VK_RCONTROL → VK_RWIN)
         default: return vk
         }
     }
     /// HID usage (GCKeyCode raw) → Windows VK (the host maps VK → evdev; every VK emitted
-    /// here exists in punktfunk-host/src/inject.rs::vk_to_evdev — extend the two together).
+    /// here exists in pf-inject's inject/keymap.rs::vk_to_evdev — extend the two together).
     nonisolated static let hidToVK: [Int: UInt32] = {
         var m: [Int: UInt32] = [:]
         // a–z: HID 0x04..0x1D → VK 'A'..'Z'.
@@ -83,7 +85,7 @@ extension InputCapture {
     /// path is keyed by keyCode (a layout-independent hardware position), NOT by HID usage,
     /// so it needs its own table — but it emits the EXACT SAME Windows VK integers `hidToVK`
     /// already produces for each physical key (A→0x41, Return→0x0D, KeypadEnter→0x6C, …), so
-    /// the host's vk_to_evdev (inject.rs) accepts both with zero change. Modifier keys come
+    /// the host's vk_to_evdev (keymap.rs) accepts both with zero change. Modifier keys come
     /// via flagsChanged (handleFlagsChanged), not keyDown, so they're absent here. Keys with
     /// no host evdev arm (F13–F20, KeypadEquals, the Fn key) are omitted → nil → swallowed.
     nonisolated static let keyCodeToVK: [UInt16: UInt32] = {
@@ -156,12 +158,12 @@ extension InputCapture {
     #endif
 }
 
-#if os(iOS) || os(visionOS)
 /// US-layout character → Windows VK for the on-screen keyboard (`StreamLayerUIView`'s
 /// UIKeyInput). Unlike every other key source, `insertText` delivers CHARACTERS, not key
 /// positions, so this is the inverse of a US layout: `shift` means "wrap in VK_LSHIFT so the
 /// host types the shifted symbol". Same contract as `hidToVK`: emit only VKs the host's
-/// vk_to_evdev knows; anything unmapped is dropped by the caller.
+/// vk_to_evdev knows; anything unmapped is dropped by the caller. Built on every platform, so
+/// the keyboard row's rules (`KeyRowEngine`) test on the Mac.
 enum SoftKeyMap {
     static func vk(for ch: Character) -> (vk: UInt32, shift: Bool)? {
         guard let ascii = ch.asciiValue else { return nil }
@@ -195,4 +197,3 @@ enum SoftKeyMap {
         "(": (0x39, true), ")": (0x30, true),
     ]
 }
-#endif

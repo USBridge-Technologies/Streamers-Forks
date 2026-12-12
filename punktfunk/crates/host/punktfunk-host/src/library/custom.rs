@@ -382,7 +382,7 @@ pub(crate) fn own_entries(view: &View) -> Vec<CustomEntry> {
         .collect()
 }
 
-/// Store ids a plugin has claimed, so library scans skip the matching built-in scanner.
+/// `store id → provider id` for every claimed store ([`Catalog::claims`]).
 pub fn claimed_stores() -> BTreeMap<String, String> {
     catalog().claims.clone()
 }
@@ -395,6 +395,21 @@ pub(crate) fn library_id_for(e: &CustomEntry) -> String {
         (Some(store), Some(external)) => format!("{store}:{external}"),
         _ if is_own_id(&e.id) => e.id.clone(),
         _ => format!("custom:{}", e.id),
+    }
+}
+
+/// Whether `e` surfaces as `library_id`: [`library_id_for`] without building the id, for a scan
+/// of the whole catalog.
+pub(crate) fn has_library_id(e: &CustomEntry, library_id: &str) -> bool {
+    match (e.store.as_deref(), e.external_id.as_deref()) {
+        (Some(store), Some(external)) => {
+            library_id
+                .strip_prefix(store)
+                .and_then(|rest| rest.strip_prefix(':'))
+                == Some(external)
+        }
+        _ if is_own_id(&e.id) => e.id == library_id,
+        _ => library_id.strip_prefix("custom:") == Some(e.id.as_str()),
     }
 }
 
@@ -418,12 +433,12 @@ fn entry_in(view: &View, library_id: &str) -> Option<CustomEntry> {
     if is_own_id(library_id) {
         return own_entries(view).into_iter().find(|e| e.id == library_id);
     }
-    let off = disabled_scanners(view);
+    let gate = Gate::of(view);
     catalog()
         .entries
         .iter()
-        .find(|e| library_id_for(e) == library_id)
-        .filter(|e| !source_off(e, &off, view.reach))
+        .find(|e| has_library_id(e, library_id))
+        .filter(|e| !source_off(e, &gate))
         .cloned()
 }
 
@@ -435,16 +450,10 @@ pub(crate) fn merged_art(view: &View, library_id: &str) -> Option<Artwork> {
     Some(g.art)
 }
 
-/// Art bytes for one [`ArtKind`] in `view`, or `None` — no row, no such field, or art the proxy
-/// may not serve. A remote URL comes from the host's store, which fetches it on the first miss.
-/// Blocking IO — call off the async runtime.
-pub fn library_art_bytes(
-    view: &View,
-    library_id: &str,
-    kind: ArtKind,
-) -> Option<(Vec<u8>, String)> {
-    let field = art_field(&merged_art(view, library_id)?, kind)?;
-    resolve_art_bytes(&field)
+/// One [`ArtKind`] of an entry as `view` lists it: the art value [`proxy_art`] versions and
+/// [`resolve_art_bytes`] reads. `None` without the row or the field. Blocking IO.
+pub fn library_art_value(view: &View, library_id: &str, kind: ArtKind) -> Option<String> {
+    art_field(&merged_art(view, library_id)?, kind)
 }
 
 pub(crate) fn art_field(art: &Artwork, kind: ArtKind) -> Option<String> {
@@ -926,12 +935,17 @@ pub(crate) fn keeps_provider_rows() -> bool {
     provider_shelf() == Shelf::Own
 }
 
-/// `provider`'s rows, on the shelf it writes ([`provider_shelf`]).
-pub(crate) fn provider_rows(provider: &str) -> Vec<CustomEntry> {
+/// `provider`'s rows on the shelf it writes ([`provider_shelf`]), each through `f`. Rows are
+/// borrowed from the kept catalog: a provider may hold thousands, and a report reads a few
+/// strings of each.
+pub(crate) fn map_provider_rows<T>(
+    provider: &str,
+    f: impl FnMut(&CustomEntry) -> Option<T>,
+) -> Vec<T> {
     let catalog = catalog_of(provider_shelf());
     let rows = catalog.entries.iter();
     rows.filter(|e| e.provider.as_deref() == Some(provider))
-        .cloned()
+        .filter_map(f)
         .collect()
 }
 
@@ -997,8 +1011,7 @@ pub fn reconcile_provider(
 }
 
 /// Releases the store claim as well (`DELETE /library/provider/{provider}`), on the shelf the
-/// provider writes. No event when nothing changed. This is the only release path, so
-/// uninstalling a library plugin restores the built-in scanner without a restart.
+/// provider writes. No event when nothing changed.
 pub fn delete_provider(provider: &str) -> Result<usize> {
     let shelf = provider_shelf();
     let _serial = catalog_lock();
@@ -1034,9 +1047,9 @@ pub(crate) fn person_prep() -> Vec<crate::hooks::PrepCmd> {
         .collect()
 }
 
-/// Prep/undo for a stored library id. In-host scanners have no per-title config; GameStream
-/// `apps.json` carries its own `prep`. Goes through [`entry_for_library_id`], not a `custom:`
-/// prefix strip, so a claimed `steam:440` still runs operator prep.
+/// Prep/undo for a stored library id; GameStream `apps.json` carries its own `prep`. Goes
+/// through [`entry_for_library_id`], not a `custom:` prefix strip, so a claimed `steam:440`
+/// still runs operator prep.
 pub fn prep_for(library_id: &str) -> Vec<crate::hooks::PrepCmd> {
     entry_for_library_id(library_id)
         .map(|e| e.prep)
@@ -1169,6 +1182,10 @@ mod tests {
         u.provider = Some("romm".into());
         u.external_id = Some("rom-1".into());
         assert_eq!(library_id_for(&u), "custom:abc");
+        for (entry, other) in [(&e, "steam:62"), (&u, "custom:ab")] {
+            assert!(has_library_id(entry, &library_id_for(entry)));
+            assert!(!has_library_id(entry, other));
+        }
         assert_eq!(GameEntry::from(u).store, "custom");
 
         assert_eq!(source_id_for(&e), Some("steam"));

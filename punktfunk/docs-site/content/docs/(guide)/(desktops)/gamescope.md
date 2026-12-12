@@ -18,7 +18,8 @@ runs one. Install the host first: [Bazzite](/docs/bazzite) or [SteamOS (Host)](/
 - Controllers, including a virtual Steam Deck pad when you are in the
   [`punktfunk` group](#the-punktfunk-group).
 - With [`punktfunk-gamescope`](#hdr-on-gamescope): HDR, the real resolution and refresh rate in
-  Steam, the performance overlay, and your keyboard layout.
+  Steam, Steam's interface [sized for your device's screen](/docs/virtual-displays#persistent-scaling),
+  the performance overlay, and your keyboard layout.
 
 ## The Game Mode tile
 
@@ -27,6 +28,17 @@ gamescope-session, the library shows a **Game Mode** tile beside **Desktop**. It
 gamepad interface on a screen of its own, at your device's resolution and refresh rate, the way a
 [managed or bare-spawn session](#how-the-host-gets-a-gamescope) does. A desktop that only has
 gamescope installed shows no tile.
+
+## Play from a gamescope of your own
+
+Run the Punktfunk app inside a gamescope you started yourself, such as a kiosk session on the box
+that runs the host. The host's card reads **This device**, and a game you start from its library
+opens in that gamescope with no stream. The app lets go of your controllers while the game plays
+and is back on the title when it ends. See [Play on this device](/docs/play-on-this-device).
+
+A gamescope that isn't Steam's Game Mode shows every window, so the game needs no Steam entry. In
+Steam's Game Mode every game starts through Steam:
+[Steam's Game Mode](/docs/play-on-this-device#steams-game-mode).
 
 ## host.env
 
@@ -136,6 +148,9 @@ chain, and what to check when a stream comes out SDR, is on [HDR](/docs/hdr#linu
   client's rate. `punktfunk-gamescope` reports the real mode;
   `PUNKTFUNK_GAMESCOPE_REFRESH_RATES=60,90,120` adds rates to Steam's menu.
 - **The performance overlay** (mangoapp) reaches the stream only with `punktfunk-gamescope`.
+  A gamescope the host starts runs it when mangoapp is installed, hidden at first. In Steam,
+  the Quick Access Menu shows it; elsewhere, MangoHud's toggle key does (Right Shift+F12, or
+  `toggle_hud` in your MangoHud.conf). MangoHud 0.8.4 and older miss a quick tap: hold the keys.
 - **The keyboard types US layout** on a stock gamescope, whatever the box uses.
 - **The pointer costs a full-frame pass** on a stock gamescope, because the host draws it.
   `punktfunk-gamescope` paints it itself.

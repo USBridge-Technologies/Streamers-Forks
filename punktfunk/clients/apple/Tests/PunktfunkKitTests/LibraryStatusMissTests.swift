@@ -5,7 +5,7 @@ import XCTest
 @testable import PunktfunkKit
 
 final class LibraryStatusMissTests: XCTestCase {
-    /// R5-1: a reload whose status read misses keeps the Resume badge and the live download,
+    /// A reload whose status read misses keeps the Resume badge and the live download,
     /// so the download's poll goes on.
     func testAReloadWhoseStatusReadMissesKeepsTheBadges() async throws {
         let up = try JSONDecoder().decode(
@@ -14,7 +14,7 @@ final class LibraryStatusMissTests: XCTestCase {
             ([up], [HostDownload(appID: "d", state: "downloading")], 3))
         shelf.loading = true
         let load = LibraryLoad(
-            hostID: "host", cache: nil, wake: nil, fetch: { ([], nil) }, status: { nil },
+            hostID: "host", cache: nil, wake: nil, fetch: { ([], nil, nil) }, status: { nil },
             retryEvery: 0)
         await load.events { shelf = LibraryShelf.reduce(shelf, $0, autoWake: false, canWake: false) }
         XCTAssertFalse(shelf.loading)

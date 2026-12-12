@@ -1,19 +1,19 @@
 //! Why a stream is dialled again without the player. The pump ends a stream with one terminal
-//! [`SessionEvent`]; three dial the same host again: a lost link on the shared redial schedule,
+//! [`SessionEvent`]; three dial the same host again: a lost link on the stream's [`Redial`],
 //! a woken host that isn't ready yet inside its settle window, and a codec out of decode rungs
 //! with that codec excluded. [`restart_for`] decides from the event and [`RestartFacts`];
 //! `Shell::restart` in `stream.rs` performs it. `None` ends the stream as the event says.
 //! The table test pins every branch.
 
 use super::session::WAKE_SETTLE;
-use super::{PunktfunkEndReason, SessionEvent, StreamState};
+use super::{Redial, SessionEvent, StreamState};
 use std::time::{Duration, Instant};
 
 /// How the stream's host is dialled again.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Dial {
-    /// After `wait`; `attempt` counts the redial schedule from 1.
-    Redial { wait: Duration, attempt: u32 },
+    /// After `wait`, carrying the budget that gave it on to the next stream.
+    Redial { wait: Duration, redial: Redial },
     /// Dialled again while the host refuses, until `settle_until`.
     Wake { settle_until: Instant },
     /// Advertising none of the codecs in `exclude`.
@@ -38,19 +38,16 @@ pub(crate) struct Restart<'a> {
     pub release: bool,
     /// Dial at the mode the connector ended on: a mid-session reconfigure lives only there.
     pub connector_mode: bool,
-    /// The player had the mic muted: the next session starts with it, before its uplink runs.
-    pub keep_mic_muted: bool,
     /// The console's `Reconnecting` line.
     pub phase: &'a str,
 }
 
 /// What the stream knows when a terminal event lands.
 pub(crate) struct RestartFacts {
-    /// Redials of a lost session this stream already is.
-    pub redials: u32,
+    /// The stream's redial budget, as it stands before this event.
+    pub redial: Redial,
     /// The player cancelled the dial from the console.
     pub canceled: bool,
-    pub keep_mic_muted: bool,
     /// The params' settle window, set once a wake re-dial opened it.
     pub settle_until: Option<Instant>,
     /// The codecs the params already exclude.
@@ -61,9 +58,8 @@ pub(crate) struct RestartFacts {
 impl RestartFacts {
     pub(super) fn of(st: &StreamState) -> RestartFacts {
         RestartFacts {
-            redials: st.redials,
+            redial: st.redial.clone(),
             canceled: st.canceled,
-            keep_mic_muted: st.handle.mic.muted(),
             settle_until: st.params.settle_until,
             exclude_codecs: st.params.exclude_codecs,
             now: Instant::now(),
@@ -83,18 +79,15 @@ pub(crate) fn restart_for<'a>(ev: &'a SessionEvent, f: &RestartFacts) -> Option<
             ..
         } if !f.canceled => {
             let lost = matches!(ev, SessionEvent::Lost(_));
-            if !lost && f.redials == 0 {
+            if !lost && f.redial.asked() == 0 {
                 return None;
             }
-            let wait = PunktfunkEndReason::Lost.redial_delay(f.redials)?;
+            let mut redial = f.redial.clone();
+            let wait = redial.next(f.now)?;
             Some(Restart {
-                dial: Dial::Redial {
-                    wait,
-                    attempt: f.redials + 1,
-                },
+                dial: Dial::Redial { wait, redial },
                 release: lost,
                 connector_mode: true,
-                keep_mic_muted: f.keep_mic_muted,
                 phase: pf_l10n::client::notice_reconnecting(),
             })
         }
@@ -104,7 +97,6 @@ pub(crate) fn restart_for<'a>(ev: &'a SessionEvent, f: &RestartFacts) -> Option<
             },
             release: true,
             connector_mode: false,
-            keep_mic_muted: f.keep_mic_muted,
             phase: pf_l10n::client::notice_host_not_ready_retry(),
         }),
         // Widened, never replaced: a second fallback must not re-offer what the first ruled out.
@@ -119,7 +111,6 @@ pub(crate) fn restart_for<'a>(ev: &'a SessionEvent, f: &RestartFacts) -> Option<
             },
             release: true,
             connector_mode: true,
-            keep_mic_muted: f.keep_mic_muted,
             phase: msg,
         }),
         _ => None,
@@ -131,9 +122,9 @@ mod tests {
     use super::*;
     use punktfunk_core::reject::RejectReason;
 
-    const LOST: &str = "Lost the connection — reconnecting.";
+    const LOST: &str = "Connection lost. Reconnecting…";
     const WAKE: &str = "The host isn't ready to stream yet — trying again.";
-    const FELL_BACK: &str = "HEVC decoding failed on this device — reconnecting";
+    const FELL_BACK: &str = "This device couldn't decode HEVC. Reconnecting with another codec.";
 
     fn failed(trust_rejected: bool, refused: Option<RejectReason>) -> SessionEvent {
         SessionEvent::Failed {
@@ -147,10 +138,17 @@ mod tests {
     fn each_terminal_event_restarts_as_the_shell_does() {
         let now = Instant::now();
         let s = Duration::from_secs;
-        let at = |redials| RestartFacts {
-            redials,
+        // A budget that already handed out `asked` waits.
+        let budget = |asked| {
+            let mut r = Redial::default();
+            for _ in 0..asked {
+                r.next(now);
+            }
+            r
+        };
+        let at = |asked| RestartFacts {
+            redial: budget(asked),
             canceled: false,
-            keep_mic_muted: false,
             settle_until: None,
             exclude_codecs: 0,
             now,
@@ -159,15 +157,14 @@ mod tests {
             canceled: true,
             ..at(redials)
         };
-        let redial = |wait, attempt, release| {
+        let redial = |wait, asked, release| {
             Some(Restart {
                 dial: Dial::Redial {
                     wait: s(wait),
-                    attempt,
+                    redial: budget(asked),
                 },
                 release,
                 connector_mode: true,
-                keep_mic_muted: false,
                 phase: LOST,
             })
         };
@@ -176,7 +173,6 @@ mod tests {
                 dial: Dial::Wake { settle_until },
                 release: true,
                 connector_mode: false,
-                keep_mic_muted: false,
                 phase: WAKE,
             })
         };
@@ -185,7 +181,6 @@ mod tests {
                 dial: Dial::Fallback { exclude },
                 release: true,
                 connector_mode: true,
-                keep_mic_muted: false,
                 phase: FELL_BACK,
             })
         };
@@ -203,10 +198,6 @@ mod tests {
         };
         let open = now + s(3);
         let late = now + WAKE_SETTLE + s(5);
-        let muted = RestartFacts {
-            keep_mic_muted: true,
-            ..at(0)
-        };
 
         let rows = [
             (
@@ -290,15 +281,6 @@ mod tests {
                 cancelled(0),
                 None,
             ),
-            (
-                "a muted mic rides the restart",
-                &lost,
-                muted,
-                redial(0, 1, true).map(|r| Restart {
-                    keep_mic_muted: true,
-                    ..r
-                }),
-            ),
         ];
         for (name, ev, facts, want) in rows {
             assert_eq!(restart_for(ev, &facts), want, "{name}");
@@ -310,7 +292,7 @@ mod tests {
         let four = Duration::from_secs(4);
         let redial = Dial::Redial {
             wait: four,
-            attempt: 4,
+            redial: Redial::default(),
         };
         assert_eq!(redial.wait(), four);
         let wake = Dial::Wake {

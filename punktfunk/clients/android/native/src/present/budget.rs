@@ -6,11 +6,12 @@
 //!    comes first, bounded by the confirms, with the submit margin it adapts from the measured
 //!    latch.
 //!  * [`AscBudget`] (ASurfaceControl): one transaction in flight until the slot clock is phased,
-//!    then two, each reopened by its completion.
+//!    then two, each freed once SurfaceFlinger latches it.
 //!
 //! Both force-open [`STALE_REOPEN_NS`] after a present whose reopen never comes, counted in
 //! `forced`: 0 on a healthy device (Apple's `PresentGate.staleAfter`, same value). On a
-//! down-rated panel ([`super::verdict::downrated`]) neither holds a frame back.
+//! down-rated panel ([`super::verdict::downrated`]) the timeline budget never closes and the
+//! ASC budget lifts its cap of two; [`PRESENTED_CAP`] still holds.
 
 use super::store::{Held, Store};
 use super::{Counters, FALLBACK_PERIOD_NS};
@@ -19,20 +20,21 @@ use super::{Counters, FALLBACK_PERIOD_NS};
 /// this long after the present.
 pub(crate) const STALE_REOPEN_NS: i64 = 100_000_000;
 
-/// Presents SurfaceFlinger may hold at once, completed or not: the ASC reader pool less the
-/// store's deepest buffer and one image for the acquire. A display that shows frames refreshes
-/// late (a Shield TV: two to four) holds that many beyond the two ahead; past the pool the
-/// acquire fails and the decoder stalls, where the store's drop is the cheaper loss.
+/// Presents SurfaceFlinger may hold at once, completed or not. The ASC reader pool adds the
+/// store's deepest buffer and one image for the acquire (`READER_MAX_IMAGES`). A display that
+/// shows frames refreshes late (a Shield TV: two to four) holds that many beyond the two ahead;
+/// past the pool the acquire fails and the decoder stalls, where the store's drop is the cheaper
+/// loss.
 pub(crate) const PRESENTED_CAP: usize = 8;
 
-/// The ceiling of the SurfaceView submit margin ahead of a timeline's EXPECTED PRESENT, which is
-/// SurfaceFlinger's own latch lead: a released buffer must be queued by SF's wakeup for that
-/// vsync, so a present closer than the margin is missed and the next one targeted. Not the
-/// timeline's `deadline`, which budgets GPU work a video buffer does not do.
+/// The ceiling of the SurfaceView submit margin ahead of a timeline's EXPECTED PRESENT: a release
+/// targets no present closer than the margin. Not the timeline's `deadline`, which budgets GPU
+/// work a video buffer does not do.
 ///
-/// 2.5 ms: SF latches ~1-2 ms before present and the release is a sub-ms binder call. Each ms of
-/// margin is a ms on every frame's display stage, so the margin starts at 0 and widens only on
-/// a measured late latch ([`TimelineBudget::adapt_margin`]).
+/// 2.5 ms covers the sub-ms release call. SurfaceFlinger latches at its wakeup, its `sf duration`
+/// before present (AOSP default: one period less 1 ms). Each ms of margin is a ms on every frame's
+/// display stage, so the margin starts at 0 and widens only on a measured late latch
+/// ([`TimelineBudget::adapt_margin`]).
 const LATCH_MARGIN_NS: i64 = 2_500_000;
 
 /// One widening step of the SurfaceView submit margin.
@@ -83,8 +85,7 @@ pub(crate) struct TimelineBudget {
 
 /// The one release in flight.
 struct InFlight {
-    /// The release target's expected present minus the margin, or `release + period` without a
-    /// timeline.
+    /// The predicted latch [`TimelineBudget::released`] works out.
     reopen_at_ns: i64,
     released_at_ns: i64,
 }
@@ -92,12 +93,16 @@ struct InFlight {
 /// What one SurfaceView pump may release.
 pub(crate) struct Pick<F> {
     pub(crate) frame: Option<Held<F>>,
+    /// Older frames that shared `frame`'s slot under latency: the sink returns them unshown.
+    pub(crate) shed: Vec<F>,
     /// The rail wrote off the unconfirmed releases: the sink clears its confirm ledger.
     pub(crate) forgive: bool,
 }
 
 impl TimelineBudget {
-    /// `pinned_margin_ns`: the sysprop's pin; `None` starts adaptive at 0.
+    /// `pinned_margin_ns`: a margin that never adapts, which is the sysprop's pin, or the
+    /// display's stated latch lead where releases are aimed on the callback grid and no confirm
+    /// arrives to adapt one from. `None` starts adaptive at 0.
     pub(crate) fn new(pinned_margin_ns: Option<i64>) -> TimelineBudget {
         TimelineBudget {
             inflight: None,
@@ -158,10 +163,12 @@ impl TimelineBudget {
         let (backlogged, forgive) = self.rail(confirms.unconfirmed, live, now_ns, c);
         let none = Pick {
             frame: None,
+            shed: Vec::new(),
             forgive,
         };
         // The FIFO releases on the due time, never one frame per tick: at 60 fps on 120 Hz that
-        // would drain at twice supply and judder 1,3,1,3 (design §4.3, D3).
+        // would drain at twice supply and judder 1,3,1,3 (`design/presenter-cadence-rework.md`
+        // §4.3, D3).
         if !store.head_is_releasable(self.reach_ns(now_ns, grid_period_ns)) {
             if self.vsync_tick && store.is_empty() {
                 c.dry += 1;
@@ -169,7 +176,7 @@ impl TimelineBudget {
             self.vsync_tick = false;
             return none;
         }
-        let Some(held) = store.take() else {
+        let Some(mut held) = store.take() else {
             return none;
         };
         if self.inflight.is_some() || backlogged {
@@ -180,9 +187,18 @@ impl TimelineBudget {
             store.park(held);
             return none;
         }
+        // One slot is free. Under latency a later frame that is due by now takes it: shown a
+        // slot late, it would put every frame after it a slot late for as long as the source
+        // keeps up with the panel.
+        let mut shed = Vec::new();
+        while let Some(later) = store.take_sharer(now_ns) {
+            shed.push(std::mem::replace(&mut held, later).frame);
+        }
+        c.skipped += shed.len() as u64;
         self.vsync_tick = false;
         Pick {
             frame: Some(held),
+            shed,
             forgive,
         }
     }
@@ -234,17 +250,20 @@ impl TimelineBudget {
     /// `expected_present_ns − margin`, when the slot frees for the next refresh: not the
     /// `deadline` (it can already be past, piling two releases on one vsync) and not the
     /// present (a period late, capping the rate near half the panel). Without a timeline the
-    /// prediction is one measured `period_ns` after the release.
+    /// prediction is `next_vsync_ns`, the callback grid's next vsync. A period counted from the
+    /// release instead carries each release's wait for a loop pass into the next, and a source
+    /// at the panel's rate never catches up. With no grid either: one 120 Hz frame on.
     pub(crate) fn released(
         &mut self,
         now_ns: i64,
         expected_present_ns: Option<i64>,
-        period_ns: Option<i64>,
+        next_vsync_ns: Option<i64>,
         c: &mut Counters,
     ) {
         let reopen_at_ns = expected_present_ns
             .map(|e| e - self.margin_ns)
-            .unwrap_or(now_ns + period_ns.unwrap_or(FALLBACK_PERIOD_NS));
+            .or(next_vsync_ns)
+            .unwrap_or(now_ns + FALLBACK_PERIOD_NS);
         self.inflight = Some(InFlight {
             reopen_at_ns,
             released_at_ns: now_ns,
@@ -357,18 +376,19 @@ impl AscBudget {
 mod tests {
     use super::super::{frame_interval_ns, PresentPriority};
     use super::*;
+    use crate::vsync_grid::next_vsync;
 
     const P: i64 = 8_333_333;
     const T: i64 = 987_000_000_000;
 
     fn latency() -> Store<u32> {
-        Store::new(PresentPriority::Latency, frame_interval_ns(120), true)
+        Store::new(PresentPriority::Latency, frame_interval_ns(120_000), true)
     }
 
     fn smooth() -> Store<u32> {
         Store::new(
             PresentPriority::Smooth { buffer: 2 },
-            frame_interval_ns(120),
+            frame_interval_ns(120_000),
             true,
         )
     }
@@ -422,15 +442,17 @@ mod tests {
             frame_of(b.pick(&mut s, reopen, P, PENDING, false, &mut c)),
             Some(2)
         );
-        // No timeline: one measured period after the release, or one 120 Hz frame.
-        b.released(reopen, None, Some(2 * P), &mut c);
+        // No timeline: the grid's next vsync, however late in the period the release came, or
+        // one 120 Hz frame after the release with no grid either.
+        let vsync = reopen + P / 4;
+        b.released(reopen, None, Some(vsync), &mut c);
         s.push(3, 0, T, &mut c, drop);
         assert_eq!(
-            frame_of(b.pick(&mut s, reopen + 2 * P - 1, P, PENDING, false, &mut c)),
+            frame_of(b.pick(&mut s, vsync - 1, P, PENDING, false, &mut c)),
             None
         );
         assert_eq!(
-            frame_of(b.pick(&mut s, reopen + 2 * P, P, PENDING, false, &mut c)),
+            frame_of(b.pick(&mut s, vsync, P, PENDING, false, &mut c)),
             Some(3)
         );
         b.released(T, None, None, &mut c);
@@ -440,6 +462,125 @@ mod tests {
             Some(4)
         );
         assert_eq!((c.released, c.forced), (3, 0));
+    }
+
+    /// A minute of a 60.00 fps source through the store and this budget with no timeline and no
+    /// confirms. The callback grid runs at 59.88 Hz and its tick reaches the loop 0.1 to 0.7 ms
+    /// late; the loop passes on a decoded frame, a tick and its 5 ms wake. `reopen` maps (now,
+    /// last vsync) to the prediction a release hands the budget. Returns (released, dropped,
+    /// median wait in the store).
+    fn minute(
+        priority: PresentPriority,
+        reopen: impl Fn(i64, i64) -> Option<i64>,
+    ) -> (u64, u64, i64) {
+        const SOURCE: i64 = 16_666_666;
+        const WAKE: i64 = 5_000_000;
+        let mut s: Store<i64> = Store::new(priority, SOURCE, true);
+        let mut b = TimelineBudget::new(None);
+        let mut c = Counters::default();
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut noise = move |span: i64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as i64 % span
+        };
+        let (mut frame, mut tick) = (0i64, 1i64);
+        let mut frame_at = T + noise(2_000_000);
+        let mut tick_at = T + PANEL + 100_000 + noise(600_000);
+        let (mut last_pass, mut last_vsync) = (T, T);
+        let mut waits = Vec::new();
+        while frame < 3600 {
+            let now = frame_at.min(tick_at).min(last_pass + WAKE);
+            if now == tick_at {
+                last_vsync = T + tick * PANEL;
+                tick += 1;
+                tick_at = T + tick * PANEL + 100_000 + noise(600_000);
+                b.on_vsync();
+            }
+            if now == frame_at {
+                let pts_us = (frame * SOURCE / 1000) as u64;
+                s.push(now, pts_us, now, &mut c, drop);
+                frame += 1;
+                frame_at = T + frame * SOURCE + noise(2_000_000);
+            }
+            last_pass = now;
+            let pick = b.pick(&mut s, now, PANEL, ledger(0, false), false, &mut c);
+            if let Some(held) = pick.frame {
+                waits.push(now - held.frame);
+                b.released(now, None, reopen(now, last_vsync), &mut c);
+            }
+        }
+        waits.sort_unstable();
+        (c.released, c.skipped, waits[waits.len() / 2])
+    }
+
+    /// One callback period of a panel that states 60 Hz and runs at 59.88.
+    const PANEL: i64 = 16_700_000;
+
+    #[test]
+    fn a_source_at_the_panel_rate_is_shown_whole_without_a_timeline() {
+        let on_grid = |now, last_vsync| next_vsync(last_vsync, PANEL, now);
+        let (released, dropped, _) = minute(PresentPriority::Latency, on_grid);
+        // 60.00 on 59.88 is seven surplus frames a minute, and they are all it costs.
+        assert!(dropped <= 8, "{dropped} dropped");
+        assert!(released >= 3590, "{released} released");
+        // A period counted from the release never gets back the wait for a pass.
+        let (released, dropped, _) = minute(PresentPriority::Latency, |now, _| Some(now + PANEL));
+        assert!(
+            released < 3300 && dropped > 300,
+            "{released} released, {dropped} dropped"
+        );
+    }
+
+    #[test]
+    fn a_source_outrunning_the_panel_queues_under_smooth_and_not_under_latency() {
+        let on_grid = |now, last_vsync| next_vsync(last_vsync, PANEL, now);
+        let (_, _, wait) = minute(PresentPriority::Latency, on_grid);
+        assert!(wait < PANEL, "latency waits {wait} ns: under a period");
+        // Smooth shows every frame in turn, so its buffer stands full; the drops are the same.
+        let (_, dropped, wait) = minute(PresentPriority::Smooth { buffer: 2 }, on_grid);
+        assert!(wait > PANEL && dropped <= 8, "{wait} ns, {dropped} dropped");
+    }
+
+    #[test]
+    fn two_frames_due_for_one_slot_share_it_under_latency_and_queue_under_smooth() {
+        // Two frames decode while the slot is taken, and both are due when it frees.
+        let waiting = |mut s: Store<u32>| {
+            let mut b = TimelineBudget::new(None);
+            let mut c = Counters::default();
+            b.released(T, None, Some(T + P), &mut c);
+            s.push(1, 0, T, &mut c, drop);
+            s.push(2, 0, T, &mut c, drop);
+            let closed = b.pick(&mut s, T + P - 1, P, PENDING, false, &mut c);
+            assert!(closed.frame.is_none() && closed.shed.is_empty());
+            let open = b.pick(&mut s, T + P, P, PENDING, false, &mut c);
+            (
+                open.frame.map(|h| h.frame),
+                open.shed,
+                c.skipped,
+                s.fifo_len(),
+            )
+        };
+        assert_eq!(
+            waiting(latency()),
+            (Some(2), vec![1], 1, 0),
+            "the newer shows"
+        );
+        assert_eq!(
+            waiting(smooth()),
+            (Some(1), vec![], 0, 1),
+            "each in its turn"
+        );
+        // Two frames that arrive together are one source interval apart in due time: the
+        // second keeps the slot after.
+        let mut b = TimelineBudget::new(None);
+        let mut c = Counters::default();
+        let mut s = latency();
+        s.push(1, 0, T, &mut c, drop);
+        s.push(2, (P / 1000) as u64, T, &mut c, drop);
+        let first = b.pick(&mut s, T + P / 2, P, PENDING, false, &mut c);
+        assert_eq!((frame_of(first), s.fifo_len(), c.skipped), (Some(1), 1, 0));
     }
 
     #[test]

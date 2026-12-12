@@ -27,10 +27,7 @@ pub(crate) enum Outcome {
 
 #[cfg(not(target_os = "linux"))]
 fn linux_only() -> ApiError {
-    ApiError::coded(
-        "door_linux_only",
-        "Reachable without logging in is a Linux setting.",
-    )
+    ApiError::coded("door_linux_only")
 }
 
 /// Turns the door on (`on`) or off. Blocking: it runs `id` and `systemctl`.
@@ -60,8 +57,9 @@ pub(crate) fn unavailable() -> Option<ApiError> {
 }
 
 /// Whether the switch this host last started ran and failed: `door-helper` refused, or stopped
-/// halfway and put the box back. A door the failed off restarted reads that off from systemd.
-/// The helper's reason is in the host's log. Blocking: it runs `systemctl`.
+/// halfway and put the box back. A host that started none, as the owner's host that a failed off
+/// brings back, reads the owner's last off from systemd. The helper's reason is in the host's
+/// log. Blocking: it runs `systemctl`.
 pub(crate) fn switch_failed() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -73,45 +71,38 @@ pub(crate) fn switch_failed() -> bool {
     }
 }
 
+/// Whether an off didn't hand everything back: this is the owner's own host, the helper's
+/// record still names its account, and the off's hold stands. The console shows the door on
+/// and says so, and the next off retries.
+/// Blocking: it runs `id`.
+pub(crate) fn off_unfinished() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::off_unfinished()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// What to do on an install whose door files are missing. Each channel gets them its own way.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
 fn missing(kind: InstallKind) -> ApiError {
-    let package = |command: &str| {
-        ApiError::coded(
-            "door_missing_package",
-            format!("This install is missing the punktfunk-seats package. Install it: {command}"),
-        )
-        .param("command", command)
-    };
+    let package = |command: &str| ApiError::coded("door_missing_package").param("command", command);
     match kind {
         InstallKind::Apt => package("sudo apt install punktfunk-seats"),
         InstallKind::Dnf => package("sudo dnf install punktfunk-seats"),
+        InstallKind::Zypper => package("sudo zypper install punktfunk-seats"),
         InstallKind::Pacman => package("sudo pacman -S punktfunk-seats"),
-        InstallKind::RpmOstree => ApiError::coded(
-            "door_missing_package_rpm_ostree",
-            "This install is missing the punktfunk-seats package. Update Punktfunk, then \
-             restart: sudo /usr/share/punktfunk/update-punktfunk.sh",
-        ),
-        InstallKind::Sysext => ApiError::coded(
-            "door_missing_sysext",
-            "This image doesn't include it yet. Update Punktfunk: sudo punktfunk-sysext update",
-        ),
-        InstallKind::Nix => ApiError::coded(
-            "door_missing_nix",
-            "Turn it on in your NixOS configuration with services.punktfunk.seats.enable = \
-             true, then rebuild.",
-        ),
-        InstallKind::SteamosSource => ApiError::coded(
-            "door_missing_steamos",
-            "This Deck hasn't set it up yet. Run bash ~/punktfunk/scripts/steamdeck/update.sh \
-             in Konsole and enter your password.",
-        ),
-        InstallKind::Source | InstallKind::Flatpak | InstallKind::WindowsInstaller => {
-            ApiError::coded(
-                "door_missing_build",
-                "This build doesn't include it. Install Punktfunk from a package to use it.",
-            )
-        }
+        InstallKind::RpmOstree => ApiError::coded("door_missing_package_rpm_ostree"),
+        InstallKind::Sysext => ApiError::coded("door_missing_sysext"),
+        InstallKind::Nix => ApiError::coded("door_missing_nix"),
+        InstallKind::SteamosSource => ApiError::coded("door_missing_steamos"),
+        InstallKind::Source
+        | InstallKind::Flatpak
+        | InstallKind::WindowsInstaller
+        | InstallKind::MacApp => ApiError::coded("door_missing_build"),
     }
 }
 
@@ -168,8 +159,9 @@ mod linux {
         "/etc/systemd/system/punktfunk-door-on@.service",
     ];
 
+    /// An off from the owner's own host runs only after an off that didn't finish.
     pub(super) fn change(on: bool) -> Result<Outcome, Refusal> {
-        if on == pf_paths::seat::role().is_door() {
+        if on == pf_paths::seat::role().is_door() && (on || !off_unfinished()) {
             return Ok(Outcome::Already);
         }
         let user = if on { own_user() } else { owner_account() }?;
@@ -183,14 +175,24 @@ mod linux {
         Ok(Outcome::Started)
     }
 
+    pub(super) fn off_unfinished() -> bool {
+        // The hold tells an off that stopped halfway from an on under way: both leave the
+        // record naming this account while its own host still runs.
+        pf_paths::seat::role() == pf_paths::seat::HostRole::Plain
+            && pf_seats::linux::off_held()
+            && pf_seats::linux::recorded_owner()
+                .is_some_and(|owner| own_user().is_ok_and(|me| me == owner))
+    }
+
     /// The switch unit this host last started, and its invocation before then: a newer one is
-    /// that start's run. An off stops the door that holds this, so a restarted door has none.
+    /// that start's run. An off stops the door that holds this, and the host it brings back has
+    /// none.
     static STARTED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
     pub(super) fn switch_failed() -> bool {
         let started = STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some((unit, before)) = started else {
-            return pf_paths::seat::role().is_door() && restarted_by_failed_off();
+            return owner_off_failed();
         };
         let Some(shown) = capture(Command::new("systemctl").args([
             "show",
@@ -205,9 +207,9 @@ mod linux {
         ran_and_failed(&shown, &before)
     }
 
-    /// The owner's off unit ran after their last on and failed: `door-helper` stopped the door,
-    /// couldn't hand the files home, and started this door again.
-    fn restarted_by_failed_off() -> bool {
+    /// The owner's off unit ran after their last on and failed: `door-helper` left the door off
+    /// and the owner's host back, and kept the box's files for the next off.
+    fn owner_off_failed() -> bool {
         let Ok(owner) = owner_account() else {
             return false;
         };
@@ -265,55 +267,33 @@ mod linux {
             Path::new(pf_update_check::detect::STEAMOS_SYSTEM_COPY).with_file_name("version");
         let recorded = std::fs::read_to_string(copy).ok();
         if on && copy_is_stale(recorded.as_deref(), crate::version::get()) {
-            return Some((
-                StatusCode::CONFLICT,
-                ApiError::coded(
-                    "door_deck_stale",
-                    "This Deck's seats are on an older build than its host. Run bash \
-                     ~/punktfunk/scripts/steamdeck/update.sh in Konsole and enter your password, \
-                     then turn this on.",
-                ),
-            ));
+            return Some((StatusCode::CONFLICT, ApiError::coded("door_deck_stale")));
         }
         // The helper's own rule, so the console says so before it asks.
         if let Err(refused) = pf_seats::linux::check_owner(user, on) {
             return Some(match refused.code.as_str() {
-                "account_invalid" => (
-                    StatusCode::CONFLICT,
-                    ApiError::coded(
-                        "door_account_name",
-                        "This account's name can't be switched automatically.",
-                    ),
-                ),
+                "door_on_for_other" => {
+                    let owner = refused.params.get("owner").map_or("", String::as_str);
+                    (
+                        StatusCode::CONFLICT,
+                        ApiError::coded("door_on_for_other").param("owner", owner),
+                    )
+                }
+                "account_invalid" => (StatusCode::CONFLICT, ApiError::coded("door_account_name")),
                 "not_in_update_group" => (
                     StatusCode::FORBIDDEN,
-                    ApiError::coded(
-                        "door_not_in_update_group",
-                        format!(
-                            "Add {user} to the punktfunk-update group first: sudo usermod -aG punktfunk-update {user}"
-                        ),
-                    )
-                    .param("user", user),
+                    ApiError::coded("door_not_in_update_group").param("user", user),
                 ),
                 _ => (
                     StatusCode::CONFLICT,
-                    ApiError::coded(
-                        "door_account_not_switchable",
-                        "This account can't be switched automatically.",
-                    ),
+                    ApiError::coded("door_account_not_switchable"),
                 ),
             });
         }
         if on && !in_update_group(Command::new("id").arg("-nG")) {
             return Some((
                 StatusCode::FORBIDDEN,
-                ApiError::coded(
-                    "door_update_group_restart",
-                    format!(
-                        "Restart the computer to finish adding {user} to the punktfunk-update group. The host started before it."
-                    ),
-                )
-                .param("user", user),
+                ApiError::coded("door_update_group_restart").param("user", user),
             ));
         }
         None
@@ -326,10 +306,7 @@ mod linux {
             .ok_or_else(|| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    ApiError::coded(
-                        "door_own_user_unknown",
-                        "Couldn't tell which account this host runs as.",
-                    ),
+                    ApiError::coded("door_own_user_unknown"),
                 )
             })
     }
@@ -340,10 +317,7 @@ mod linux {
         pf_seats::linux::recorded_owner().ok_or_else(|| {
             (
                 StatusCode::CONFLICT,
-                ApiError::coded(
-                    "door_no_owner_account",
-                    "This host has no owner to hand its files back to.",
-                ),
+                ApiError::coded("door_no_owner_account"),
             )
         })
     }
@@ -372,10 +346,7 @@ mod linux {
                 tracing::warn!(%unit, error = %e, "door switch did not launch");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    ApiError::coded(
-                        "door_switch_not_started",
-                        "Couldn't start the switch. Check that systemd is running.",
-                    ),
+                    ApiError::coded("door_switch_not_started"),
                 )
             })?;
         if out.status.success() {
@@ -390,18 +361,12 @@ mod linux {
         Err(if denied {
             (
                 StatusCode::FORBIDDEN,
-                ApiError::coded(
-                    "door_switch_not_allowed",
-                    "This account isn't allowed to switch it. Add it to the punktfunk-update group, then try again.",
-                ),
+                ApiError::coded("door_switch_not_allowed"),
             )
         } else {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                ApiError::coded(
-                    "door_switch_failed",
-                    "Couldn't start the switch. Check the host log.",
-                ),
+                ApiError::coded("door_switch_failed"),
             )
         })
     }
@@ -473,6 +438,7 @@ mod tests {
         for (kind, fix) in [
             (InstallKind::Apt, "sudo apt install punktfunk-seats"),
             (InstallKind::Dnf, "sudo dnf install punktfunk-seats"),
+            (InstallKind::Zypper, "sudo zypper install punktfunk-seats"),
             (InstallKind::Pacman, "sudo pacman -S punktfunk-seats"),
             (InstallKind::RpmOstree, "update-punktfunk.sh"),
             (InstallKind::Sysext, "sudo punktfunk-sysext update"),
@@ -514,8 +480,8 @@ mod tests {
         assert!(ran_and_failed(&shown("b2", "exit-code"), ""), "a first run");
     }
 
-    /// A door the off restarted reads that off's run: failed after the owner's last on is a
-    /// failed switch; one before that on, a success, or no run at all is not.
+    /// The host a failed off brings back reads that off's run: failed after the owner's last on is
+    /// a failed switch; one before that on, a success, or no run at all is not.
     #[test]
     fn an_off_that_failed_after_the_last_on_is_a_failed_switch() {
         let shown = |off: (&str, u64), on: (&str, u64)| {

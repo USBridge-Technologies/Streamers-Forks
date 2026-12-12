@@ -73,7 +73,8 @@ impl AudioPcmState {
         let dec = self.decoder.as_mut().unwrap();
         let ch = fmt.channels as usize;
 
-        // Conceal the seq gap first (50 ms cap), less drought frames already in the ring.
+        // Conceal the seq gap first (capped by `max_conceal_packets`), less drought frames
+        // already in the ring.
         let missing = self
             .gaps
             .missing_before(seq)
@@ -185,8 +186,8 @@ pub struct PunktfunkAudioPacket {
 /// Pull the next audio packet, waiting up to `timeout_ms`.
 /// [`PunktfunkStatus::NoFrame`] on timeout, [`PunktfunkStatus::Closed`] once ended.
 /// On `Ok`, `out->data` borrows until the next audio call (independent of video).
-/// Drain from a dedicated thread — Opus every 5 ms, lossless every 1–5 ms; queue
-/// holds 320 ms.
+/// Drain from a dedicated thread — Opus every 5 ms, lossless every 1–5 ms. The queue holds
+/// 64 packets: 320 ms at the Opus frame, less at a shorter lossless frame.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `out` is writable. At most one audio puller;
@@ -304,7 +305,7 @@ pub unsafe extern "C" fn punktfunk_connection_audio_bits(
     conn_out!(c, out => c.inner.audio_format().bits)
 }
 
-/// Resolved frame length in µs (ladder has sub-ms rungs); Opus is
+/// Resolved frame length in µs (some ladder rungs are not whole ms); Opus is
 /// `PUNKTFUNK_AUDIO_FRAME_MS × 1000`. On 44.1 kHz this is a nominal length, not a
 /// duration — size rings from it, advance clocks from samples / rate.
 /// Not derivable from `next_audio_pcm`'s `frame_count` (that includes concealment).
@@ -334,15 +335,82 @@ pub unsafe extern "C" fn punktfunk_connection_end_reason(
     conn_out!(c, out => c.inner.end_reason() as u8)
 }
 
-/// Milliseconds to wait before redial `attempt` (0-based) of a session that ended with
-/// `end_reason` (`PUNKTFUNK_END_REASON_*`); `-1` means stay ended. Only `LOST` redials, on
-/// one schedule every client shares. The redial reuses the dial that started the session.
+/// The typed close a `PUNKTFUNK_STATUS_REJECTED_*` names; `None` for `0` or any other status.
+#[cfg(feature = "quic")]
+fn rejection(status: i32) -> Option<punktfunk_core::reject::RejectReason> {
+    use punktfunk_core::{error::PunktfunkError, reject::RejectReason};
+    RejectReason::ALL
+        .iter()
+        .copied()
+        .find(|&r| PunktfunkError::Rejected(r, Default::default()).status() as i32 == status)
+}
+
+/// The class (`PUNKTFUNK_END_CLASS_*`) of a session that ended with `end_reason`
+/// (`PUNKTFUNK_END_REASON_*`) and the typed close `reject_status` (`PUNKTFUNK_STATUS_REJECTED_*`,
+/// `0` for none): what [`punktfunk_connection_end_reason`] and
+/// `punktfunk_connection_end_reject` wrote. A typed close outranks the reason. Only
+/// `PUNKTFUNK_END_CLASS_LOST` asks a [`punktfunk_redial_new`] budget for a redial.
 #[cfg(feature = "quic")]
 #[unsafe(no_mangle)]
-pub extern "C" fn punktfunk_redial_delay_ms(end_reason: u8, attempt: u32) -> i64 {
-    punktfunk_core::client::PunktfunkEndReason::from_u8(end_reason)
-        .redial_delay(attempt)
+pub extern "C" fn punktfunk_end_class(end_reason: u8, reject_status: i32) -> u8 {
+    use punktfunk_core::client::{end_class, PunktfunkEndReason};
+    end_class(
+        PunktfunkEndReason::from_u8(end_reason),
+        rejection(reject_status),
+    ) as u8
+}
+
+/// A redial budget for one stream. A redial that connects carries it on; a dial the player starts
+/// takes a new one. Free with [`punktfunk_redial_free`]. Never returns NULL.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub extern "C" fn punktfunk_redial_new() -> *mut punktfunk_core::client::Redial {
+    Box::into_raw(Box::default())
+}
+
+/// Free a budget from [`punktfunk_redial_new`]. NULL is a no-op.
+///
+/// # Safety
+/// `r` was returned by [`punktfunk_redial_new`] and is not used after this call.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_redial_free(r: *mut punktfunk_core::client::Redial) {
+    guard_void(|| {
+        if !r.is_null() {
+            // SAFETY: `r` came from `punktfunk_redial_new` and is freed once, per the contract.
+            drop(unsafe { Box::from_raw(r) });
+        }
+    });
+}
+
+/// Milliseconds to wait before dialing again after a lost link or a redial that did not
+/// connect; `-1` once the budget is spent, and for NULL: say the connection is lost.
+///
+/// # Safety
+/// `r` is NULL or a live handle from [`punktfunk_redial_new`].
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_redial_next_ms(r: *mut punktfunk_core::client::Redial) -> i64 {
+    // SAFETY: caller handle or null; `as_mut` never dereferences null.
+    let Some(r) = (unsafe { r.as_mut() }) else {
+        return -1;
+    };
+    r.next(std::time::Instant::now())
         .map_or(-1, |d| d.as_millis() as i64)
+}
+
+/// A redial connected and its stream is up. A minute of streaming fills the budget again.
+/// NULL is a no-op.
+///
+/// # Safety
+/// `r` is NULL or a live handle from [`punktfunk_redial_new`].
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_redial_streamed(r: *mut punktfunk_core::client::Redial) {
+    // SAFETY: caller handle or null; `as_mut` never dereferences null.
+    if let Some(r) = unsafe { r.as_mut() } {
+        r.streamed(std::time::Instant::now());
+    }
 }
 
 /// `since_first_ms` as the core reads it: `-1` (any negative) is no refusal yet.
@@ -355,9 +423,9 @@ fn since_first(since_first_ms: i64) -> Option<std::time::Duration> {
 
 /// Milliseconds to wait before dialing again a host that refused a connect with `refusal` (the
 /// connect's `PUNKTFUNK_STATUS_*`), `since_first_ms` after its first such refusal (`-1`: this is
-/// the first); `-1` means show the refusal. With `auto_wake` on, a setup refusal dials again for
-/// 20 s from the first: a host that just woke answers before it can stream. One rule for every
-/// client.
+/// the first); `-1` means show the refusal. With `auto_wake` on, a setup refusal dials again
+/// until `WAKE_SETTLE` (`punktfunk_core::reject`) has passed since the first: a host that just
+/// woke answers before it can stream. One rule for every client.
 #[cfg(feature = "quic")]
 #[unsafe(no_mangle)]
 pub extern "C" fn punktfunk_wake_redial_delay_ms(
@@ -365,14 +433,9 @@ pub extern "C" fn punktfunk_wake_redial_delay_ms(
     refusal: i32,
     since_first_ms: i64,
 ) -> i64 {
-    use punktfunk_core::{error::PunktfunkError, reject::RejectReason};
-    let refused = RejectReason::ALL
-        .iter()
-        .copied()
-        .find(|&r| PunktfunkError::Rejected(r, String::new()).status() as i32 == refusal);
     punktfunk_core::reject::wake_redial_delay(
         auto_wake,
-        refused,
+        rejection(refusal),
         false,
         since_first(since_first_ms),
     )

@@ -9,13 +9,16 @@ import {
 	useRouterState,
 } from "@tanstack/react-router";
 import "@fontsource-variable/geist";
+import { AnimationProvider } from "@unom/ui/animation";
 import { Toaster } from "@unom/ui/toast";
 import { MotionConfig } from "motion/react";
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, Suspense, useEffect, useState } from "react";
 import { useUiConfig } from "@/api/uiConfig";
 import { AppShell, PersonShell } from "@/components/app-shell";
 import { DialogsProvider } from "@/components/dialogs";
+import { ANIMATION_THEME } from "@/components/stagger";
 import { currentAppearance } from "@/lib/appearanceRequest";
+import { consoleCsp } from "@/lib/csp";
 import { DensitySwitch, useDensity } from "@/lib/density";
 import { adoptStoredLocale, useLocale } from "@/lib/i18n";
 import { currentPersonMode } from "@/lib/personRequest";
@@ -47,18 +50,23 @@ export const Route = createRootRouteWithContext<RouterContext>()({
 			{ rel: "manifest", href: "/manifest.webmanifest" },
 		],
 	}),
+	// Replaces the gate's policy on every rendered page, at any status, with this render's nonce.
+	headers: ({ ssr }) => ({ "Content-Security-Policy": consoleCsp(ssr?.nonce) }),
 	component: RootComponent,
 });
 
-function RootComponent() {
-	// Adopt the persisted/browser locale AFTER hydration — the initial render stays at the base
-	// locale to match SSR (see lib/i18n.ts), so this is the single, mismatch-free locale switch.
+/** Switches to the persisted/browser locale when it mounts; the root places it (see there). */
+function AdoptLocale() {
 	useEffect(() => {
 		adoptStoredLocale();
 	}, []);
+	return null;
+}
+
+function RootComponent() {
 	// `lang` must track the locale the page is actually rendered in — it is what tells a screen
-	// reader which pronunciation to use, and it was pinned to "en" while the app switched to German
-	// underneath it. `adoptStoredLocale` also sets it on the live document; this keeps SSR honest.
+	// reader which pronunciation to use. `adoptStoredLocale` also sets it on the live document;
+	// this keeps SSR honest.
 	const locale = useLocale();
 	// The login screen and a person's closed page render bare (no sidebar); everything else gets
 	// a shell: the person's in their own console, else the operator's. Read once per page load,
@@ -68,7 +76,8 @@ function RootComponent() {
 			s.location.pathname === "/login" || s.location.pathname === "/closed",
 	});
 	const [person] = useState(currentPersonMode);
-	// Follow the desktop's own theme, and let the operator override it (§7).
+	// Follow the desktop's own theme, and let the operator override it
+	// (design/web-console-overhaul.md §7).
 	//
 	// Two attributes, because two kinds of source exist: `data-accent` re-tints the brand from
 	// one colour, `data-omarchy` additionally repaints every surface out of the theme's own
@@ -93,8 +102,8 @@ function RootComponent() {
 	//
 	// And they are dropped outright when the operator overrides the MODE: Omarchy publishes one
 	// palette, for its own light or dark theme, so painting a dark theme's surfaces under a
-	// forced light mode left the page dark while the semantic colours went light. Following the
-	// desktop is all-or-nothing; the accent still carries over.
+	// forced light mode would leave the page dark while the semantic colours go light. Following
+	// the desktop is all-or-nothing; the accent still carries over.
 	const modeOverridden =
 		appearance.mode !== "system" && appearance.mode !== theme?.mode;
 	// An accent the operator CHOSE outranks the desktop's whole palette, not just its own
@@ -125,27 +134,36 @@ function RootComponent() {
 			<body className="min-h-screen">
 				{density && <DensitySwitch density={density} onFlip={setDensity} />}
 				{/* Motion defaults to `reducedMotion: "never"`, so every card, nav item and button
-				    animated at full strength even for someone whose OS asks for less. "user" honours
+				    animates at full strength even for someone whose OS asks for less. "user" honours
 				    the OS setting. */}
 				<MotionConfig reducedMotion="user">
-					{/* The console's own confirm/prompt, in place of the browser's grey boxes. Mounted
-					    at the root because the navigation guard on the Displays page asks for one
-					    while LEAVING that page — see components/dialogs.tsx. */}
-					<DialogsProvider>
-						{isBare ? (
-							<Outlet />
-						) : person ? (
-							<PersonShell>
+					{/* Every page's Section staggers cards that arrive with late data (stagger.tsx). */}
+					<AnimationProvider theme={ANIMATION_THEME}>
+						{/* The console's own confirm/prompt, in place of the browser's grey boxes. Mounted
+						    at the root because the navigation guard on a library entry's page asks for one
+						    while LEAVING that page — see components/dialogs.tsx. */}
+						<DialogsProvider>
+							{isBare ? (
 								<Outlet />
-								<AccessPrompt />
-							</PersonShell>
-						) : (
-							<AppShell>
-								<Outlet />
-								<AccessPrompt />
-							</AppShell>
-						)}
-					</DialogsProvider>
+							) : person ? (
+								<PersonShell>
+									<Outlet />
+									<AccessPrompt />
+								</PersonShell>
+							) : (
+								<AppShell>
+									<Outlet />
+									<AccessPrompt />
+								</AppShell>
+							)}
+						</DialogsProvider>
+						{/* The page hydrates in its own boundary after the shell; switching before it does
+						    rebuilds it, as its text no longer matches the server's. Boundaries hydrate in
+						    order, so this one's effect runs once the page has (lib/i18n.ts). */}
+						<Suspense fallback={null}>
+							<AdoptLocale />
+						</Suspense>
+					</AnimationProvider>
 				</MotionConfig>
 				{/* Sonner toaster (lazy client-side) — success feedback for auto-saved settings. */}
 				<Toaster />

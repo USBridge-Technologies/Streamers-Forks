@@ -1,12 +1,14 @@
-//! The network speed test as a page (design §2.4): live goodput drawn while the host bursts,
-//! then what was measured, what it recommends, and where the recommendation goes. A measured
-//! bitrate lands in the layer this host reads bitrate from (client-settings-profiles.md §5.3).
+//! The network speed test as a page (design/linux-client-overhaul.md §2.4): live goodput drawn
+//! while the host bursts, then what was measured, what it recommends, and where the
+//! recommendation goes. A measured bitrate lands in the layer this host reads bitrate from
+//! (client-settings-profiles.md §5.3).
 
 use super::ConnectRequest;
 use crate::store::Store;
 use adw::prelude::*;
 use gtk::glib;
 use pf_client_core::presets::StreamPreset;
+use pf_client_core::settings::{bitrate_layer, BitrateLayer};
 use pf_client_core::speed::{recommended_kbps, CleanRound, HealthReport, SpeedReport};
 use pf_l10n::{client, desktop};
 use std::cell::RefCell;
@@ -22,9 +24,9 @@ pub fn push(
     toasts: &adw::ToastOverlay,
     done: impl FnOnce() + 'static,
 ) {
-    let target = Target::resolve(&req, &store);
+    let target = bitrate_layer(&req, &store.hosts(), &store.presets());
     let chart = Rc::new(RefCell::new(Chart {
-        current: target.current(&store),
+        current: current(&target, &store),
         ..Chart::default()
     }));
     let area = gtk::DrawingArea::builder()
@@ -100,7 +102,7 @@ pub fn push(
 
     enum Probe {
         Sample(u32),
-        // Boxed: the report is 300 bytes against a sample's four.
+        // Boxed: the report is ~290 bytes on 64-bit against a sample's four.
         Done(Result<Box<HealthReport>, String>),
     }
     let (tx, rx) = async_channel::unbounded::<Probe>();
@@ -113,12 +115,12 @@ pub fn push(
             let result = if crate::shots::shot_scene().is_some() {
                 canned(progress)
             } else {
-                let fp = req.host.fp_hex.as_deref();
                 pf_client_core::speed::run_network_check_with(
                     &req.host.addr,
                     req.host.port,
-                    fp,
+                    req.host.pin(),
                     identity,
+                    pf_client_core::video::decodable_codecs(),
                     progress,
                 )
             };
@@ -198,7 +200,7 @@ pub fn push(
                             area.queue_draw();
                         }
                     };
-                    for (label, layer) in target.choices(rec) {
+                    for (label, layer) in choices(&target, rec) {
                         let b = gtk::Button::builder()
                             .label(label)
                             .css_classes(["pill"])
@@ -380,16 +382,6 @@ fn legend() -> gtk::Box {
     legend
 }
 
-/// Where a measured bitrate goes for the host that was tested.
-enum Target {
-    /// No preset bound: the default bitrate.
-    Global,
-    /// The bound preset overrides bitrate, so that override is what this host reads.
-    Preset(StreamPreset),
-    /// Bound, but the preset inherits bitrate: either layer is defensible, so both are offered.
-    Ask(StreamPreset),
-}
-
 /// One place a recommendation can be written.
 #[derive(Clone)]
 enum Layer {
@@ -423,52 +415,26 @@ impl Layer {
     }
 }
 
-impl Target {
-    /// Resolved as a connect resolves it: the one-off this test was started with (a pinned
-    /// card carries one), else the host's binding.
-    fn resolve(req: &ConnectRequest, store: &Store) -> Target {
-        let bound = store
-            .hosts()
-            .resolve(req.host.fp_hex.as_deref(), &req.host.addr, req.host.port)
-            .and_then(|h| h.preset_id.clone());
-        let reference = match req.preset.as_deref() {
-            Some("") => return Target::Global,
-            Some(id) => Some(id.to_string()),
-            None => bound,
-        };
-        let Some(reference) = reference else {
-            return Target::Global;
-        };
-        let catalog = store.presets();
-        match catalog.resolve(&reference).0 {
-            Some(p) if p.overrides.bitrate_kbps.is_some() => Target::Preset(p.clone()),
-            Some(p) => Target::Ask(p.clone()),
-            // A dangling binding resolves as no preset everywhere else; here too.
-            None => Target::Global,
-        }
+/// The bitrate the tested host streams at today.
+fn current(target: &BitrateLayer, store: &Store) -> u32 {
+    match target {
+        BitrateLayer::Preset(p) => p.overrides.bitrate_kbps.unwrap_or_default(),
+        BitrateLayer::Global | BitrateLayer::Ask(_) => store.settings().bitrate_kbps,
     }
+}
 
-    /// The bitrate this host streams at today.
-    fn current(&self, store: &Store) -> u32 {
-        match self {
-            Target::Preset(p) => p.overrides.bitrate_kbps.unwrap_or_default(),
-            Target::Global | Target::Ask(_) => store.settings().bitrate_kbps,
-        }
-    }
-
-    /// The buttons for a measured `kbps`, the suggested one last.
-    fn choices(&self, kbps: u32) -> Vec<(String, Layer)> {
-        let preset = |p: &StreamPreset| Layer::Preset {
-            id: p.id.clone(),
-            name: p.name.clone(),
-        };
-        match self {
-            Target::Global => vec![(client::speedtest_use_rate(mbit(kbps)), Layer::Global)],
-            Target::Preset(p) => vec![(client::speedtest_apply_to_preset(&p.name), preset(p))],
-            Target::Ask(p) => vec![
-                (client::speedtest_set_default().into(), Layer::Global),
-                (client::speedtest_set_in_preset(&p.name), preset(p)),
-            ],
-        }
+/// The buttons for a measured `kbps`, the suggested one last.
+fn choices(target: &BitrateLayer, kbps: u32) -> Vec<(String, Layer)> {
+    let preset = |p: &StreamPreset| Layer::Preset {
+        id: p.id.clone(),
+        name: p.name.clone(),
+    };
+    match target {
+        BitrateLayer::Global => vec![(client::speedtest_use_rate(mbit(kbps)), Layer::Global)],
+        BitrateLayer::Preset(p) => vec![(client::speedtest_apply_to_preset(&p.name), preset(p))],
+        BitrateLayer::Ask(p) => vec![
+            (client::speedtest_set_default().into(), Layer::Global),
+            (client::speedtest_set_in_preset(&p.name), preset(p)),
+        ],
     }
 }

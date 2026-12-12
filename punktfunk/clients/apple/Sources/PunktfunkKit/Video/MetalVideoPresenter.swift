@@ -23,9 +23,7 @@ private let presenterLog = ClientLog(category: "presenter")
 /// HDR reference white (BT.2408 "HDR Reference White"): the absolute luminance, in nits, that the
 /// PQ signal's diffuse white sits at. Passed to `CAEDRMetadata.hdr10(opticalOutputScale:)`, it anchors
 /// 203-nit diffuse white at EDR 1.0 (the display's SDR-white level) and lets the system tone-map the
-/// brighter highlights into the panel's headroom. This is the missing anchor that made the old HDR path
-/// render "way too bright" (no `edrMetadata` → no reference-white anchoring); a LARGER value renders
-/// dimmer.
+/// brighter highlights into the panel's headroom. A LARGER value renders dimmer.
 ///
 /// ⚠️ One half of a pair: hosts map SDR into the PQ container at the same 203 nits (gamescope's
 /// `SDR_REFERENCE_WHITE_NITS`). A host-side SDR brightness setting deliberately moves SDR off it.
@@ -100,8 +98,8 @@ let hdrDrawable = hdrDrawableFormat(
 
 /// Linear EDR values exceed 1, so `linear` takes half-float, as `CurveTarget`'s HDR queue does.
 /// PQ fits 10 bits, the pairing Apple documents for HDR10, except where `halfFloatPQ`: Apple TVs
-/// older than the A15 show the 10-bit PQ layer at half rate. `PUNKTFUNK_HDR_DRAWABLE=16|10` picks
-/// the PQ drawable for an A/B.
+/// before the A15 (an A12 shows 20–40 of 60 fps on the 10-bit PQ layer; A10X is unmeasured).
+/// `PUNKTFUNK_HDR_DRAWABLE=16|10` picks the PQ drawable for an A/B.
 func hdrDrawableFormat(linear: Bool, env: String?, halfFloatPQ: Bool) -> MTLPixelFormat {
     if linear { return .rgba16Float }
     switch env {
@@ -401,6 +399,9 @@ public final class MetalVideoPresenter {
     /// thread. Read as each frame encodes, so deadline pacing sets it per present on the render
     /// thread.
     var onGPUTime: (@Sendable (_ start: CFTimeInterval, _ end: CFTimeInterval) -> Void)?
+    /// When each frame's `present()` goes out, `CACurrentMediaTime` seconds, on a Metal callback
+    /// thread. Set like `onGPUTime`.
+    var onPresentCall: (@Sendable (_ at: CFTimeInterval) -> Void)?
     /// Luma upscales with one bilinear tap instead of Catmull-Rom's nine. Deadline pacing sets it
     /// once the pass runs over half the refresh (`DeadlinePacer.overBudget`); a 1:1 or
     /// Lanczos-scaled luma takes one tap regardless. RENDER THREAD.
@@ -650,10 +651,9 @@ public final class MetalVideoPresenter {
         layer.framebufferOnly = true
         layer.isOpaque = true
         #if os(macOS)
-        // displaySyncEnabled must stay false: on macOS 26 a synced present reaches glass only when
-        // the window is composited, so on a static scene presents queue, every drawable stays held
-        // and `nextDrawable()` sleeps. The present is scheduled at the link's target time instead
-        // (`presentAtMediaTime` in `render`).
+        // Off until the render thread decides otherwise (`Stage2Pipeline.displaySync`): on
+        // macOS 26 a synced present in a composited window waits for unrelated damage, so
+        // presents queue and `nextDrawable()` sleeps.
         layer.displaySyncEnabled = false
         #endif
         // The drawable is rendered at the LAYER's pixel size (set per-frame in `render`), so the
@@ -766,7 +766,7 @@ public final class MetalVideoPresenter {
     }
 
     /// Set the layer's pixel format + colour config for SDR or HDR through `writeLayer`, on
-    /// `configure`'s thread. EDR is requested on macOS + iOS. tvOS lacks
+    /// `configure`'s thread. EDR is requested on macOS + iOS. The tvOS 27.0 SDK lacks
     /// `wantsExtendedDynamicRangeContent`, `edrMetadata` and `CAEDRMetadata`; it has
     /// `CALayer.toneMapMode` from tvOS 18, which this presenter does not set. A bare PQ
     /// colour-space tag composites untone-mapped into an SDR output, so without an HDR output
@@ -969,9 +969,9 @@ public final class MetalVideoPresenter {
         slots > 0 && value <= done + UInt64(slots)
     }
     /// The planes a latch names reach the GPU by resource ID, so they must be resident on the
-    /// latch queue: this set holds every surface `latchTextures` wrapped. nil before iOS 18, or
-    /// without Metal 3 — no latching there. Typed `AnyObject` because a stored property
-    /// cannot be conditionally available; the readers cast under the same check.
+    /// latch queue: this set holds every surface `latchTextures` wrapped. nil before iOS 18,
+    /// tvOS 18 or macOS 15, or without Metal 3 — no latching there. Typed `AnyObject` because a
+    /// stored property cannot be conditionally available; the readers cast under the same check.
     private lazy var latchResidency: AnyObject? = {
         guard #available(iOS 18, tvOS 18, macOS 15, *),
               device.supportsFamily(.metal3), let queue = latchQueue
@@ -1106,9 +1106,11 @@ public final class MetalVideoPresenter {
         // earlier, the drawable has no pending write yet and CoreAnimation shows what it held.
         commandBuffer.addScheduledHandler { _ in
             parked.lock.lock()
-            let presents = parked.presents
+            let presents = parked.presents, onPresent = parked.onPresent
             parked.lock.unlock()
-            if presents { parked.drawable.present() }
+            guard presents else { return }
+            onPresent?(CACurrentMediaTime())
+            parked.drawable.present()
         }
         commandBuffer.addCompletedHandler { cb in
             done.withLock { $0 = max($0, value) }
@@ -1163,6 +1165,7 @@ public final class MetalVideoPresenter {
         parked.lock.lock()
         parked.keep = [pixelBuffer, planes.luma, planes.chroma]
         parked.onGPU = onGPUTime
+        parked.onPresent = onPresentCall
         parked.presents = true
         parked.signalAt = CACurrentMediaTime()
         parked.lock.unlock()
@@ -1392,6 +1395,10 @@ public final class MetalVideoPresenter {
                 commandBuffer.addCompletedHandler { _ in onPresented(nil) }
             }
             #endif
+        }
+        // `commandBuffer.present` presents as the buffer is scheduled: stamp that moment.
+        if let onPresentCall {
+            commandBuffer.addScheduledHandler { _ in onPresentCall(CACurrentMediaTime()) }
         }
         // Keep the bound sources alive until the GPU finishes sampling (see the callers).
         let onGPUTime = onGPUTime
@@ -1665,6 +1672,7 @@ final class ParkedPass {
     fileprivate var keep: [Any] = []
     fileprivate var signalAt: CFTimeInterval = 0
     fileprivate var onGPU: (@Sendable (CFTimeInterval, CFTimeInterval) -> Void)?
+    fileprivate var onPresent: (@Sendable (CFTimeInterval) -> Void)?
     /// Set by `latch`: the scheduled handler presents. A skip leaves it false.
     fileprivate var presents = false
 

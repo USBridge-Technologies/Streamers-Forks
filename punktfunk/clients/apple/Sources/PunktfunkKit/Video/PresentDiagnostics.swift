@@ -1,6 +1,7 @@
-// Present-path diagnostics: the once-a-second pacing line, the display link's advertised
-// timing, and the phase reporter behind PUNKTFUNK_PRESENT_DEBUG. None of it participates
-// in presenting a frame — it only watches — so it lives beside the pipeline, not in it.
+// Present-path diagnostics and the facts they read: the pf-present line (`PresentDebugStats`),
+// the deadline link's latency readback (`PresentLinkInfo`), its flight record (`PresentFlight`),
+// `PanelInfo` and `FrameRateHint`. The first three only watch; `FrameRateHint` also sets the
+// deadline link's frame-rate range and the cadence clock's source interval.
 
 #if canImport(Metal) && canImport(QuartzCore)
 import AVFoundation
@@ -82,6 +83,9 @@ public struct PanelInfo: Equatable, Sendable {
     }
 
     public var isAdaptive: Bool { maxHz - minHz > 0.5 }
+    /// An adaptive panel that refreshes at any interval in its range, as an Adaptive-Sync
+    /// monitor does. A ProMotion panel steps between fixed intervals (`granularity` > 0).
+    public var refreshesAtAnyInterval: Bool { isAdaptive && granularity == 0 }
     /// The shortest refresh interval, seconds; 0 when unknown.
     public var minInterval: Double { maxHz > 0 ? 1 / maxHz : 0 }
 
@@ -174,9 +178,10 @@ final class FrameRateHint: @unchecked Sendable {
         // keeps a refresh of slack in hand.
         return CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
         #else
-        // Pinned at the panel's top rate: a frame shows at the first refresh after its pick, and
-        // a lower minimum lets the system drop the panel mid-stream (judder). UIKit samples
-        // touch and Pencil at the panel's cadence, so the pin also keeps their full rate.
+        // Pinned at the higher of the stream rate and 120 Hz: a frame shows at the first refresh
+        // after its pick, and a lower minimum lets the system drop the panel mid-stream (judder).
+        // UIKit samples touch and Pencil at the panel's cadence, so the pin also keeps their
+        // full rate.
         let cap = max(hz, 120)
         return CAFrameRateRange(minimum: cap, maximum: cap, preferred: cap)
         #endif
@@ -207,11 +212,14 @@ final class PresentFlight: @unchecked Sendable {
         /// The pool slot: three surfaces recur while the drawable IDs count up.
         let surface: UInt32
         let vendAt: CFTimeInterval, deadline: CFTimeInterval, target: CFTimeInterval
-        /// `-` untouched, `X` expired, `S` skipped, `I` issued, `F` render failed.
+        /// `-` untouched, `X` expired, `S` skipped, `I` issued, `F` render failed, `R` presented
+        /// untouched (its surface's present was still queued).
         var fate: Character = "-"
         var fateAt: CFTimeInterval = 0
         /// The decoded frame's surface an issued present samples; 0 without one.
         var source: UInt32 = 0
+        /// When `present()` went out.
+        var presentAt: CFTimeInterval?
         var gpu: (start: CFTimeInterval, end: CFTimeInterval)?
         /// Set by the presented handler: glass past the target, or dropped.
         var seenAt: CFTimeInterval?
@@ -223,9 +231,8 @@ final class PresentFlight: @unchecked Sendable {
 
     func vend(_ v: VendedDrawable) {
         vend(
-            id: v.drawable.flightID,
-            surface: v.drawable.texture.iosurface.map { IOSurfaceGetID($0) } ?? 0,
-            at: v.vendAt, deadline: v.deadline, target: v.target)
+            id: v.drawable.flightID, surface: v.surface, at: v.vendAt, deadline: v.deadline,
+            target: v.target)
     }
 
     func vend(
@@ -242,6 +249,10 @@ final class PresentFlight: @unchecked Sendable {
     func fate(_ id: Int, _ fate: Character, source: UInt32 = 0) {
         let now = CACurrentMediaTime()
         update(id) { $0.fate = fate; $0.fateAt = now; $0.source = source }
+    }
+
+    func presentCall(_ id: Int, at: CFTimeInterval) {
+        update(id) { $0.presentAt = at }
     }
 
     func gpu(_ id: Int, start: CFTimeInterval, end: CFTimeInterval) {
@@ -261,7 +272,8 @@ final class PresentFlight: @unchecked Sendable {
     }
 
     /// One line per vend, oldest first, and the record starts over. `vendMs` and `seenMs` count
-    /// back from now, `fate` from the vend, `gpuMs` from the deadline (positive after it).
+    /// back from now, `fate` from the vend, `presMs` and `gpuMs` from the deadline (positive
+    /// after it).
     func drain(_ why: String) -> [String] {
         lock.lock()
         let all = vends
@@ -282,6 +294,7 @@ final class PresentFlight: @unchecked Sendable {
                 + " vendMs=\(ms(v.vendAt - now)) dlMs=\(ms(v.deadline - v.vendAt))"
                 + " tgtMs=\(ms(v.target - v.vendAt)) src=\(v.source)"
                 + " fate=\(v.fate)@\(v.fate == "-" ? "na" : ms(v.fateAt - v.vendAt))"
+                + " presMs=\(v.presentAt.map { ms($0 - v.deadline) } ?? "na")"
                 + " gpuMs=\(gpu ?? "na") glass=\(glass)"
         }
     }
@@ -334,8 +347,10 @@ final class PresentDebugStats: @unchecked Sendable {
     private let linkPeriod: () -> CFTimeInterval
     /// The hosting panel, read live per line — a window can move to another screen.
     private let panel: () -> PanelInfo
-    /// The Direct gate: presents it issued this window (`direct=`), and its mode switches.
+    /// Presents the Direct gate issued this window (`direct=`), presents synced to the panel
+    /// (`synced=`), and the gate's mode switches.
     private var directPresents = 0
+    private var syncedPresents = 0
     private let scanoutSwitches: () -> Int
 
     init(
@@ -351,8 +366,14 @@ final class PresentDebugStats: @unchecked Sendable {
         self.scanoutSwitches = scanoutSwitches
     }
 
-    /// One present issued through the Direct gate.
-    func directPresent() { lock.lock(); directPresents += 1; lock.unlock() }
+    /// One present on arrival or glass pacing: issued through the Direct gate, synced to the
+    /// panel, both or neither.
+    func issuedPresent(direct: Bool, synced: Bool) {
+        lock.lock()
+        if direct { directPresents += 1 }
+        if synced { syncedPresents += 1 }
+        lock.unlock()
+    }
 
     /// Decoder output, every frame on every pacing — before the re-anchor gate and the store.
     func decoded(isRepeat: Bool) {
@@ -501,16 +522,16 @@ final class PresentDebugStats: @unchecked Sendable {
         let line = String(
             format: "pf-present pace=%@ linkMs=%.2f decoded=%d ok=%d fail=%d empty=%d "
                 + "gated=%d noDrawable=%d dropped=%d qDrop=%d qDry=%d maxRenderMs=%.1f "
-                + "inflightMax=%d forced=%d direct=%d scanSwitch=%d "
+                + "inflightMax=%d forced=%d direct=%d synced=%d scanSwitch=%d "
                 + "glassDeltaMs p50=%.2f max=%.2f n=%d "
                 + "latchMs p50=%.2f max=%.2f vendLeadMs p50=%.2f max=%.2f",
             pace(), linkPeriod() * 1000,
             decoded, ok, failed, empty, gated, noDrawable, dropped,
             smoothing.overflowDrops, smoothing.underflows, maxRenderMs, inflightMax,
-            gate?.drainForced() ?? 0, directPresents, scanoutSwitches(),
+            gate?.drainForced() ?? 0, directPresents, syncedPresents, scanoutSwitches(),
             p50, dMax, deltas.count, latchP50, latchMax,
             vendP50, vendMax) + glassLine + cadenceLine
-        directPresents = 0
+        directPresents = 0; syncedPresents = 0
         decoded = 0; decodedRepeats = 0; shownRepeats = 0
         ok = 0; failed = 0; empty = 0; dropped = 0; gated = 0; noDrawable = 0
         maxRenderMs = 0

@@ -129,7 +129,7 @@ fn plan_bind(
             return BindPlan::Off(BindOff::EnvLeverSuffices);
         }
     }
-    // Replace only a root-owned socket dir; ours maps, absent is created inside by us.
+    // Replace a socket dir owned by anyone else; ours maps, an absent one is created inside by us.
     BindPlan::Arm {
         x11: x11_dir_uid.is_some_and(|uid| uid != our_uid),
     }
@@ -141,8 +141,9 @@ fn plan_bind(
 /// A user-unit mount namespace is also a user namespace (`uid_map` maps one id). Root-owned
 /// `/tmp/.X11-unix` then reads as `nobody`; wlroots refuses every display and the short-session
 /// tracker rewrites Game Mode to plasma. Bind a 0700 `$XDG_RUNTIME_DIR` dir read-write over it.
-/// The XFixes reader is never spawned on this bind (patch paints the pointer); attach never arms
-/// it. x11rb 0.14 dropped the abstract socket, so the filesystem path is the only one.
+/// The managed route runs no XFixes reader (the patch paints the pointer). Attach `auto` arms
+/// this bind and runs one, but x11rb 0.14 connects only through the filesystem socket path, never
+/// the abstract one, so that reader cannot reach a socket dir bound over `/tmp/.X11-unix`.
 ///
 /// The same namespace drops pkexec's setuid, so Steam's Switch to Desktop could not point the
 /// display manager at the desktop. [`PKEXEC_PATH`] is bound to a shim that runs pkexec through
@@ -150,7 +151,7 @@ fn plan_bind(
 pub(super) struct SessionBind {
     wrapper: std::path::PathBuf,
     /// The user-owned directory bound over [`X11_SOCKET_DIR`], or `None` when the real one is
-    /// already ours and needs no replacing.
+    /// ours or absent and needs no replacing.
     x11_dir: Option<std::path::PathBuf>,
     /// The shim bound over [`PKEXEC_PATH`], or `None` when the box has no pkexec there.
     pkexec_shim: Option<std::path::PathBuf>,
@@ -256,7 +257,8 @@ fn ensure_session_x11_dir() -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-/// SIGKILL never unlinks Xwayland sockets. wlroots walks 0..32 and then gives up.
+/// SIGKILL never unlinks Xwayland sockets. wlroots unlinks a stale one before bind and walks
+/// displays 0..=32.
 fn prune_stale_x11_sockets(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -313,21 +315,20 @@ fn bind_survives_namespace(bind: &SessionBind) -> bool {
                 }
                 Some(uid) => {
                     tracing::warn!(
-                    uid,
-                    ours,
-                    "gamescope: probed the session unit's namespace and {X11_SOCKET_DIR} reads as \
-                     uid {uid} inside it, not ours — gamescope's Xwayland would refuse it and the \
-                     session would never start. NOT redirecting {DISTRO_GAMESCOPE_PATH}; the \
-                     session runs the distro's stock gamescope instead (no HDR, no in-node cursor, \
-                     games see 60 Hz) but it starts."
-                );
+                        uid,
+                        ours,
+                        "gamescope: {X11_SOCKET_DIR} reads as uid {uid} inside the session unit's \
+                     namespace, not ours — Xwayland would refuse it and the session would never \
+                     start. Not redirecting {DISTRO_GAMESCOPE_PATH}: the session runs the distro's \
+                     stock gamescope (no HDR, no in-node cursor, games see 60 Hz)"
+                    );
                     Some(false)
                 }
                 None if out.is_err() => {
                     tracing::warn!(
                         error = ?out.as_ref().err(),
                         "gamescope: the session-namespace probe did not run (systemd-run --user \
-                         failed or passed its budget) — NOT redirecting {DISTRO_GAMESCOPE_PATH} \
+                         failed or passed its budget) — not redirecting {DISTRO_GAMESCOPE_PATH} \
                          for this launch; asked again at the next one"
                     );
                     None
@@ -336,8 +337,8 @@ fn bind_survives_namespace(bind: &SessionBind) -> bool {
                     tracing::warn!(
                         error = ?out.as_ref().err(),
                         status = ?out.as_ref().ok().map(|o| o.status),
-                        "gamescope: could not probe the session unit's namespace (systemd-run --user \
-                         failed, or it rejected one of the bind properties) — NOT redirecting \
+                        "gamescope: the session-namespace probe failed (systemd-run --user failed, \
+                         or it rejected one of the bind properties) — not redirecting \
                          {DISTRO_GAMESCOPE_PATH}, since whatever stopped the probe would have stopped \
                          the session too"
                     );
@@ -360,8 +361,8 @@ fn probe_argv(socket_dir_present: bool) -> &'static [&'static str] {
     }
 }
 
-/// How long [`bind_survives_namespace`] may take. One transient unit that runs `stat`; a wedged
-/// user manager costs a connect a moment, not the session.
+/// How long [`bind_survives_namespace`] may take. One transient unit that runs `stat` or `test`;
+/// a wedged user manager costs a connect a moment, not the session.
 const BIND_PROBE_BUDGET: Duration = Duration::from_secs(10);
 
 /// One-way latch: a crash-loop here rewrites Game Mode to the desktop.
@@ -376,21 +377,18 @@ pub(super) fn note_bind_hazard(failed_unit: &str) {
             unit = failed_unit,
             evidence = marker,
             "gamescope: the session did not come up with the {DISTRO_GAMESCOPE_PATH} bind armed, \
-             and its log carries the signature of the reason — a mount namespace in a systemd USER \
-             unit is also a USER namespace, in which only this uid is mapped, so root-owned \
-             {X11_SOCKET_DIR} reads as `nobody` and gamescope's Xwayland refuses to open a display. \
-             Disarming the bind and relaunching without it: the session runs the distro's stock \
-             gamescope (no HDR, no in-node cursor, games see 60 Hz) but it STARTS. The bind stays \
-             off until this host process restarts."
+             and its log shows why — a mount namespace in a systemd user unit is also a user \
+             namespace, where root-owned {X11_SOCKET_DIR} reads as `nobody` and Xwayland refuses \
+             to open a display. Relaunching without the bind: the session runs the distro's stock \
+             gamescope (no HDR, no in-node cursor, games see 60 Hz). The bind stays off until \
+             the host restarts"
         ),
         None => tracing::warn!(
             unit = failed_unit,
-            "gamescope: the session did not come up with the {DISTRO_GAMESCOPE_PATH} bind armed. \
-             Nothing in the session log names the known cause (the user namespace that comes with \
-             the unit's mount namespace, which makes root-owned {X11_SOCKET_DIR} read as `nobody` \
-             to gamescope's Xwayland), so this may be an unrelated failure — disarming and \
-             relaunching without the bind anyway, because a session that will not start is worse \
-             than one without our flags. The bind stays off until this host process restarts."
+            "gamescope: the session did not come up with the {DISTRO_GAMESCOPE_PATH} bind armed, \
+             and its log names no known cause (the bind's user namespace hides root-owned \
+             {X11_SOCKET_DIR} from Xwayland) — relaunching without the bind anyway. The bind \
+             stays off until the host restarts"
         ),
     }
 }
@@ -511,10 +509,10 @@ pub(super) fn arm_session_bind(wrapper: &std::path::Path) -> Option<SessionBind>
             Err(e) => {
                 tracing::warn!(
                     error = %format!("{e:#}"),
-                    "gamescope: could not prepare a user-owned {X11_SOCKET_DIR} for the session's \
-                     mount namespace — NOT redirecting {DISTRO_GAMESCOPE_PATH}, because the \
-                     namespace alone would stop gamescope's Xwayland from opening a display. The \
-                     session runs the distro's stock gamescope instead."
+                    "gamescope: no user-owned {X11_SOCKET_DIR} for the session's mount namespace \
+                     — not redirecting {DISTRO_GAMESCOPE_PATH}, because the namespace alone would \
+                     stop Xwayland opening a display. The session runs the distro's stock \
+                     gamescope instead"
                 );
                 return None;
             }
@@ -537,19 +535,17 @@ pub(super) fn arm_session_bind(wrapper: &std::path::Path) -> Option<SessionBind>
             bin = %gamescope_bin(),
             x11_dir = %dir.display(),
             "gamescope: binding the patched build over {DISTRO_GAMESCOPE_PATH} inside the session \
-             unit — this box's gamescope-session-plus hardcodes that path and reads GAMESCOPE_BIN \
-             nowhere (Nobara), so nothing else reaches it. Nothing outside this unit is affected. A \
-             user-owned {X11_SOCKET_DIR} rides along because the mount namespace that redirect \
-             costs brings a USER namespace with it, in which the real (root-owned) socket directory \
-             reads as `nobody` and gamescope's Xwayland refuses to open a display."
+             unit — this box's gamescope-session-plus hardcodes that path and ignores \
+             GAMESCOPE_BIN (Nobara). Nothing outside the unit is affected. A user-owned \
+             {X11_SOCKET_DIR} rides along, because the bind's user namespace hides the \
+             root-owned one from Xwayland"
         ),
         None => tracing::info!(
             bin = %gamescope_bin(),
             "gamescope: binding the patched build over {DISTRO_GAMESCOPE_PATH} inside the session \
-             unit — this box's gamescope-session-plus hardcodes that path and reads GAMESCOPE_BIN \
-             nowhere (Nobara), so nothing else reaches it. Nothing outside this unit is affected. \
-             {X11_SOCKET_DIR} is already ours, so the unit's user namespace maps it unchanged and \
-             it needs no replacing."
+             unit — this box's gamescope-session-plus hardcodes that path and ignores \
+             GAMESCOPE_BIN (Nobara). Nothing outside the unit is affected. {X11_SOCKET_DIR} is \
+             already ours, so the unit's user namespace maps it unchanged"
         ),
     }
     Some(bind)
@@ -599,7 +595,7 @@ mod tests {
     }
 
     /// The decision matrix, in the order the arms are meant to win. Every `Off` arm here is a box
-    /// that gets no mount namespace — the state every box was in before the redirect existed.
+    /// whose unit gets no mount namespace.
     #[test]
     fn bind_is_armed_only_where_it_is_needed_and_survivable() {
         const OURS: &str = "/usr/bin/punktfunk-gamescope";

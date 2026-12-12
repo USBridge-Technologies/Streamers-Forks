@@ -14,11 +14,12 @@
 # picks per GPU. The CLIENT decodes via VAAPI (AMD/Intel, incl. the Deck) with a software
 # fallback, so it works everywhere. See README.md.
 pkgbase=punktfunk
-# punktfunk-web (the browser console) and punktfunk-scripting (the plugin/script runner) are OPT-IN:
-# both need `bun` (AUR-only as bun-bin on stock Arch/SteamOS), so a default makepkg builds only
-# host+client with no JS tooling — mirroring the RPM spec's `%bcond_with web` / `%bcond_with
+# punktfunk-web (the browser console) and punktfunk-scripting (the plugin/script runner) are OPT-IN
+# BUILDS: both need `bun` (AUR-only as bun-bin on stock Arch/SteamOS), so a default makepkg builds
+# only host+client with no JS tooling — mirroring the RPM spec's `%bcond_with web` / `%bcond_with
 # scripting` (off by default). Set PF_WITH_WEB=1 / PF_WITH_SCRIPTING=1 to also build them (each
-# appends its pkgname + bun to makedepends below).
+# appends its pkgname + bun to makedepends below). Once installed, punktfunk-scripting's unit is
+# enabled for every user (punktfunk-scripting.install); the console's is not.
 # aarch64 (Arch Linux ARM) is CLIENT-ONLY — see the `arch` note below. Dropping the host from
 # `pkgname` (rather than giving package_punktfunk-host a per-package arch) is what keeps makepkg
 # from entering the host's build/package path at all, and mirrors how PF_WITH_WEB extends this
@@ -83,7 +84,9 @@ _repo() { printf '%s' "${PF_SRCDIR:-$srcdir/punktfunk}"; }
 build() {
   cd "$(_repo)"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target"
-  export PUNKTFUNK_BUILD_VERSION="${pkgver}-${pkgrel}"   # stamp --version / mgmt /health (build.rs)
+  # The build's version (build.rs). A canary adds its commit, as deb and rpm do, so the update
+  # check tells this build from a newer one with the same run-number order.
+  export PUNKTFUNK_BUILD_VERSION="${pkgver}-${pkgrel}${PF_COMMIT:+.g${PF_COMMIT}}"
   # The host's zero-copy FFI link-needs libcuda at build time; nvidia-utils provides it on an
   # NVIDIA builder. On a GPU-less builder symlink the CUDA stub into the link path first (same
   # caveat the RPM documents): ln -s "$(find / -name libcuda.so -path '*stubs*'|head -1)" /usr/lib/
@@ -141,7 +144,7 @@ build() {
     if [ -f web/.output/server/index.mjs ]; then
       echo "==> reusing the already-built web console at web/.output"
     else
-      ( cd web && bun install --frozen-lockfile && bun run build )
+      ( cd web && bun install --frozen-lockfile --ignore-scripts && bun run build )
     fi
     grep -q 'Bun\.serve' web/.output/server/index.mjs \
       || { echo "ERROR: web build is not a bun bundle — need the 'bun' preset + custom entry" >&2; exit 1; }
@@ -189,9 +192,12 @@ package_punktfunk-host() {
               'biri-git: niri host (virtual outputs)'
               'umbriel-git: Umbriel host (virtual outputs)'
               'xdg-desktop-portal-kde: portal for the headless KDE session helper'
-              'xdg-desktop-portal-wlr: portal for the headless Sway session helper'
+              'xdg-desktop-portal-wlr: screen capture portal for a Sway desktop'
               'punktfunk-web: browser management console (device pairing + status)'
               'punktfunk-scripting: plugin/script runner for host automation (bun)')
+  # An installed console must come from this release line: `ctl console-url` opens nothing for
+  # a console that can't answer its check. Version only, so a build's pkgrel never trips it.
+  conflicts=("punktfunk-web<${pkgver}")
   install=punktfunk-host.install
   # User-editable config: the headless game-mode drop-in (see below) — don't clobber local edits.
   backup=('etc/gamescope-session-plus/sessions.d/steam')
@@ -304,7 +310,6 @@ package_punktfunk-host() {
   done
   # headless session helpers + env templates + OpenAPI doc
   install -Dm0755 "$R/scripts/headless/run-headless-kde.sh"  "$pkgdir/usr/share/punktfunk/headless/run-headless-kde.sh"
-  install -Dm0755 "$R/scripts/headless/run-headless-sway.sh" "$pkgdir/usr/share/punktfunk/headless/run-headless-sway.sh"
   install -Dm0644 "$R/scripts/headless/kde-authorized"       "$pkgdir/usr/share/punktfunk/headless/kde-authorized"
   install -Dm0644 "$R/scripts/headless/punktfunk-sink.conf"  "$pkgdir/usr/share/punktfunk/headless/punktfunk-sink.conf"
   install -Dm0644 "$R/scripts/host.env.example"              "$pkgdir/usr/share/punktfunk/host.env.example"
@@ -505,9 +510,10 @@ package_punktfunk-web() {
 
 package_punktfunk-scripting() {
   pkgdesc="punktfunk plugin/script runner (Effect SDK on bun) — supervises host automation scripts + punktfunk-plugin-* packages"
-  # bubblewrap builds each plugin's sandbox; the runner starts no plugin without it. The runtime is
-  # punktfunk-bun's private bun (it import()s the operator's .ts plugins), pinned to this build.
-  depends=('bubblewrap' "punktfunk-bun=${pkgver}-${pkgrel}")
+  # bubblewrap builds each plugin's sandbox; the runner starts no plugin without it. A network
+  # plugin's namespace comes from util-linux's unshare, and passt's pasta connects it. The runtime
+  # is punktfunk-bun's private bun (it import()s the operator's .ts plugins), pinned to this build.
+  depends=('bubblewrap' 'passt' 'util-linux' "punktfunk-bun=${pkgver}-${pkgrel}")
   install=punktfunk-scripting.install
   backup=('etc/apparmor.d/punktfunk-scripting')
   local R; R="$(_repo)"
@@ -518,8 +524,8 @@ package_punktfunk-scripting() {
   printf '%s\n' '#!/bin/sh' 'exec /usr/lib/punktfunk-bun/bun /usr/share/punktfunk-scripting/runner-cli.js "$@"' \
     > "$pkgdir/usr/bin/punktfunk-scripting"
   chmod 0755 "$pkgdir/usr/bin/punktfunk-scripting"
-  # systemd USER unit — installed but NOT auto-enabled (opt-in). Enable once you have automation:
-  #   systemctl --user enable --now punktfunk-scripting
+  # systemd USER unit. The .install scriptlet enables it for every user on a first install;
+  # opt out with `systemctl --user mask punktfunk-scripting`.
   install -Dm0644 "$R/scripts/punktfunk-scripting.service" "$pkgdir/usr/lib/systemd/user/punktfunk-scripting.service"
   install -Dm0644 "$R/scripts/punktfunk-scripting-seat@.service" \
     "$pkgdir/usr/lib/systemd/user/punktfunk-scripting-seat@.service"
@@ -528,6 +534,12 @@ package_punktfunk-scripting() {
   install -Dm0644 "$R/packaging/linux/apparmor/punktfunk-scripting" "$pkgdir/etc/apparmor.d/punktfunk-scripting"
   install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor.generator" \
     "$pkgdir/usr/lib/systemd/user-generators/punktfunk-scripting-apparmor"
+  # The generator starts each runner through one of these. A profile attaches by path, so each
+  # profile has a file of its own.
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined"
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined-seat"
   install -Dm0644 "$R/LICENSE-MIT"    "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-MIT"
   install -Dm0644 "$R/LICENSE-APACHE" "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-APACHE"
 }

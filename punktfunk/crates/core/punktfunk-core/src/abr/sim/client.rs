@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 const KEYFRAME_ASK_MS: u64 = 100;
 /// Android's no-output backstop: a starved decoder asks for a re-anchor this often.
 const STARVED_ASK_MS: u64 = 500;
-/// Header plus shard, the plaintext the reassembler counts per probe packet —
-/// not the sealed datagram. The field's `delivered_kbps` is in these bytes.
+/// The 40-byte v1 header plus a shard, not the sealed datagram. The reassembler counts the
+/// 30-byte v2 header (`V2_HEADER_LEN`) plus the shard per probe packet, the unit of the
+/// field's `delivered_kbps`, so this reads 10 bytes a packet high.
 const PROBE_PACKET_BYTES: u64 = 40 + 1408;
 /// The probe's own id in the link queue. Filler never reaches the decoder and
 /// never counts toward `actual_kbps` (`wire_bytes` nets it out).
@@ -30,7 +31,8 @@ pub(super) const PROBE_FRAME: u32 = u32::MAX;
 /// Stall the client reports with a host pipeline rebuild. ABR only logs it;
 /// what the rebuild costs is the discarded window and the lost reference.
 const REBUILD_GAP_MS: u32 = 400;
-/// The acked chain stays engaged this long after the last loss (D5).
+/// The acked chain stays engaged this long after the last loss, as the host's
+/// `LOSS_MODE_HOLD` does.
 const ACK_HOLD_MS: u64 = 10_000;
 /// Frames back an acked reference can reach: Vulkan Video's DPB. Past it the
 /// encoder falls back to the plain chain.
@@ -39,7 +41,7 @@ const ACK_REACH_FRAMES: u64 = 8;
 /// What the client does with a frame its parity could not close.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Repair {
-    /// Today: the frame is lost and the client asks until a recovery frame lands.
+    /// The default: the frame is lost and the client asks until a recovery frame lands.
     #[default]
     Rfi,
     /// A frame at most [`NACK_SHORT`] short, on a round trip inside one
@@ -120,6 +122,14 @@ pub(super) struct ClientCfg {
     /// `(ms, µs)`: for this long after the first decoded frame, every frame takes this
     /// long, as a hardware decoder warming up does. `(0, 0)` = none.
     pub decode_warmup: (u64, u32),
+    /// The decoder returns a picture when the next one is fed and holds no queue: its
+    /// latency is that wait plus the decode time, at any rate it keeps up with.
+    pub decode_holds: bool,
+    /// The decoder works several pictures at once: its latency is the decode time at any
+    /// rate, and it holds no queue.
+    pub decode_stages: bool,
+    /// The decoder declares room for half again the stream's pixel rate.
+    pub decoder_spare: bool,
 }
 
 impl Default for ClientCfg {
@@ -151,6 +161,9 @@ impl Default for ClientCfg {
             decode_swing_us: 0,
             decode_swing_ms: 0,
             decode_warmup: (0, 0),
+            decode_holds: false,
+            decode_stages: false,
+            decoder_spare: false,
         }
     }
 }
@@ -234,8 +247,8 @@ pub(super) struct Client {
     rng: Rng,
     /// The scenario's zero, so a millisecond can become an `Instant`. Not the
     /// instant this session joined: a session that joins at 60 s still reads
-    /// the run's clock, and dating its probe results from its own start put
-    /// every report window a minute into the future.
+    /// the run's clock, and dating its probe results from its own start would
+    /// put every report window a minute into the future.
     base: Instant,
     pub(super) abr: Driver,
     flight: VecDeque<InFlight>,
@@ -261,6 +274,8 @@ pub(super) struct Client {
     decode_swing_until_ms: u64,
     /// When the first frame was decoded.
     first_decode_ms: Option<u64>,
+    /// The picture a holding decoder has not returned yet: when it was fed, and its time.
+    held: Option<(u64, u32)>,
     /// Keyframe throttle: asking until an IDR lands.
     awaiting_idr: bool,
     kf_next_ms: u64,
@@ -356,6 +371,7 @@ impl Client {
             decode_swing: 0,
             decode_swing_until_ms: 0,
             first_decode_ms: None,
+            held: None,
             awaiting_idr: false,
             kf_next_ms: 0,
             starved_next_ms: 0,
@@ -490,6 +506,7 @@ impl Client {
                 encode_us: f.encode_us,
                 pace_us: f.pace_us,
             }),
+            ready_us: None,
         };
         self.close_frame(f, draw, now_ms, rtt_ms);
         self.abr.on_host_timing(&timing);
@@ -630,9 +647,20 @@ impl Client {
         // A starved or rebuilding decoder takes the frame and shows nothing: no time, no queue.
         if !self.starved(now_ms) && !self.in_rebuild(now_ms) {
             let decode_us = self.decode_us(now_ms);
-            self.abr.on_decode_latency(u64::from(decode_us), 1);
-            self.decode_free_at_ms =
-                self.decode_free_at_ms.max(now_ms) + u64::from(decode_us).div_ceil(1_000);
+            self.abr.on_decoder_spare(self.cfg.decoder_spare);
+            if self.cfg.decode_holds {
+                // This AU pushes the picture before it out.
+                if let Some((fed_ms, us)) = self.held.replace((now_ms, decode_us)) {
+                    let wait_us = (now_ms - fed_ms) * 1_000;
+                    self.abr.on_decode_latency(wait_us + u64::from(us), 1);
+                }
+            } else {
+                self.abr.on_decode_latency(u64::from(decode_us), 1);
+                if !self.cfg.decode_stages {
+                    self.decode_free_at_ms =
+                        self.decode_free_at_ms.max(now_ms) + u64::from(decode_us).div_ceil(1_000);
+                }
+            }
         }
         self.note_latency(owd_ms, now_ms);
     }
@@ -668,7 +696,9 @@ impl Client {
         };
         for ev in [RecoveryEvent::NeedKeyframe, tick] {
             match self.recovery.step(ev, now).ask {
-                RecoveryAsk::Keyframe => self.abr.on_keyframe_asks(1),
+                RecoveryAsk::Keyframe | RecoveryAsk::AnchorFailed(_) => {
+                    self.abr.on_keyframe_asks(1)
+                }
                 RecoveryAsk::StarvedKeyframe => self.abr.on_starved_keyframe_asks(1),
                 RecoveryAsk::Rfi(..) | RecoveryAsk::None => continue,
             }
@@ -903,7 +933,7 @@ impl Client {
                 // As the pump does: a burst nobody answered is let go, or the
                 // report tick stays suppressed for the rest of the session.
                 crate::abr::Action::AbandonProbe => self.probing = false,
-                // The simulated host has no pacer: the run only records what it was told.
+                // The simulated host's pacer reads neither: the run only records them.
                 crate::abr::Action::LinkRate(kbps) => self.links.push((now_ms, kbps)),
                 crate::abr::Action::Shape(s) => self.shapes.push((now_ms, s)),
             }

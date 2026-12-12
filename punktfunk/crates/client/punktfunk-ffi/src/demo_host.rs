@@ -53,14 +53,14 @@ pub struct DemoSession {
     /// [`quic::CODEC_H264`] or [`quic::CODEC_HEVC`].
     pub codec: u8,
     pub bitrate_kbps: u32,
-    /// The library id the client asked to launch ([`Hello::launch`]).
+    /// The library id the client asked to launch ([`quic::Hello::launch`]).
     pub launch: Option<String>,
 }
 
 /// Annex-B access units and their keyframe bit, embedder → send thread.
 type VideoQueue = mpsc::SyncSender<(Vec<u8>, bool)>;
 
-/// The control stream's halves, `punktfunk/2`'s behind the translation edges.
+/// The control stream's halves.
 type CtlSend = quinn::SendStream;
 type CtlRecv = v2io::FrameReader<quinn::RecvStream>;
 
@@ -98,12 +98,16 @@ impl DemoHost {
         let cert = rcgen::generate_simple_self_signed(vec!["punktfunk".into()])
             .map_err(|_| PunktfunkError::Crypto)?;
         let fingerprint = punktfunk_core::tls::cert_fingerprint(cert.cert.der());
+        let certs = endpoint::host_certs_minting_mldsa87(
+            &cert.cert.pem(),
+            &cert.signing_key.serialize_pem(),
+        )
+        .map_err(|_| PunktfunkError::Crypto)?;
         let (endpoint, media_socket) = {
             let _rt = rt.enter();
             endpoint::server_shared(
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                &cert.cert.pem(),
-                &cert.signing_key.serialize_pem(),
+                certs,
                 endpoint::DEFAULT_IDLE_TIMEOUT,
                 &[registry::ALPN],
             )
@@ -192,6 +196,7 @@ fn demo_mode(asked: Mode) -> Mode {
             0 => MAX_REFRESH_HZ,
             hz => hz.min(MAX_REFRESH_HZ),
         },
+        refresh_mhz: 0,
     }
 }
 
@@ -300,6 +305,7 @@ async fn serve(
     };
     let config = welcome.session_config(Role::Host);
     let server = ServerHello {
+        rollover: None,
         welcome,
         session_id,
         clock_origin_ns: clock.origin_ns(),
@@ -550,12 +556,14 @@ mod tests {
             width: 3840,
             height: 2160,
             refresh_hz: 120,
+            refresh_mhz: 0,
         });
         assert_eq!((m.width, m.height, m.refresh_hz), (1920, 1080, 60));
         let m = demo_mode(Mode {
             width: 2732,
             height: 2048,
             refresh_hz: 0,
+            refresh_mhz: 0,
         });
         assert!(m.width <= MAX_WIDTH && m.height <= MAX_HEIGHT);
         assert_eq!((m.width % 2, m.height % 2, m.refresh_hz), (0, 0, 60));
@@ -563,6 +571,7 @@ mod tests {
             width: 1280,
             height: 720,
             refresh_hz: 30,
+            refresh_mhz: 0,
         });
         assert_eq!((m.width, m.height, m.refresh_hz), (1280, 720, 30));
     }
@@ -594,6 +603,7 @@ mod tests {
             width: 1280,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let client =
             punktfunk_core::client::NativeClient::connect(punktfunk_core::client::ConnectParams {

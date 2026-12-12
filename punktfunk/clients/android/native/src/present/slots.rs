@@ -1,15 +1,16 @@
 //! The ASurfaceControl slot scheduler: each frame its own vsync slot on a grid phased on the
 //! compositor's cycle.
 //!
-//! SurfaceFlinger defers a transaction only while `desiredPresentTime >= expectedPresentTime`, so
-//! two frames applied in one period with targets before the next vsync latch together and only
-//! the newer shows. Every frame therefore gets its own slot ([`pace_slot`]) and targets
-//! `present − period/2`: ready for that slot, not the one before, half a period of tolerance each
-//! way. Under `latency` a frame takes the slot after the last one while it can still make it, or
-//! is early for it by less than the hold band, which widens while the fences show the source
-//! outrunning the panel; earlier than that it shares the last slot and SurfaceFlinger keeps the
-//! newer. Under `smooth` the buffer bounds the hold. Until a present fence phases the
-//! [`SlotClock`], with pacing off, or on a down-rated panel, every target is as soon as possible.
+//! SurfaceFlinger holds a transaction for its target time only while `desiredPresentTime >=
+//! expectedPresentTime`, so two frames applied in one period with targets before the next vsync
+//! latch together and only the newer shows. Every frame therefore gets its own slot
+//! ([`pace_slot`]) and targets `present − period/2`: ready for that slot, not the one before, half
+//! a period of tolerance each way. Under `latency` a frame takes the slot after the last one while
+//! it can still make it, or is early for it by less than the hold band, which widens while the
+//! fences show the source outrunning the panel; earlier than that it shares the last slot and
+//! SurfaceFlinger keeps the newer. Under `smooth` the buffer bounds the hold. Until a present
+//! fence phases the [`SlotClock`], with pacing off, or on a down-rated panel, every target is as
+//! soon as possible.
 
 use punktfunk_core::phase::{pace_slot, SlotClock};
 
@@ -222,6 +223,9 @@ impl Slots {
         if slot > reachable {
             c.held += 1;
         }
+        if slot > self.clock.slot_after(now_ns + ahead) {
+            c.chained += 1;
+        }
         self.last_slot = Some(slot);
         let p = self.clock.period_ns();
         (
@@ -424,7 +428,7 @@ mod tests {
     fn phased_at(source_hz: u32, priority: PresentPriority, hold: bool) -> (Slots, Counters) {
         let mut s = Slots::new(
             120,
-            frame_interval_ns(source_hz),
+            frame_interval_ns(source_hz * 1000),
             priority,
             true,
             hold,
@@ -511,12 +515,12 @@ mod tests {
         assert_eq!(aim(&mut s, &mut c, T0 + P / 10), 1);
         assert_eq!(aim(&mut s, &mut c, T0 + P / 4), 2, "the first hold");
         assert_eq!(aim(&mut s, &mut c, T0 + P + P / 4), 3, "and it chains");
-        assert_eq!(c.held, 2);
+        assert_eq!((c.held, c.chained), (2, 2));
         let (mut s, mut c) = phased(PresentPriority::Latency, false);
         assert_eq!(aim(&mut s, &mut c, T0 + P / 10), 1);
         assert_eq!(aim(&mut s, &mut c, T0 + P / 4), 1);
         assert_eq!(aim(&mut s, &mut c, T0 + P + P / 4), 2);
-        assert_eq!(c.held, 0);
+        assert_eq!((c.held, c.chained), (0, 0));
     }
 
     #[test]
@@ -708,7 +712,7 @@ mod tests {
     fn glassed(source_hz: u32, spacing: i64, presents: i64) -> Slots {
         let mut s = Slots::new(
             60,
-            frame_interval_ns(source_hz),
+            frame_interval_ns(source_hz * 1000),
             PresentPriority::Latency,
             true,
             false,
@@ -739,7 +743,7 @@ mod tests {
         );
         // A panel at the source's rate, one slower by a crystal's drift, a source the panel
         // never keeps up with, and one slower than the panel keep the plain band.
-        let exact = frame_interval_ns(60);
+        let exact = frame_interval_ns(60_000);
         for (hz, spacing) in [(60, exact), (60, exact + 500), (120, P5994), (50, P5994)] {
             assert_eq!(glassed(hz, spacing, 2000).hold_band_ns(), HOLD_BAND_NS);
         }
@@ -771,7 +775,7 @@ mod tests {
     /// it is due, one in 25 up to 10 ms later than that. Returns (slots shared, slots skipped).
     fn outrun(band: Option<i64>) -> (u32, u32) {
         const P5994: i64 = 16_683_333;
-        let interval = frame_interval_ns(60);
+        let interval = frame_interval_ns(60_000);
         let mut s = Slots::new(60, interval, PresentPriority::Latency, true, false, band);
         let mut c = Counters::default();
         // Settle the fence reading, then let the presents run on from slot `n`.

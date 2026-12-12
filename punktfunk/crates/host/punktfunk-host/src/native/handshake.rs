@@ -12,6 +12,7 @@ use super::*;
 use crate::native::bitrate::{
     audio_reserved_kbps, resolve_bitrate_kbps_for, session_pyrowave_bpp, EncDerive,
 };
+use crate::native::geometry::{Intent, Tenure};
 use crate::vdisplay::policy::{DisplayTarget, Topology};
 use punktfunk_core::abr::budget::FEC_ADAPTIVE_START;
 use punktfunk_core::quic::v2::hello::{Role, RoleEcho, RoleReason, ScreenEcho, ScreenWish};
@@ -42,7 +43,7 @@ pub(super) fn audio_budget(
             WARNED.call_once(|| {
                 tracing::warn!(
                     value = %s,
-                    "audio.quality (PUNKTFUNK_AUDIO_QUALITY) is not one of low/standard/high — \
+                    "audio_quality (PUNKTFUNK_AUDIO_QUALITY) is not one of low/standard/high — \
                      using the default"
                 );
             });
@@ -152,7 +153,8 @@ impl AudioPlane {
 /// Audio is outside ABR, so this is not "video adapts around 25 %". Separate from
 /// [`plan_audio_budget`](punktfunk_core::audio::plan_audio_budget)'s 5 % Opus ladder: hi-res
 /// is opt-in, never a new rung. Stereo 48/16 (1 536 kbps) needs ≥ 6.1 Mbps of video;
-/// 176.4/24 7.1 needs ≥ 33.9. AC-3 5.1 (448 kbps) needs ≥ 1.8; E-AC-3 7.1 (1 024) ≥ 4.1.
+/// 176.4/24 7.1 (33.9 Mbps) needs ≥ 135.5. AC-3 5.1 (448 kbps) needs ≥ 1.8; E-AC-3 7.1
+/// (1 024) ≥ 4.1.
 const HIRES_MAX_VIDEO_SHARE_PCT: u32 = 25;
 
 /// Blocks in one E-AC-3 access unit: 16 ms. AC-3 is always 6.
@@ -243,9 +245,11 @@ pub(super) fn resolve_bitstream_plane(
 /// choice this pass does not make.
 ///
 /// Capture is asked whether it can actually deliver the rate: both backends accept a rate they
-/// resample without error. Channel count is decided only by [`pcm::frame_us_for`] — there is
-/// no stereo-only rule. `max_datagram` is `None` when the peer has no datagrams, in which case
-/// there is no audio plane.
+/// resample without error. Channel count is decided only by the frame ladder: a frame that
+/// fits one datagram ([`pcm::frame_us_for`]), else, for a client that joins parts
+/// (`client_parts`), one that fits the send buffer in parts ([`pcm::parted_frame_us_for`]).
+/// `max_datagram` is `None` when the peer has no datagrams, in which case there is no audio
+/// plane.
 ///
 /// Pure: operator policy and the capture probe are arguments, not process state.
 #[allow(clippy::too_many_arguments)] // one parameter per gate; a struct would only rename them
@@ -258,6 +262,7 @@ pub(super) fn resolve_audio_plane(
     capture_rate: crate::audio::CaptureRate,
     video_kbps: u32,
     max_datagram: Option<usize>,
+    client_parts: bool,
 ) -> AudioPlane {
     use punktfunk_core::audio::pcm;
     // Not logged: every ordinary client skips this feature; the line would be noise.
@@ -266,11 +271,9 @@ pub(super) fn resolve_audio_plane(
     }
     if !operator_allows {
         tracing::info!(
-            // Reaching here means PUNKTFUNK_AUDIO_HIRES=0. Name the variable so the operator finds it.
-            "hi-res audio requested by the client but it is disabled on this host by \
-             PUNKTFUNK_AUDIO_HIRES=0 — the session uses Opus 48 kHz (remove that line, or set it \
-             to 1, to allow the lossless plane; it costs 1.4–8.5 Mbps in stereo and up to 33.9 in \
-             7.1, off the top of the link and outside the ABR loop)"
+            // The `audio_hires` row is off, from the console or PUNKTFUNK_AUDIO_HIRES=0.
+            "hi-res audio requested but Lossless audio is off on this host \
+             (PUNKTFUNK_AUDIO_HIRES) — the session uses Opus 48 kHz"
         );
         return AudioPlane::opus();
     }
@@ -290,13 +293,10 @@ pub(super) fn resolve_audio_plane(
             requested_rate_hz,
             requested_bits,
             ?capture_rate,
-            "hi-res audio was requested but this host's capture path cannot honestly deliver \
-             that rate — the session uses Opus 48 kHz. On Windows the endpoint's own engine rate \
-             is authoritative (autoconvert would silently hand us an upsampled copy), so set the \
-             rate in that device's Windows properties; on Linux the default stream-sink mode \
-             delivers any supported rate, while PUNKTFUNK_STREAM_SINK=0 can only offer the rate \
-             the monitored sink itself runs at — and declines outright when that sink is idle or \
-             cannot be read"
+            "hi-res audio was requested but this host's capture path can't deliver that rate — \
+             the session uses Opus 48 kHz. On Windows, set the rate in the device's sound \
+             properties; on Linux, capture of the host's own output (Where audio plays, or \
+             PUNKTFUNK_STREAM_SINK=0) offers only that sink's running rate"
         );
         return AudioPlane::opus();
     }
@@ -323,21 +323,23 @@ pub(super) fn resolve_audio_plane(
         );
         return AudioPlane::opus();
     };
-    // Channel count is only a multiplier for `frame_us_for`; `None` is the decline.
-    // 44.1 kHz fits the same rung or a longer one than 48 kHz (fewer samples per ms).
-    // Packet rate is not policed here — the affordability gate above is in bits.
-    let Some(frame_us) =
-        pcm::frame_us_for(requested_rate_hz, requested_bits, channels, max_datagram)
-    else {
+    // Channel count is only a multiplier for the ladder; `None` is the decline. One datagram
+    // first: a part lost costs its whole frame. Packet rate is not policed here — the
+    // affordability gate above is in bits.
+    let (rate, bits) = (requested_rate_hz, requested_bits);
+    let single = pcm::frame_us_for(rate, bits, channels, max_datagram);
+    let parted = || pcm::parted_frame_us_for(rate, bits, channels, max_datagram);
+    let Some(frame_us) = single.or_else(|| parted().filter(|_| client_parts)) else {
         tracing::info!(
             requested_rate_hz,
             requested_bits,
             channels,
             max_datagram,
-            "no hi-res frame duration fits this connection's datagram size — the session uses \
-             Opus 48 kHz. This plane is never fragmented, so a frame that would not fit one \
-             datagram is not sent at all; surround and the rates above 96 kHz are what reach \
-             this, and a jumbo path (PUNKTFUNK_WIRE_MTU) is what would carry them"
+            client_parts,
+            "no hi-res frame fits this connection — the session uses Opus 48 kHz. One datagram \
+             cannot hold the shortest frame of this format, and either the client does not join \
+             parts (an older one) or the parts together exceed the datagram send buffer \
+             (176.4 kHz 7.1)"
         );
         return AudioPlane::opus();
     };
@@ -345,12 +347,18 @@ pub(super) fn resolve_audio_plane(
         rate_hz = requested_rate_hz,
         bits = requested_bits,
         frame_us,
+        // 1 is the `0xD3` datagram; more is a frame sent as `0xD5` parts.
+        parts = match single {
+            Some(_) => 1,
+            None => pcm::frame_parts(rate, bits, channels, frame_us, max_datagram)
+                .map_or(0, |(parts, _)| parts),
+        },
         cost_kbps,
         video_kbps,
         max_datagram,
         // `Declared` vs `Engine(96000)` are different grounds for the same yes.
         ?capture_rate,
-        "hi-res audio resolved — the session runs the lossless 0xD3 PCM plane"
+        "hi-res audio resolved — the session runs the lossless PCM plane"
     );
     AudioPlane {
         codec: punktfunk_core::quic::AUDIO_CODEC_PCM,
@@ -383,24 +391,62 @@ pub(super) fn cursor_forward(
         // Same CUDA prediction `SessionPlan` makes; it picks the backend.
         let cuda_planned = !encoder.zero_copy_is_vaapi() && crate::zerocopy::enabled();
         let _ = worker;
-        compositor.is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope)
+        compositor.is_some_and(|c| c.pointer().carries_metadata())
             && encoder.cursor_blend_capable(codec, cuda_planned, bit_depth == 10, hdr)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
         // Windows: the v5 IddCx hardware-cursor channel. Without it DWM paints the pointer
         // into the IDD frame and a second copy doubles it. The encoder is not consulted: the
-        // IDD capturer composites on the capture-mouse flip; no Windows encode backend blends.
+        // driver blends the pointer on the capture-mouse flip; no Windows encode backend blends.
         // A capture worker's picture carries the pointer already.
         let _ = (compositor, codec, bit_depth, hdr, encoder);
         !worker && crate::windows::idd::hw_cursor_capable()
     }
+    #[cfg(target_os = "macos")]
+    {
+        // Every session's stream is its own, a mirror's and a joiner's too, and paints the
+        // pointer on the capture-mouse flip; no encoder blends. Its image must be readable now,
+        // or the frames carry the pointer under the client's.
+        let _ = (compositor, codec, bit_depth, hdr, worker, encoder);
+        pf_capture::pointer_image_readable()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (compositor, codec, bit_depth, hdr, worker, encoder);
+        false
+    }
 }
 
-/// Whether the session's compositor reads the uinput tablet pen batches land on. gamescope
-/// reads none, so its clients send the pen as touch.
+/// Whether the session's compositor reads the uinput tablet pen batches land on: its row says.
+/// One that reads none (gamescope) has its clients send the pen as touch. No compositor yet
+/// counts as one that reads it.
 fn pen_reaches(compositor: Option<crate::vdisplay::Compositor>) -> bool {
-    compositor != Some(crate::vdisplay::Compositor::Gamescope)
+    compositor.is_none_or(|c| c.pen_reaches())
+}
+
+/// [`pen_reaches`], and the compositor has said it reads uinput devices: `negotiate_compositor`
+/// asked it. A headless one reads none, and a device made for it would swallow its input.
+fn uinput_reaches(compositor: Option<crate::vdisplay::Compositor>) -> bool {
+    pen_reaches(compositor) && crate::inject::uinput_reach_known()
+}
+
+/// The touchpad features a session on `compositor` gets: the pad where the injector has one
+/// and the pen reaches ([`pen_reaches`]: gamescope gets neither), taps only beside it.
+fn touchpad_offer(
+    compositor: Option<crate::vdisplay::Compositor>,
+    supported: bool,
+    taps: bool,
+) -> punktfunk_core::quic::v2::features::FeatureSet {
+    use punktfunk_core::quic::v2::registry::{FEATURE_TOUCHPAD, FEATURE_TOUCHPAD_TAPS};
+    let mut set = punktfunk_core::quic::v2::features::FeatureSet::default();
+    if supported && pen_reaches(compositor) {
+        set = set.with(FEATURE_TOUCHPAD);
+        if taps {
+            set = set.with(FEATURE_TOUCHPAD_TAPS);
+        }
+    }
+    set
 }
 
 /// [`Hello::preferred_codec`] for the negotiation line. `none` is auto; a byte this build
@@ -437,7 +483,8 @@ fn codec_miss_note(miss: punktfunk_core::quic::CodecMiss, preferred: &str, picke
 
 /// What [`negotiate`] settled, for the session runner.
 pub(super) struct Negotiated {
-    pub(super) hello: Hello,
+    /// What the handshake settled, handed on whole to every part of the session.
+    pub(super) terms: Arc<SessionTerms>,
     pub(super) welcome: Welcome,
     /// What the client calls itself; `None` from one that sent no label. Log only: two dialers
     /// from one device are told apart by that line.
@@ -450,22 +497,9 @@ pub(super) struct Negotiated {
     pub(super) client_link: punktfunk_core::quic::LinkFacts,
     /// A diagnostic session.
     pub(super) probe_only: bool,
-    /// PyroWave's bits per pixel for this session: the client's quality, else the host's.
-    pub(super) pyrowave_bpp: f64,
-    /// H.264/HEVC slices per frame ([`crate::session_plan::client_slices`]).
-    pub(super) slices: u32,
     /// This host's end of the path, for every `StreamConfig`.
     pub(super) host_link: punktfunk_core::quic::HostLink,
-    pub(super) compositor: Option<crate::vdisplay::Compositor>,
-    /// Gamescope sub-mode as a value, not process env — a concurrent connect would overwrite env.
-    pub(super) gamescope_route: Option<crate::vdisplay::GamescopeRoute>,
     pub(super) prep: Option<super::stream::PrepHandle>,
-    /// Admitted by `mode_conflict: join`: the owner's display, which this session shares, and
-    /// the size this client shows it at.
-    pub(super) joined: Option<(crate::vdisplay::admission::LiveDisplay, (u32, u32))>,
-    /// The size this client shows its own display at, smaller than `hello.mode` ([`kept_view`]).
-    /// `None` for a joiner and a mirror.
-    pub(super) view: Option<(u32, u32)>,
     /// This connect's row in the admission table, until the planes register it. Dropped with
     /// the handshake when the session never gets that far.
     pub(super) reservation: std::sync::Mutex<Option<crate::vdisplay::admission::Reservation>>,
@@ -473,71 +507,26 @@ pub(super) struct Negotiated {
     pub(super) features: punktfunk_core::quic::v2::features::FeatureSet,
     /// The profile this session plays as; `ServerHello` echoed its id.
     pub(super) resolved: crate::profiles::Resolved,
-    /// The encode resolution the Welcome was negotiated against, kept for the session.
-    pub(super) encoder: Arc<crate::encode::Resolved>,
-    /// The session streams a host monitor: the device's screen as `ServerHello` stated it.
-    pub(super) mirrored: bool,
-    /// The screen this session wants ([`session_screen`]); every open of it re-checks it is free.
-    pub(super) screen: Option<crate::vdisplay::policy::DisplayTarget>,
-    /// The topology its own screen opens under ([`session_screen`]); rebuilds reuse it.
-    pub(super) topology: Option<crate::vdisplay::policy::Topology>,
-    /// The session's display is lit in HDR. The Welcome's colour is the stream's, which is SDR
-    /// while the content on that display is.
-    pub(super) display_hdr: bool,
     /// The client asked for a game, and joining a shared screen dropped it.
     pub(super) launch_dropped: bool,
 }
 
-impl Negotiated {
-    /// The Welcome's mode at the size the encoder means to take it to, as the Welcome priced it.
-    pub(super) fn picture(&self) -> punktfunk_core::Mode {
-        let view = self.view.or(joined_view(&self.joined));
-        crate::session_plan::picture(self.hello.mode, view)
-    }
-}
-
-/// The client's `view` while it is a size `mode` can be scaled to: one a mode could be, no
-/// larger than `mode` on either axis and smaller on one. Anything else encodes the mode.
-pub(super) fn kept_view(
-    view: Option<(u32, u32)>,
-    mode: &punktfunk_core::Mode,
-    codec: crate::encode::Codec,
-) -> Option<(u32, u32)> {
-    let (w, h) = view?;
-    let kept = crate::encode::validate_dimensions(codec, w, h).is_ok()
-        && w <= mode.width
-        && h <= mode.height
-        && (w < mode.width || h < mode.height);
-    if !kept {
-        tracing::debug!(view = ?(w, h), ?mode, "client view not kept — encoding the mode");
-    }
-    kept.then_some((w, h))
-}
-
-/// The size a joiner shows the owner's display at.
-pub(super) fn joined_view(
-    joined: &Option<(crate::vdisplay::admission::LiveDisplay, (u32, u32))>,
-) -> Option<(u32, u32)> {
-    joined.as_ref().map(|(_, view)| *view)
-}
-
-/// What the session's encoder frames for: a joiner's view at its own fit, else the client's
-/// `view` at Fit. `None` encodes the picture as captured.
-pub(super) fn reframe_to(
-    video_fit: u8,
-    joined_view: Option<(u32, u32)>,
-    view: Option<(u32, u32)>,
-) -> Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))> {
-    use punktfunk_core::video_fit::VideoFit;
-    match joined_view {
-        Some(v) => Some((VideoFit::from_wire(video_fit), v)),
-        None => view.map(|v| (VideoFit::Fit, v)),
-    }
-}
-
-/// How long the host holds the connection after a `Redirect` for the client to read it and
-/// leave. A close first could outrun the frame.
+/// How long the host holds the connection after a `Redirect` or a `Rollover` for the client to
+/// read it and leave. A close first could outrun the frame.
 const REDIRECT_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One frame in place of a `ServerHello`, then the client's close. The caller closes after.
+async fn answer_and_linger<M: punktfunk_core::quic::v2::msg::V2Message>(
+    conn: &super::link::SessionLink,
+    send: &mut super::link::CtlSend,
+    answer: &M,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    punktfunk_core::quic::v2::io::send(send, answer).await?;
+    send.flush().await?;
+    let _ = tokio::time::timeout(REDIRECT_LINGER, conn.closed()).await;
+    Ok(())
+}
 
 /// Send the client to another host of this box instead of a `ServerHello`: the frame, then the
 /// client's close, then ours. Placement by profile is the caller.
@@ -546,12 +535,23 @@ pub(crate) async fn redirect(
     send: &mut super::link::CtlSend,
     to: &punktfunk_core::quic::v2::msg::Redirect,
 ) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    punktfunk_core::quic::v2::io::send(send, to).await?;
-    send.flush().await?;
-    let _ = tokio::time::timeout(REDIRECT_LINGER, conn.closed()).await;
+    answer_and_linger(conn, send, to).await?;
     conn.close(punktfunk_core::quic::QUIT_CLOSE_CODE, b"redirected");
     Ok(())
+}
+
+/// Tell the client to dial again with its ML-DSA-87 certificate, pinned to `host_pq`: the
+/// `Rollover` frame, then the client's close. A client that does not know the frame stays, and
+/// the caller's close answers it.
+pub(crate) async fn rollover(
+    conn: &super::link::SessionLink,
+    send: &mut super::link::CtlSend,
+    host_pq: &[u8; 32],
+) {
+    let answer = punktfunk_core::quic::v2::msg::Rollover { pin: *host_pq };
+    if let Err(e) = answer_and_linger(conn, send, &answer).await {
+        tracing::debug!(error = %format!("{e:#}"), "rollover answer not sent");
+    }
 }
 
 /// What the handshake starts from: the admitted connection, its first `ClientHello`, and what
@@ -576,46 +576,89 @@ pub(super) struct Negotiation<'a> {
     pub(super) expires_in_secs: u32,
     pub(super) resolved: crate::profiles::Resolved,
     pub(super) knobs: SessionKnobs,
+    /// The `ServerHello`'s answer to the device's offered pin.
+    pub(super) rollover: Option<[u8; 32]>,
 }
 
-/// What the handshake settled before the Welcome states it.
-struct Terms {
+/// Everything the handshake settled, built once by [`negotiate`] and handed on as an `Arc`: the
+/// Welcome states it, and the Welcome-time prep, the control task and the stream read it here.
+pub(in crate::native) struct SessionTerms {
     /// The client's Hello at the mode it gets: capped, then admitted.
-    hello: Hello,
+    pub(in crate::native) hello: Hello,
     codec_bit: u8,
-    codec: crate::encode::Codec,
-    joined: Option<(crate::vdisplay::admission::LiveDisplay, (u32, u32))>,
-    /// [`Negotiated::view`].
-    view: Option<(u32, u32)>,
-    compositor: Option<crate::vdisplay::Compositor>,
-    gamescope_route: Option<crate::vdisplay::GamescopeRoute>,
-    encoder: Arc<crate::encode::Resolved>,
+    pub(in crate::native) codec: crate::encode::Codec,
+    /// How this session holds its display.
+    pub(in crate::native) tenure: Tenure,
+    /// Admitted by `mode_conflict: join`: the owner's display, which this session shares.
+    pub(in crate::native) joined: Option<crate::vdisplay::admission::LiveDisplay>,
+    /// The mode the session gets, `hello.mode`, with the view it keeps and its framing.
+    pub(in crate::native) intent: Intent,
+    pub(in crate::native) compositor: Option<crate::vdisplay::Compositor>,
+    /// Gamescope sub-mode as a value, not process env — a concurrent connect would overwrite env.
+    pub(in crate::native) gamescope_route: Option<crate::vdisplay::GamescopeRoute>,
+    /// The encode resolution the Welcome was negotiated against, kept for the session.
+    pub(in crate::native) encoder: Arc<crate::encode::Resolved>,
     gamepad: GamepadPref,
     audio_channels: u8,
-    bit_depth: u8,
-    hdr: bool,
-    /// [`Verdict::display_hdr`].
-    display_hdr: bool,
-    chroma: crate::encode::ChromaFormat,
+    /// The stream's depth, HDR verdict and chroma. Its `display_hdr` is the session's display
+    /// lit in HDR; the Welcome's colour is the stream's, which is SDR while the content on that
+    /// display is.
+    pub(in crate::native) verdict: Verdict,
     /// The colours the client asked to get at studio range.
-    studio_asked: crate::session_plan::StudioAsk,
-    pyrowave_bpp: f64,
-    slices: u32,
-    bitrate_kbps: u32,
-    shard_payload: usize,
+    pub(in crate::native) studio_asked: crate::session_plan::StudioAsk,
+    /// PyroWave's bits per pixel for this session: the client's quality, else the host's.
+    pub(in crate::native) pyrowave_bpp: f64,
+    /// `PUNKTFUNK_PYROWAVE_MAX_MBPS`, kbps, over every PyroWave pin of the session.
+    pub(in crate::native) pyrowave_max_kbps: Option<u32>,
+    /// H.264/HEVC slices per frame ([`crate::session_plan::client_slices`]); 1 = single-slice.
+    /// Amlogic decoders (Chromecast with Google TV) are reported to wedge on multi-slice.
+    pub(in crate::native) slices: u32,
+    pub(in crate::native) bitrate_kbps: u32,
+    pub(in crate::native) shard_payload: usize,
     chacha: bool,
     audio_plane: AudioPlane,
+    /// The Welcome grants the cursor channel. Read back off it, so the prepared display and the
+    /// session wiring cannot disagree.
+    pub(in crate::native) cursor_forward: bool,
+    /// The audio reservation out of the wire budget, read off the Welcome.
+    pub(in crate::native) audio_kbps: u32,
     /// What this session streams; `None` for a joiner, whose hello says `Shared`, or a synthetic
     /// source.
     screen: Option<ScreenEcho>,
-    /// `screen` is a monitor this session mirrors.
-    mirrored: bool,
     /// The screen this session wants ([`session_screen`]), which every open re-checks.
-    wanted: Option<crate::vdisplay::policy::DisplayTarget>,
-    /// [`Negotiated::topology`].
-    topology: Option<crate::vdisplay::policy::Topology>,
+    pub(in crate::native) wanted: Option<crate::vdisplay::policy::DisplayTarget>,
+    /// The topology its own screen opens under ([`session_screen`]); rebuilds reuse it.
+    pub(in crate::native) topology: Option<crate::vdisplay::policy::Topology>,
     /// The role the Welcome states ([`role_echo`]).
     role: Option<RoleEcho>,
+    /// The size the picture has on the client's glass, in millimetres. A cap or a game
+    /// override fills the same glass, so it holds at every mode. `None` is unknown.
+    pub(in crate::native) display_mm: Option<(u16, u16)>,
+    /// The size of the whole monitor that picture is on, in millimetres. `None` takes the
+    /// picture for the whole monitor.
+    pub(in crate::native) monitor_mm: Option<(u16, u16)>,
+}
+
+impl SessionTerms {
+    /// The connector of the monitor this session mirrors, if it mirrors one.
+    pub(in crate::native) fn mirrored(&self) -> Option<&str> {
+        mirrored(self.screen.as_ref())
+    }
+
+    /// `Hello::bitrate_kbps == 0`. A mode switch re-resolves PyroWave's pin either way, and an
+    /// Automatic rate is held inside the new bounds. Another codec's explicit rate stays.
+    pub(in crate::native) fn bitrate_auto(&self) -> bool {
+        self.hello.bitrate_kbps == 0
+    }
+
+    /// The client's panel, threaded into the EDID CTA HDR block before `create` so host apps
+    /// tone-map to it. `None` from an older client or an SDR panel: the EDID and 0xCE take
+    /// built-in defaults.
+    pub(in crate::native) fn client_hdr(&self) -> Option<pf_frame::HdrMeta> {
+        self.hello
+            .display_hdr
+            .map(crate::encode::hdr_meta_from_wire)
+    }
 }
 
 /// `ClientHello` → `ServerHello` → `Ready`. Borrows the control streams; the caller keeps them
@@ -633,10 +676,10 @@ pub(super) async fn negotiate(
     let (codec_bit, codec) = pick_codec(&hello, &encoder)?;
     settle_bitrate(&mut hello, codec_bit);
     cap_mode(&n, &mut hello, codec);
-    // Against the mode this client gets, before a join hands it the owner's.
-    let view = kept_view(n.first.view, &hello.mode, codec);
+    // The client's own intent, at the mode it gets before a join hands it the owner's.
+    let asked = Intent::at_hello(hello.mode, n.first.view, &Tenure::of(None, false), codec);
     let asked_launch = hello.launch.is_some();
-    let (joined, reservation) = admit_mode(&n, &mut hello, codec, view).await?;
+    let (joined, reservation) = admit_mode(&n, &mut hello, codec, asked.view()).await?;
     let launch_dropped = asked_launch && hello.launch.is_none();
 
     crate::encode::validate_dimensions(codec, hello.mode.width, hello.mode.height)
@@ -655,9 +698,17 @@ pub(super) async fn negotiate(
         topology,
         role,
     } = session_screen(&n, joined.is_some(), compositor).await?;
-    let mirrored = matches!(screen, Some(ScreenEcho::Monitor(_)));
-    // A joiner's view rides `joined`; a mirrored head keeps its own fit.
-    let view = view.filter(|_| joined.is_none() && !mirrored);
+    let fit = punktfunk_core::video_fit::VideoFit::from_wire(hello.video_fit);
+    let tenure = Tenure::of(
+        joined.as_ref().map(|(_, view)| (fit, *view)),
+        matches!(screen, Some(ScreenEcho::Monitor(_))),
+    );
+    let joined = joined.map(|(display, _)| display);
+    hello.mode = deliverable_rate(
+        hello.mode,
+        runs_exact_rate(compositor, tenure.shares_capture()),
+    );
+    let intent = Intent::at_hello(hello.mode, asked.view(), &tenure, codec);
 
     // Library launch is resolved after Welcome into `SessionContext.launch`. Do not write
     // `PUNKTFUNK_GAMESCOPE_APP`: process env races concurrent sessions and only gamescope's bare spawn reads it.
@@ -680,17 +731,23 @@ pub(super) async fn negotiate(
         compositor,
         gamescope_route.as_ref(),
         &n.knobs,
-        joined.as_ref().map(|(d, _)| d),
-        follows_source(&n.first.features, mirrored),
+        joined.as_ref(),
+        follows_source(&n.first.features, &tenure),
+        mirrored(screen.as_ref()),
     );
-    let (studio_asked, owner_hdr) = (facts.studio_asked, facts.owner_hdr);
+    let studio_asked = facts.studio_asked;
+    // The range a joiner must stream: a shared capture's own, on a display lit either way.
+    let owner_stream = joined.as_ref().map(|d| d.stream_hdr());
+    let verdict = negotiate_video_format(facts.clone(), codec, encoder.clone(), hello.mode).await?;
     let Verdict {
         bit_depth,
         hdr: session_hdr,
         chroma,
-        display_hdr,
-    } = negotiate_video_format(facts.clone(), codec, encoder.clone(), hello.mode).await?;
-    if owner_hdr.is_some_and(|o| crate::vdisplay::admission::joined_hdr(o, session_hdr).is_none()) {
+        ..
+    } = verdict;
+    if owner_stream
+        .is_some_and(|o| crate::vdisplay::admission::joined_hdr(o, session_hdr).is_none())
+    {
         // Out of the table first, as `admit_mode`'s refusal.
         drop(reservation);
         let said = super::Said::new(
@@ -715,11 +772,10 @@ pub(super) async fn negotiate(
     let pyrowave_bpp = session_pyrowave_bpp(n.first.pyrowave_bpp_x100);
     let slices = crate::session_plan::client_slices(hello.video_caps, n.first.slices);
     // Priced at the picture the encoder means to take, as every build of the session prices it.
-    let picture = crate::session_plan::picture(hello.mode, view.or(joined_view(&joined)));
     let bitrate_kbps = resolve_bitrate_kbps_for(
         codec,
         hello.bitrate_kbps,
-        &picture,
+        &intent.picture(),
         chroma,
         bit_depth,
         pyrowave_bpp,
@@ -737,73 +793,70 @@ pub(super) async fn negotiate(
     // AC-3 codes 7.1 as 5.1: Welcome, capture and encoder all take the plane's count.
     let (audio_plane, audio_channels) =
         negotiate_audio_plane(&n, &hello, audio_channels, bitrate_kbps).await?;
-    let t = Terms {
+    let (display_mm, monitor_mm) = (n.first.display_mm, n.first.monitor_mm);
+    let mut terms = SessionTerms {
         hello,
         codec_bit,
         codec,
+        tenure,
         joined,
-        view,
+        intent,
         compositor,
         gamescope_route,
         encoder,
         gamepad,
         audio_channels,
-        bit_depth,
-        hdr: session_hdr,
-        display_hdr,
-        chroma,
+        verdict,
         studio_asked,
         pyrowave_bpp,
+        pyrowave_max_kbps: n.knobs.pyrowave_max_kbps,
         slices,
         bitrate_kbps,
         shard_payload,
         chacha,
         audio_plane,
+        // Both are read off the Welcome below.
+        cursor_forward: false,
+        audio_kbps: 0,
         screen,
-        mirrored,
         wanted,
         topology,
         role,
+        display_mm,
+        monitor_mm,
     };
-    let server_hello = server_hello(&n, &t, welcome(&n, &t));
+    let welcome = welcome(&n, &terms);
+    terms.cursor_forward = welcome.host_caps & punktfunk_core::quic::HOST_CAP_CURSOR != 0;
+    terms.audio_kbps = audio_reserved_kbps(&welcome);
+    let terms = Arc::new(terms);
+    let server_hello = server_hello(&n, &terms, welcome);
     let host_link = crate::telemetry::net_health::host_link(
         n.conn.local_ip(),
         n.conn.v2().map(|v2| &*v2.media_socket),
     );
     punktfunk_core::quic::v2::io::send(send, &server_hello).await?;
     n.bringup.mark("welcome");
-    let prep = prepare_at_welcome(&n, &t, &server_hello.welcome);
+    let prep = prepare_at_welcome(&n, &terms, &server_hello.welcome);
 
     let (ty, body) = recv.read_frame().await?;
     punktfunk_core::quic::v2::msg::decode::<Ready>(ty, &body)
         .map_err(|e| anyhow!("Ready decode: {e:?}"))?;
     n.bringup.mark("start");
-    // `wire_mtu::spawn_watch` is started by `serve_session` once the control-task channels
+    // `wire_mtu::spawn_watch` is started by `wire_session` once the control-task channels
     // exist; it also drives mid-session shard renegotiation (needs the control writer).
     Ok(Negotiated {
-        hello: t.hello,
+        terms,
         welcome: server_hello.welcome,
         client_label: n.first.client_label.clone(),
         preset: n.first.preset.clone().map(Into::into),
         abr_features: n.first.abr_features,
         client_link: n.first.link,
         probe_only: n.first.probe_only,
-        pyrowave_bpp: t.pyrowave_bpp,
-        slices: t.slices,
         host_link,
-        compositor: t.compositor,
-        gamescope_route: t.gamescope_route,
         prep,
-        joined: t.joined,
-        view: t.view,
         reservation: std::sync::Mutex::new(Some(reservation)),
         features: server_hello.features,
         resolved: n.resolved,
-        encoder: t.encoder,
-        mirrored: t.mirrored,
-        screen: t.wanted,
-        topology: t.topology,
-        display_hdr: t.display_hdr,
         launch_dropped,
     })
 }
@@ -993,7 +1046,7 @@ fn wants_chacha(hello: &Hello) -> bool {
 
 /// The Welcome for the settled terms: what the client opens its decoder, audio device and
 /// input from.
-fn welcome(n: &Negotiation<'_>, t: &Terms) -> Welcome {
+fn welcome(n: &Negotiation<'_>, t: &SessionTerms) -> Welcome {
     Welcome {
         mode: t.hello.mode,
         fec: FecConfig {
@@ -1002,10 +1055,9 @@ fn welcome(n: &Negotiation<'_>, t: &Terms) -> Welcome {
             fec_percent: n.knobs.fec_pct.unwrap_or(FEC_ADAPTIVE_START),
             max_data_per_block: 4096,
         },
-        // Largest even payload whose sealed datagram fits an unfragmented UDP packet on a
-        // 1500 MTU for this client's address family (1408 IPv4, 1388 IPv6 — v6 routers do
-        // not fragment). Order: jumbo re-proof, `PUNKTFUNK_WIRE_MTU`, a prior session's
-        // learned path budget, then this family default. See `wire_mtu.rs`.
+        // Order: jumbo re-proof, `PUNKTFUNK_WIRE_MTU`, a prior session's learned path
+        // budget, then the address family's default (`config::mtu1500_shard_payload_for`).
+        // A browser's datagram size clamps it after. See `wire_mtu.rs`.
         shard_payload: t.shard_payload as u16,
         frames: match n.source {
             Punktfunk1Source::Synthetic => n.frames,
@@ -1021,20 +1073,20 @@ fn welcome(n: &Negotiation<'_>, t: &Terms) -> Welcome {
             .unwrap_or(CompositorPref::Auto),
         gamepad: t.gamepad,
         bitrate_kbps: t.bitrate_kbps,
-        bit_depth: t.bit_depth,
+        bit_depth: t.verdict.bit_depth,
         // Mastering metadata (ST.2086 + CLL) rides the 0xCE datagram. The range is the one the
         // session plan encodes at.
         color: punktfunk_core::quic::ColorInfo::for_session(
-            t.hdr,
+            t.verdict.hdr,
             crate::session_plan::full_range_for(
                 &t.encoder,
                 t.studio_asked,
                 t.codec,
-                t.hdr,
-                t.bit_depth,
+                t.verdict.hdr,
+                t.verdict.bit_depth,
             ),
         ),
-        chroma_format: crate::encode::chroma_idc(t.chroma),
+        chroma_format: crate::encode::chroma_idc(t.verdict.chroma),
         audio_channels: t.audio_channels,
         // Negotiated codec; the client must not assume HEVC.
         codec: t.codec_bit,
@@ -1061,10 +1113,21 @@ fn welcome(n: &Negotiation<'_>, t: &Terms) -> Welcome {
     }
 }
 
+/// Whether a session on gamescope can move to a desktop mid-stream. A seat's own host follows
+/// its seat's switches. The box's host moves to the live session on a Gaming/Desktop switch or a
+/// capture loss, unless `PUNKTFUNK_COMPOSITOR` pins the backend.
+fn can_leave_gamescope() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::native::plays_seat_mode() {
+        return true;
+    }
+    pf_host_config::config().compositor.is_none()
+}
+
 /// The `ServerHello` around `welcome`. Settles the session's media suite, which keys the media,
 /// offers the native features this session can run, states its screen and role, and tells a
 /// joiner its screen is shared.
-fn server_hello(n: &Negotiation<'_>, t: &Terms, welcome: Welcome) -> ServerHello {
+fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> ServerHello {
     // A browser's media goes unsealed, inside WebTransport's own encryption.
     let suite = (!n.conn.is_web()).then_some(if t.chacha {
         punktfunk_core::crypto::MediaSuite::ChaCha20Poly1305
@@ -1082,30 +1145,40 @@ fn server_hello(n: &Negotiation<'_>, t: &Terms, welcome: Welcome) -> ServerHello
         .with(punktfunk_core::quic::v2::registry::FEATURE_AUDIO_EPOCH)
         .with(punktfunk_core::quic::v2::registry::FEATURE_SCROLL_AXIS_UNITS)
         .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE_HDR);
-    // Further screens only where this session builds displays of its own on a compositor with
-    // more than one output: not gamescope, not a joiner or a mirror.
+        .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE_HDR)
+        .union(touchpad_offer(
+            t.compositor,
+            crate::inject::touchpad_supported() && uinput_reaches(t.compositor),
+            crate::inject::touchpad_taps(),
+        ));
+    // Further screens only where this session builds displays of its own. gamescope has one
+    // output: there the screen set holds them back until the session moves to a desktop, so a
+    // session that can never leave gamescope is not offered them.
     if matches!(n.source, Punktfunk1Source::Virtual)
         && t.compositor
-            .is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope)
-        && t.joined.is_none()
-        && !t.mirrored
+            .is_some_and(|c| !c.output().is_the_game() || can_leave_gamescope())
+        && t.tenure.offers_screens()
     {
         offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_SCREENS);
     }
-    // The picture the Welcome's rate was priced at.
-    let picture = crate::session_plan::picture(t.hello.mode, t.view.or(joined_view(&t.joined)));
+    // The bit the audio plane resolved on ([`pcm_parts`]): the sender reads it back.
+    if !n.conn.is_web() {
+        offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_PCM_PARTS);
+    }
     ServerHello {
-        picture: crate::session_plan::picture_field(welcome.mode, (picture.width, picture.height)),
+        // The picture the Welcome's rate was priced at.
+        picture: t.intent.picture().wire(welcome.mode),
         welcome,
         session_id: session.session_id,
         clock_origin_ns: session.clock.origin_ns(),
         suite,
         features: n.first.features.intersect(offered),
+        rollover: n.rollover,
         profile: Some(n.resolved.id.clone()),
-        screen: match t.joined {
-            Some(_) => Some(ScreenEcho::Shared),
-            None => t.screen.clone(),
+        screen: if t.tenure.join_live() {
+            Some(ScreenEcho::Shared)
+        } else {
+            t.screen.clone()
         },
         role: t.role,
     }
@@ -1116,51 +1189,27 @@ fn server_hello(n: &Negotiation<'_>, t: &Terms, welcome: Welcome) -> ServerHello
 /// (gamescope nests the command), which must not run if Start never arrives.
 fn prepare_at_welcome(
     n: &Negotiation<'_>,
-    t: &Terms,
+    t: &Arc<SessionTerms>,
     welcome: &Welcome,
 ) -> Option<super::stream::PrepHandle> {
-    let compositor = match (n.source, t.compositor) {
-        (Punktfunk1Source::Virtual, Some(comp)) if cfg!(target_os = "windows") => comp,
-        _ => return None,
-    };
+    if !(matches!(n.source, Punktfunk1Source::Virtual)
+        && t.compositor.is_some()
+        && cfg!(target_os = "windows"))
+    {
+        return None;
+    }
     let prep = super::stream::DisplayPrep {
-        compositor,
-        mode: t.hello.mode,
+        terms: t.clone(),
         client_identity: n.conn.peer_fingerprint(),
-        client_hdr: t.hello.display_hdr.map(crate::encode::hdr_meta_from_wire),
-        // Read back off Welcome so the prepared display and session wiring cannot disagree.
-        cursor_forward: welcome.host_caps & punktfunk_core::quic::HOST_CAP_CURSOR != 0,
-        // The count SessionContext reads; a different one would change the wire mid-flow.
-        slices: t.slices,
-        bitrate_kbps: t.bitrate_kbps,
-        // The build may re-resolve if the source delivers a different size.
-        bitrate_auto: t.hello.bitrate_kbps == 0,
-        bit_depth: t.bit_depth,
-        hdr: t.hdr,
-        studio_asked: t.studio_asked,
         // `bitrate_kbps` is the wire budget; the prep encoder opens at the derived video
         // rate, snapshotted at Welcome's initial FEC percent. The FEC watcher re-derives.
-        enc_of: EncDerive {
-            audio_kbps: audio_reserved_kbps(welcome),
-            shard_payload: welcome.shard_payload,
-            fec_target: welcome.fec.fec_percent,
-            pyrowave_hz: (t.codec == crate::encode::Codec::PyroWave)
-                .then_some(welcome.mode.refresh_hz),
-            // Further screens build after Welcome and take their shares then.
-            share_permille: super::bitrate::SHARE_ALL,
-        },
-        chroma: t.chroma,
-        codec: t.codec,
-        pyrowave_bpp: t.pyrowave_bpp,
-        pyrowave_max_kbps: n.knobs.pyrowave_max_kbps,
-        shard_payload: welcome.shard_payload,
-        encoder: t.encoder.clone(),
-        mirrored: t.mirrored,
-        screen: t.wanted.clone(),
-        topology: t.topology,
-        // As `SessionContext::reframe_to` and `join_live` carry them.
-        reframe_to: reframe_to(t.hello.video_fit, joined_view(&t.joined), t.view),
-        join_live: t.joined.is_some(),
+        // Further screens build after Welcome and take their shares then.
+        enc_of: EncDerive::new(
+            t,
+            t.hello.mode.refresh_hz,
+            welcome.fec.fec_percent,
+            super::bitrate::SHARE_ALL,
+        ),
     };
     super::stream::spawn_display_prep(
         prep,
@@ -1171,10 +1220,21 @@ fn prepare_at_welcome(
     )
 }
 
-/// Waits until every stopped session has left the live set, its display lease dropped with it.
-/// Capped at the 1.5 s grace the host once always slept: a stuck teardown costs no more than that.
+/// The longest a connect waits for the sessions it stopped: a stuck teardown costs it no more.
+const RELEASE_CAP: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Waits until every stopped session has left the live set, its display lease dropped with it,
+/// or [`RELEASE_CAP`] has passed.
 async fn wait_released(stops: &[Arc<std::sync::atomic::AtomicBool>]) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    wait_released_within(stops, RELEASE_CAP).await
+}
+
+/// [`wait_released`] under `cap`.
+async fn wait_released_within(
+    stops: &[Arc<std::sync::atomic::AtomicBool>],
+    cap: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + cap;
     while !crate::vdisplay::admission::all_gone(stops) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -1246,6 +1306,28 @@ fn settle_bitrate(hello: &mut Hello, codec_bit: u8) {
     }
 }
 
+/// Whether a session's own display on `compositor` runs a rate that is not whole hertz. A
+/// shared display runs its owner's rate, which the stream then reports. No display at all
+/// paces as asked.
+pub(crate) fn runs_exact_rate(
+    compositor: Option<crate::vdisplay::Compositor>,
+    shared: bool,
+) -> bool {
+    !shared && compositor.is_none_or(|c| c.runs_fractional_rates())
+}
+
+/// `mode` at a rate this session delivers: its fraction where the display runs one
+/// ([`runs_exact_rate`]), whole hertz elsewhere. A fraction left over from before a cap or a
+/// join moved the whole rate names another rate and goes either way.
+pub(crate) fn deliverable_rate(mode: punktfunk_core::Mode, exact: bool) -> punktfunk_core::Mode {
+    let stated = mode.stating(mode.refresh_mhz);
+    if exact {
+        stated
+    } else {
+        stated.at_millihz(stated.refresh_hz.saturating_mul(1000))
+    }
+}
+
 /// The operator's cap for this device, then the launched game's overrides in the session
 /// profile's view, applied before mode-conflict and before Welcome: the client is told the mode
 /// it actually gets, not a yes to 4K120 and then something else.
@@ -1312,10 +1394,10 @@ fn game_override_terms(
     (mode, caps, o.gamepad_pref().unwrap_or(pad))
 }
 
-/// Mode-conflict before Welcome: stop this client's own earlier sessions, then join, steal or
-/// refuse a live one; a join inside another connect's bring-up waits for it
-/// ([`JOIN_WAIT`](crate::vdisplay::admission::JOIN_WAIT)). `Some` = joined: the owner's display
-/// and the size this client shows it at, its kept `view` or else the mode it asked for.
+/// Mode-conflict before Welcome: stop this client's own earlier sessions, which skip their
+/// drain, then join, steal or refuse a live one; a join inside another connect's bring-up waits
+/// for it ([`JOIN_WAIT`](crate::vdisplay::admission::JOIN_WAIT)). `Some` = joined: the owner's
+/// display and the size this client shows it at, its kept `view` or else the mode it asked for.
 /// Same-client reconnect never conflicts. The reservation is this connect's place in the live
 /// set from here on: a later client conflicts with it, and a steal raises this session's `stop`.
 async fn admit_mode(
@@ -1331,7 +1413,7 @@ async fn admit_mode(
     let peer_fp = n.conn.peer_fingerprint();
 
     // Own prior session (QUIC idle has not fired), and on `punktfunk/2` the exact session a
-    // `resume` names. Stop them and wait for their release, so this reconnect reuses the
+    // `resume` names. Supersede them and wait for their release, so this reconnect reuses the
     // kept display. Runs before we register, so we never stop ourselves.
     let mut own_zombies = preempt_same_identity(peer_fp);
     if let Some(id) = n.first.resume {
@@ -1346,9 +1428,7 @@ async fn admit_mode(
             count = own_zombies.len(),
             "reconnect: preempting this client's own zombie session(s) so the kept display is reused"
         );
-        for z in &own_zombies {
-            z.store(true, Ordering::SeqCst);
-        }
+        crate::vdisplay::admission::supersede(&own_zombies);
         wait_released(&own_zombies).await;
     }
 
@@ -1373,7 +1453,7 @@ async fn admit_mode(
             hello.mode.refresh_hz = m.2;
             // On gamescope the owner's game is the shared screen; this client's own title
             // would land in it.
-            if display.compositor == Some(crate::vdisplay::Compositor::Gamescope)
+            if display.compositor.is_some_and(|c| c.output().is_the_game())
                 && hello.launch.take().is_some()
             {
                 tracing::info!(
@@ -1418,9 +1498,20 @@ async fn admit_mode(
     Ok((joined, reservation))
 }
 
-/// `Welcome::host_caps`: what this host does for this session. `0x80` is the last bit; the next
-/// capability needs a second byte and an ABI bump.
-fn welcome_host_caps(n: &Negotiation<'_>, t: &Terms) -> u8 {
+/// `Welcome::host_caps`: what this host does for this session, with the pen offer logged.
+/// `0x80` is the last bit; the next capability goes in [`welcome_host_caps2`].
+fn welcome_host_caps(n: &Negotiation<'_>, t: &SessionTerms) -> u8 {
+    // `injector` is the `PUNKTFUNK_PEN` row and the platform's `pen_supported` check; a failed
+    // Windows probe logs its own error.
+    let injector = crate::inject::pen_supported();
+    let reaches = uinput_reaches(t.compositor);
+    tracing::info!(
+        offered = injector && reaches,
+        row = pf_host_config::row_bool("PUNKTFUNK_PEN"),
+        injector,
+        compositor_reads = reaches,
+        "welcome pen offer"
+    );
     // Sequence-gated gamepad snapshots; capable clients send those, not per-transition events.
     punktfunk_core::quic::HOST_CAP_GAMEPAD_STATE
         // Clipboard only when operator policy and a platform backend both exist, and never to a
@@ -1431,30 +1522,30 @@ fn welcome_host_caps(n: &Negotiation<'_>, t: &Terms) -> u8 {
             0
         }
         // Text injection only where the backend can type (SendInput UNICODE; wlroots keymap;
-        // KWin keysyms). Clients without the bit keep VK-synthesis for IME.
+        // KWin keysyms; gamescope's input method). Clients without the bit keep VK synthesis.
         | if crate::inject::text_input_supported() {
             punktfunk_core::quic::HOST_CAP_TEXT_INPUT
         } else {
             0
         }
-        // Client turns its local renderer on only when it sees this bit; serve_session
-        // wires forwarding by reading the bit back.
+        // Client turns its local renderer on only when it sees this bit; `negotiate`
+        // reads the bit back into `cursor_forward` for the session's wiring.
         | if cursor_forward(
             t.hello.client_caps,
             t.compositor,
             t.codec,
-            t.bit_depth,
-            t.hdr,
-            t.joined.is_some() || t.mirrored,
+            t.verdict.bit_depth,
+            t.verdict.hdr,
+            t.tenure.shares_capture(),
             &t.encoder,
         ) {
             punktfunk_core::quic::HOST_CAP_CURSOR
         } else {
             0
         }
-        // Pen batches → per-session uinput tablet. Without the bit, clients fold pen into
+        // Pen batches go to the session's tablet. Without the bit, clients fold pen into
         // touch/pointer and `NativeClient::send_pen` refuses.
-        | if crate::inject::pen_supported() && pen_reaches(t.compositor) {
+        | if injector && reaches {
             punktfunk_core::quic::HOST_CAP_PEN
         } else {
             0
@@ -1510,11 +1601,10 @@ fn welcome_host_caps2(source: Punktfunk1Source) -> u8 {
         }
         // Invites the client's `Start` extension block, which is where it names itself.
         | punktfunk_core::quic::HOST_CAP2_EXT
-        // The virtual path binds its data plane two to three seconds before its
-        // pipeline exists, and serves the client's bring-up ramp in that gap. The
-        // rate-following source holds its first frame back for the same span
-        // (`--bringup-ms`) so the rig measures the ramp the way a display session
-        // runs it. The byte-pattern source has no such gap: video leaves at once.
+        // The virtual path binds its data plane before its pipeline exists (bring-up trace:
+        // `plane_bound` to `first_packet`) and serves the client's ramp in that gap. The
+        // rate-following source holds its first frame back (`--bringup-ms`) to match. The
+        // byte-pattern source has no such gap: video leaves at once.
         | match source {
             Punktfunk1Source::Virtual => punktfunk_core::quic::HOST_CAP2_RAMP,
             Punktfunk1Source::SyntheticAbr(shape) if shape.serve_ramp => {
@@ -1583,6 +1673,13 @@ async fn negotiate_compositor(
     // Split the pair: compositor for Welcome/cursor; gamescope route as a value, not process env.
     let gamescope_route = compositor.as_ref().and_then(|(_, r)| r.clone());
     let compositor = compositor.map(|(c, _)| c);
+    // The Welcome's pen and touchpad offers read the answer. A desktop gives it in about
+    // 100 ms; a headless one never does, and the connect does not wait out its two seconds.
+    #[cfg(target_os = "linux")]
+    if compositor.is_some_and(|c| pen_reaches(Some(c))) {
+        let asked = tokio::task::spawn_blocking(crate::inject::uinput_reaches);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), asked).await;
+    }
     Ok((compositor, gamescope_route))
 }
 
@@ -1591,6 +1688,14 @@ async fn negotiate_compositor(
 /// Picture. `None` for any other launch.
 fn game_mode_pref(launch: Option<&str>) -> Option<CompositorPref> {
     (launch == Some(crate::library::GAME_MODE_ID)).then_some(CompositorPref::Gamescope)
+}
+
+/// The connector a `screen` echo names: the monitor the session mirrors.
+fn mirrored(screen: Option<&ScreenEcho>) -> Option<&str> {
+    match screen {
+        Some(ScreenEcho::Monitor(connector)) => Some(connector.as_str()),
+        _ => None,
+    }
 }
 
 /// What the depth, HDR and chroma rule reads about the client, the source and the operator,
@@ -1608,6 +1713,9 @@ pub(super) struct FormatFacts {
     pub(super) owner_hdr: Option<bool>,
     /// A joiner's: the format of the capture it shares, the ceiling of its own.
     pub(super) owner_format: Option<crate::vdisplay::admission::SampleFormat>,
+    /// The monitor the session mirrors, by connector. Its own HDR state bounds the stream's
+    /// where the capture composes HDR from any display (macOS).
+    pub(super) mirrored: Option<String>,
     /// The rule runs again when the source moves: the session reaches another compositor, or
     /// its content turns HDR or SDR. Only for a client that rebuilds its decoder at an epoch,
     /// on a capture the session does not share.
@@ -1628,8 +1736,9 @@ pub(super) struct Verdict {
 }
 
 impl FormatFacts {
-    /// `owner` is the display a joiner was admitted onto. `follows` is the client's promise
-    /// to rebuild its decoder, for a session that mirrors no monitor.
+    /// `owner` is the display a joiner was admitted onto. `follows` is [`follows_source`].
+    /// `mirrored` is the connector of the monitor the session mirrors.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn of(
         hello: &Hello,
         studio_asked: crate::session_plan::StudioAsk,
@@ -1638,6 +1747,7 @@ impl FormatFacts {
         knobs: &SessionKnobs,
         owner: Option<&crate::vdisplay::admission::LiveDisplay>,
         follows: bool,
+        mirrored: Option<&str>,
     ) -> FormatFacts {
         let owner_format = owner.and_then(|d| d.format);
         FormatFacts {
@@ -1648,18 +1758,34 @@ impl FormatFacts {
             studio_asked: asked_under(owner_format, studio_asked),
             owner_hdr: owner.map(|d| d.hdr),
             owner_format,
-            follows: follows && owner.is_none(),
+            mirrored: mirrored.map(str::to_owned),
+            follows,
             content_hdr: None,
         }
     }
 
-    /// gamescope names the HDR state of what it shows; every other source streams what its
-    /// display is lit in. So does a host that shares screens: a shared capture has one format
-    /// for every session on it.
+    /// Whether the monitor this session mirrors can show HDR now. macOS composes PQ from any
+    /// display, so an SDR panel would stream SDR content as HDR. Elsewhere, and for a session's
+    /// own screen, the capture's answer already covers it.
+    fn mirror_has_hdr(&self) -> bool {
+        let Some(connector) = &self.mirrored else {
+            return true;
+        };
+        #[cfg(target_os = "macos")]
+        return crate::vdisplay::display_hdr(connector);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = connector;
+            true
+        }
+    }
+
+    /// A source whose row says it names the HDR state of what it shows (gamescope) is followed;
+    /// every other source streams what its display is lit in. A capture another session shares
+    /// stays in its range: the stream asks before each move
+    /// ([`crate::vdisplay::admission::move_format`]).
     pub(super) fn follows_content(&self) -> bool {
-        self.follows
-            && self.compositor == Some(crate::vdisplay::Compositor::Gamescope)
-            && !crate::vdisplay::policy::prefs().get().any_join()
+        self.follows && self.compositor.is_some_and(|c| c.hdr().follows_content())
     }
 
     /// The facts of a session that moved to `compositor` on `route`. `content_hdr` is what the
@@ -1696,6 +1822,7 @@ impl FormatFacts {
                 hdr,
                 bit_depth,
             ),
+            hdr,
         };
         let joined = crate::vdisplay::admission::joined_format(self.owner_format?, can);
         Some(joined.map(|_| ()))
@@ -1703,9 +1830,10 @@ impl FormatFacts {
 
     /// Bit depth, HDR verdict, and chroma for `codec` at `mode`, each gated by host, client,
     /// codec, source, and `encoder`, the session's resolution. A joiner asks HDR only of an HDR
-    /// display. A source showing SDR content streams SDR and keeps its display lit in HDR.
-    /// `mode` is the one the pipeline opens at: the Hello's at the handshake, the live one
-    /// later. Blocks on its probes.
+    /// display, streams the range of a capture it shares, and lights nothing: its display is
+    /// lit as its owner lit it. A source showing SDR content streams SDR and keeps its display
+    /// lit in HDR. `mode` is the one the pipeline opens at: the Hello's at the handshake, the
+    /// live one later. Blocks on its probes.
     pub(super) fn resolve(
         &self,
         codec: crate::encode::Codec,
@@ -1727,12 +1855,12 @@ impl FormatFacts {
         // capture fold in `hdr_capture_failed(VirtualOutput)`; GameStream's rtsp.rs check has no
         // twin here: that latch is per-source and this gate already used this session's source.
         let capture_supports_hdr =
-            crate::capture::capturer_supports_hdr_for(compositor, gamescope_route, encoder);
+            crate::capture::capturer_supports_hdr_for(compositor, gamescope_route, encoder)
+                && self.mirror_has_hdr();
         // An 8-bit desktop's SDR-10 only widens: a colour pass per frame for no source detail, and
-        // the operator opts in (`sdr10_widen`). Our gamescope composites 10-bit SDR itself, and
-        // Windows 11 24H2 composes the virtual display in SDR wide colour (`sdr10_source`); neither
-        // needs the opt-in. Either way the backend must write the 10 bits. Linux non-PyroWave 4:4:4
-        // SDR is clamped to 8-bit below.
+        // the operator opts in (`sdr10_widen`). Our gamescope composites 10-bit SDR, and Windows 11
+        // 24H2 composes the virtual display in SDR wide colour unless this host saw it refused
+        // (`sdr10_source`), with no opt-in. Linux non-PyroWave 4:4:4 SDR is clamped to 8-bit below.
         let sdr10_widen = self.sdr10_widen;
         // A Windows joiner captures through WGC, which reads an SDR display at 8 bits.
         let sdr10_source = crate::capture::capturer_delivers_sdr10_for(compositor, gamescope_route)
@@ -1742,7 +1870,7 @@ impl FormatFacts {
             && encoder.carries_sdr10(codec);
         // The display can be lit in HDR; the stream is HDR while its content is.
         let lit_hdr = client_wants_hdr && capture_supports_hdr;
-        let source_hdr = lit_hdr && self.content_hdr != Some(false);
+        let source_hdr = stream_hdr(lit_hdr, self.content_hdr, shared);
         let depth_reachable = source_hdr || sdr10_chain_ok;
         // Probe may open a tiny encoder: short-circuited behind the cheap gates.
         let ten_bit_asked = host_wants_10bit && client_supports_10bit && codec.supports_10bit();
@@ -1750,6 +1878,8 @@ impl FormatFacts {
             ten_bit_gates(ten_bit_asked, depth_reachable, lit_hdr, || {
                 encoder.can_encode_10bit(codec)
             });
+        // A request lit otherwise finds no display to join.
+        let display_hdr = self.owner_hdr.unwrap_or(display_hdr);
         let bit_depth: u8 = if gpu_can_10bit { 10 } else { 8 };
         // The colour label and the capturer mandate read this, never `bit_depth >= 10` (10-bit
         // without it is SDR: BT.709 VUI).
@@ -1789,6 +1919,9 @@ impl FormatFacts {
         // `can_encode_444`. HDR does not cost chroma (HEVC Main 4:4:4 10).
         let ingest_chain_supports_444 = codec == crate::encode::Codec::PyroWave
             || crate::capture::capturer_supports_444(encoder.ingests_rgb_444());
+        // macOS capture has no 10-bit full-chroma format, so a 10-bit session there stays 4:2:0.
+        let mac_ten_bit = cfg!(target_os = "macos") && bit_depth == 10;
+        let ingest_chain_supports_444 = ingest_chain_supports_444 && !mac_ten_bit;
         // Probe opens a tiny encoder, short-circuited. A negative latches until
         // restart — a GPU either supports HEVC 4:4:4 or it does not.
         let gpu_supports_444 = if matches!(
@@ -1809,6 +1942,8 @@ impl FormatFacts {
                 crate::encode::Codec::H265 | crate::encode::Codec::PyroWave
             ) {
                 "the negotiated codec only carries 4:2:0 — 4:4:4 needs HEVC or PyroWave"
+            } else if mac_ten_bit {
+                "a 10-bit session on macOS stays 4:2:0 — capture has no 10-bit full-chroma format"
             } else if !ingest_chain_supports_444 {
                 "this host's encoder backend can't ingest full chroma — 4:4:4 needs direct \
                  NVENC (NVIDIA) or the PyroWave codec"
@@ -1875,17 +2010,28 @@ fn asked_under(
 }
 
 /// Whether a session's format may move with its source ([`FormatFacts::follows`]): the client
-/// rebuilds its decoder at an epoch, and the session mirrors no monitor, whose capture it shares.
+/// rebuilds its decoder at an epoch, and the capture is the session's own.
 pub(super) fn follows_source(
     features: &punktfunk_core::quic::v2::features::FeatureSet,
-    mirrored: bool,
+    tenure: &Tenure,
 ) -> bool {
-    features.has(punktfunk_core::quic::v2::registry::FEATURE_FORMAT_EPOCH) && !mirrored
+    features.has(punktfunk_core::quic::v2::registry::FEATURE_FORMAT_EPOCH)
+        && !tenure.shares_capture()
 }
 
 /// HDR the client asks for: `VIDEO_CAP_HDR`, except a joiner of an SDR display (`owner_hdr`).
 fn hdr_asked(video_caps: u8, owner_hdr: Option<bool>) -> bool {
     video_caps & punktfunk_core::quic::VIDEO_CAP_HDR != 0 && owner_hdr != Some(false)
+}
+
+/// Whether the stream off a display that can be lit in HDR (`lit_hdr`) is HDR: not while its
+/// content is SDR, nor for a joiner of a `shared` capture that hands out SDR.
+fn stream_hdr(
+    lit_hdr: bool,
+    content_hdr: Option<bool>,
+    shared: Option<crate::vdisplay::admission::SampleFormat>,
+) -> bool {
+    lit_hdr && content_hdr != Some(false) && shared.is_none_or(|f| f.hdr)
 }
 
 /// The GPU's 10-bit verdict for the stream (`depth_reachable`) and for the lit display
@@ -1948,26 +2094,69 @@ fn codec_carries_sdr10(codec: crate::encode::Codec, real_source: bool) -> bool {
 }
 
 /// Whether Hello carried a format at all. Decode maps an absent one to 48 kHz/16-bit, so
-/// that pair (or a bare zero) is "nothing asked" — the rule `Hello::encode` applies.
+/// that pair (or a bare zero) is "nothing asked".
 fn audio_format_asked(rate_hz: u32, bits: u8) -> bool {
     use punktfunk_core::audio::{pcm, SAMPLE_RATE_HZ};
     (rate_hz != 0 && rate_hz != SAMPLE_RATE_HZ) || (bits != 0 && bits != pcm::BITS_16)
 }
 
+/// Cap on waiting for MTU discovery to reach the datagram a PCM frame needs. A connection
+/// starts at 1 200 bytes and climbs one acked probe per round trip.
+const PCM_MTU_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const PCM_MTU_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// True when a PCM frame fits no rung in `now` bytes but one after the datagram has grown
+/// by `headroom`.
+fn pcm_awaits_mtu(rate_hz: u32, bits: u8, channels: u8, now: usize, headroom: usize) -> bool {
+    use punktfunk_core::audio::pcm;
+    pcm::frame_us_for(rate_hz, bits, channels, now).is_none()
+        && pcm::frame_us_for(rate_hz, bits, channels, now + headroom).is_some()
+}
+
+/// The datagram size the PCM frame is sized from. The frame length is a Welcome promise, so
+/// a format whose shortest frame fits only a climbed MTU waits for the climb, at most
+/// [`PCM_MTU_WAIT`]: 48 kHz/24-bit 7.1 needs 1 165 bytes and a new connection carries 1 161.
+/// A format that fits now, or never will, does not wait. quinn raises the MTU only on an
+/// acked probe, so the size returned is one the path carried.
+async fn pcm_datagram(
+    conn: &super::link::SessionLink,
+    rate_hz: u32,
+    bits: u8,
+    channels: u8,
+) -> Option<usize> {
+    use punktfunk_core::audio::pcm;
+    let mut now = conn.max_datagram_size()?;
+    // The datagram grows byte for byte with the MTU, up to the discovery ceiling.
+    let headroom = punktfunk_core::config::video_datagram_udp_ceiling()
+        .saturating_sub(usize::from(conn.current_mtu()));
+    if !pcm_awaits_mtu(rate_hz, bits, channels, now, headroom) {
+        return Some(now);
+    }
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < PCM_MTU_WAIT && pcm::frame_us_for(rate_hz, bits, channels, now).is_none() {
+        tokio::time::sleep(PCM_MTU_POLL).await;
+        now = conn.max_datagram_size()?;
+    }
+    tracing::debug!(
+        waited_ms = t0.elapsed().as_millis() as u64,
+        max_datagram = now,
+        "audio: waited for MTU discovery to carry the lossless frame"
+    );
+    Some(now)
+}
+
 /// Audio plane for Welcome and the channel count it codes: AC-3 / E-AC-3 passthrough when the
 /// client's sink asked and [`resolve_bitstream_plane`] holds; else Opus, or lossless PCM when
 /// client, operator, and the capture-rate probe all allow it. Each in the coupling the client
-/// asked for when this host knows it. Async for that blocking probe.
+/// asked for when this host knows it. Async for that blocking probe and [`pcm_datagram`].
 async fn negotiate_audio_plane(
     n: &Negotiation<'_>,
     hello: &Hello,
     audio_channels: u8,
     bitrate_kbps: u32,
 ) -> Result<(AudioPlane, u8)> {
-    // `conn.max_datagram_size()` is quinn's current value; MTU discovery has not settled at
-    // Welcome. Frame duration is a Welcome promise with no mid-session restatement, so the
-    // conservative initial MTU is the safe direction: a frame that fits now keeps fitting as
-    // MTU grows; a frame sized for a discovered MTU that then fails would not be sent.
+    // quinn's current value: MTU discovery has not settled at Welcome. Passthrough only needs
+    // datagrams to exist; the PCM plane sizes its frame from [`pcm_datagram`] below.
     let max_datagram = n.conn.max_datagram_size();
     let hires_asked = hello.client_caps & punktfunk_core::quic::CLIENT_CAP_AUDIO_HIRES != 0;
     // A format without `CLIENT_CAP_AUDIO_HIRES` is contradictory (toggle vs resolved rate).
@@ -2016,6 +2205,17 @@ async fn negotiate_audio_plane(
     } else {
         crate::audio::CaptureRate::Unknown
     };
+    let max_datagram = if hires_asked && hires_allowed {
+        pcm_datagram(
+            n.conn,
+            hello.audio_rate_hz,
+            hello.audio_bits,
+            audio_channels,
+        )
+        .await
+    } else {
+        max_datagram
+    };
     let plane = resolve_audio_plane(
         hires_asked,
         hires_allowed,
@@ -2025,14 +2225,115 @@ async fn negotiate_audio_plane(
         capture_rate,
         bitrate_kbps,
         max_datagram,
+        pcm_parts(n),
     );
     Ok((AudioPlane { layout, ..plane }, audio_channels))
 }
 
+/// Whether this session may send a PCM frame as `0xD5` parts: the client joins them, and
+/// the carrier reports its datagram buffer space, which the browser plane does not.
+fn pcm_parts(n: &Negotiation<'_>) -> bool {
+    !n.conn.is_web()
+        && n.first
+            .features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_PCM_PARTS)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use punktfunk_core::audio::pcm;
+
+    /// A stopped session's wait ends when its row leaves the live set, and at the cap when it
+    /// never does. The test sets the cap: a minute where the release has to win, 50 ms where
+    /// nothing leaves.
+    #[tokio::test]
+    async fn a_release_ends_the_wait_and_the_cap_ends_a_stuck_one() {
+        use crate::vdisplay::admission::{all_gone, register};
+        let ms = std::time::Duration::from_millis;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stops = std::slice::from_ref(&stop);
+        // No identity and a mode no session asks for: no other test's admission reads it.
+        let row = || {
+            register(
+                None,
+                (1, 1, 1),
+                stop.clone(),
+                "a test".into(),
+                Default::default(),
+                None,
+            )
+        };
+
+        let leaves = row();
+        let leaving = tokio::spawn(async move {
+            tokio::time::sleep(ms(20)).await;
+            drop(leaves);
+        });
+        let (asked, cap) = (std::time::Instant::now(), ms(60_000));
+        wait_released_within(stops, cap).await;
+        assert!(
+            all_gone(stops) && asked.elapsed() < cap,
+            "the release ends it"
+        );
+        leaving.await.unwrap();
+
+        let stays = row();
+        let (asked, cap) = (std::time::Instant::now(), ms(50));
+        wait_released_within(stops, cap).await;
+        assert!(
+            !all_gone(stops) && asked.elapsed() >= cap,
+            "the cap ends it"
+        );
+        drop(stays);
+    }
+
+    /// A session keeps the fraction it asked for where its own display runs it, and loses one
+    /// that names another rate. A whole-hertz backend, a shared display and a Windows host
+    /// answer whole hertz.
+    #[test]
+    fn a_session_streams_at_a_rate_the_host_delivers() {
+        use crate::vdisplay::Compositor::{Hyprland, Kwin, Mutter, Niri, Umbriel, Wlroots};
+        let asked = punktfunk_core::Mode::exact(1920, 1080, 59_940);
+        let whole = punktfunk_core::Mode::exact(1920, 1080, 60_000);
+        assert_eq!(deliverable_rate(asked, true), asked);
+        assert_eq!(deliverable_rate(asked, false), whole);
+        // A cap moved 120 Hz down to 60: 119.88 is no fraction of that.
+        let mut capped = punktfunk_core::Mode::exact(1920, 1080, 119_880);
+        capped.refresh_hz = 60;
+        assert_eq!(deliverable_rate(capped, true), whole);
+        assert_eq!(deliverable_rate(whole, true), whole);
+
+        for c in [Wlroots, Hyprland, Mutter, Kwin, Niri, Umbriel] {
+            assert!(runs_exact_rate(Some(c), false), "{c:?}");
+            assert!(!runs_exact_rate(Some(c), true), "{c:?} shared");
+        }
+        assert!(runs_exact_rate(None, false));
+    }
+
+    /// A Mac forwards the pointer to a client that asked, a mirror or a joiner too, and only
+    /// while the system hands out the pointer's image.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_offers_the_pointer_only_when_it_can_leave_it_out() {
+        let encoder = crate::encode::resolve();
+        let asks = punktfunk_core::quic::CLIENT_CAP_CURSOR;
+        let offer = |caps, worker| {
+            cursor_forward(
+                caps,
+                None,
+                crate::encode::Codec::H265,
+                8,
+                false,
+                worker,
+                &encoder,
+            )
+        };
+        assert!(!offer(0, false), "a client that did not ask");
+        let readable = pf_capture::pointer_image_readable();
+        assert_eq!(offer(asks, false), readable);
+        assert_eq!(offer(asks, true), readable, "a mirror's stream is its own");
+    }
 
     /// A rate stored for PyroWave reads as Automatic once the host lands on HEVC: the session
     /// resolves the host's default, and every later `== 0` test (the governor, a rebuild's
@@ -2041,40 +2342,22 @@ mod tests {
     fn a_pyrowave_rate_on_an_hevc_session_is_automatic() {
         use punktfunk_core::quic::{CODEC_HEVC, CODEC_PYROWAVE};
         let mut hello = Hello {
-            mode: punktfunk_core::Mode {
-                width: 1920,
-                height: 1080,
-                refresh_hz: 60,
-            },
-            compositor: punktfunk_core::config::CompositorPref::Auto,
-            gamepad: punktfunk_core::config::GamepadPref::Auto,
             bitrate_kbps: 80_000,
-            name: None,
-            launch: None,
-            video_caps: 0,
-            audio_channels: 2,
             video_codecs: CODEC_HEVC | CODEC_PYROWAVE,
             preferred_codec: CODEC_PYROWAVE,
-            display_hdr: None,
-            client_caps: 0,
-            max_shard_payload: 0,
-            audio_rate_hz: punktfunk_core::audio::SAMPLE_RATE_HZ,
-            audio_bits: pcm::BITS_16,
-            audio_layout: 0,
-            video_fit: 0,
-            audio_bitstreams: 0,
+            ..hello_at(mode(1920, 1080, 60))
         };
         let mut on_pyrowave = hello.clone();
         settle_bitrate(&mut on_pyrowave, CODEC_PYROWAVE);
         assert_eq!(on_pyrowave.bitrate_kbps, 80_000, "Fixed stays Fixed");
         settle_bitrate(&mut hello, CODEC_HEVC);
         assert_eq!(hello.bitrate_kbps, 0);
-        let mode = hello.mode;
+        let picture = Intent::of(hello.mode, None).picture();
         assert_eq!(
             resolve_bitrate_kbps_for(
                 crate::encode::Codec::H265,
                 hello.bitrate_kbps,
-                &mode,
+                &picture,
                 crate::encode::ChromaFormat::Yuv420,
                 8,
                 session_pyrowave_bpp(0),
@@ -2084,11 +2367,96 @@ mod tests {
         );
     }
 
-    fn mode(width: u32, height: u32, refresh_hz: u32) -> punktfunk_core::Mode {
+    pub(in crate::native) fn mode(
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> punktfunk_core::Mode {
         punktfunk_core::Mode {
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
+        }
+    }
+
+    /// A client's `Hello` for `mode`, at Automatic, offering HEVC alone.
+    pub(in crate::native) fn hello_at(mode: punktfunk_core::Mode) -> Hello {
+        use punktfunk_core::config::{CompositorPref, GamepadPref};
+        Hello {
+            mode,
+            compositor: CompositorPref::Auto,
+            gamepad: GamepadPref::Auto,
+            bitrate_kbps: 0,
+            name: None,
+            launch: None,
+            video_caps: 0,
+            audio_channels: 2,
+            video_codecs: punktfunk_core::quic::CODEC_HEVC,
+            preferred_codec: punktfunk_core::quic::CODEC_HEVC,
+            display_hdr: None,
+            client_caps: 0,
+            max_shard_payload: 0,
+            audio_rate_hz: punktfunk_core::audio::SAMPLE_RATE_HZ,
+            audio_bits: pcm::BITS_16,
+            audio_layout: 0,
+            video_fit: 0,
+            audio_bitstreams: 0,
+        }
+    }
+
+    /// The terms of an HEVC session on Mutter for `hello`: 8-bit SDR 4:2:0, a display of its
+    /// own, no view and no mirror. A test sets the fields it exercises.
+    pub(in crate::native) fn terms_for(
+        hello: Hello,
+        encoder: Arc<crate::encode::Resolved>,
+    ) -> SessionTerms {
+        SessionTerms {
+            intent: Intent::of(hello.mode, None),
+            hello,
+            codec_bit: punktfunk_core::quic::CODEC_HEVC,
+            codec: crate::encode::Codec::H265,
+            tenure: Tenure::of(None, false),
+            joined: None,
+            compositor: Some(crate::vdisplay::Compositor::Mutter),
+            gamescope_route: None,
+            encoder,
+            gamepad: GamepadPref::Auto,
+            audio_channels: 2,
+            verdict: Verdict {
+                bit_depth: 8,
+                hdr: false,
+                chroma: crate::encode::ChromaFormat::Yuv420,
+                display_hdr: false,
+            },
+            studio_asked: Default::default(),
+            pyrowave_bpp: 1.6,
+            pyrowave_max_kbps: None,
+            slices: 1,
+            bitrate_kbps: 20_000,
+            shard_payload: 1200,
+            chacha: false,
+            audio_plane: AudioPlane::opus(),
+            cursor_forward: false,
+            audio_kbps: 0,
+            screen: None,
+            wanted: None,
+            topology: None,
+            role: None,
+            display_mm: None,
+            monitor_mm: None,
+        }
+    }
+
+    /// The display a joiner was admitted onto: Mutter's, lit in SDR, its format not known.
+    pub(in crate::native) fn live_display() -> crate::vdisplay::admission::LiveDisplay {
+        crate::vdisplay::admission::LiveDisplay {
+            compositor: Some(crate::vdisplay::Compositor::Mutter),
+            route: None,
+            isolation: None,
+            audio_sink: Arc::default(),
+            hdr: false,
+            format: None,
         }
     }
 
@@ -2097,7 +2465,9 @@ mod tests {
     fn a_view_is_kept_only_inside_its_mode() {
         use crate::encode::Codec::{PyroWave, H265};
         let at_1_5x = mode(2048, 1152, 120);
-        let kept = |view, codec| kept_view(Some(view), &at_1_5x, codec);
+        let own = Tenure::of(None, false);
+        let view_at = |view, mode, codec| Intent::at_hello(mode, view, &own, codec).view();
+        let kept = |view, codec| view_at(Some(view), at_1_5x, codec);
         assert_eq!(kept((1366, 768), H265), Some((1366, 768)), "fine");
         assert_eq!(
             kept((2048, 768), H265),
@@ -2110,24 +2480,172 @@ mod tests {
         assert_eq!(kept((1367, 768), H265), None, "odd");
         assert_eq!(kept((0, 768), H265), None, "zero");
         assert_eq!(kept((120, 100), PyroWave), None, "under the codec's floor");
-        assert_eq!(kept_view(None, &at_1_5x, H265), None);
+        assert_eq!(view_at(None, at_1_5x, H265), None);
     }
 
     /// A joiner frames for its own view at its fit, whatever view the client also named; any
     /// other session for its view at Fit, or not at all.
     #[test]
     fn a_joiner_frames_for_its_view_and_a_viewer_at_fit() {
+        use crate::encode::Codec::H265;
         use punktfunk_core::video_fit::VideoFit;
-        let crop = VideoFit::Crop.wire();
+        let crop = VideoFit::from_wire(VideoFit::Crop.wire());
+        let hd = mode(1920, 1080, 60);
+        let framing = |view, tenure| Intent::at_hello(hd, view, &tenure, H265).framing();
+        let joiner = Tenure::of(Some((crop, (1280, 720))), false);
         assert_eq!(
-            reframe_to(crop, Some((1280, 720)), Some((1024, 576))),
+            framing(Some((1024, 576)), joiner),
             Some((VideoFit::Crop, (1280, 720)))
         );
+        let own = Tenure::of(None, false);
         assert_eq!(
-            reframe_to(crop, None, Some((1366, 768))),
+            framing(Some((1366, 768)), own),
             Some((VideoFit::Fit, (1366, 768)))
         );
-        assert_eq!(reframe_to(crop, None, None), None);
+        assert_eq!(framing(None, own), None);
+    }
+
+    /// Where a Welcome's session streams: a display of its own, one capped by the operator to a
+    /// mode, a display another session runs at its mode, or a host monitor.
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::native) enum Welcomed {
+        Own,
+        Capped(punktfunk_core::Mode),
+        Joiner(punktfunk_core::Mode),
+        Mirror,
+    }
+
+    /// The Welcome's mode, rate and `ServerHello` picture for a client that asked `asked` at
+    /// `view` and `kbps`, through `negotiate`'s steps in its order on a mutter host. The cap
+    /// and the join enter as the mode they leave; PyroWave runs at 1.6 bits per pixel.
+    pub(in crate::native) fn welcomed(
+        asked: punktfunk_core::Mode,
+        view: Option<(u32, u32)>,
+        codec: crate::encode::Codec,
+        kbps: u32,
+        at: Welcomed,
+    ) -> (punktfunk_core::Mode, u32, Option<(u32, u32)>) {
+        let mut mode = asked;
+        if let Welcomed::Capped(cap) = at {
+            (mode.width, mode.height, mode.refresh_hz) = (cap.width, cap.height, cap.refresh_hz);
+        }
+        let asked = Intent::at_hello(mode, view, &Tenure::of(None, false), codec);
+        let joined = match at {
+            Welcomed::Joiner(owner) => {
+                let shown = asked.view().unwrap_or((mode.width, mode.height));
+                (mode.width, mode.height, mode.refresh_hz) =
+                    (owner.width, owner.height, owner.refresh_hz);
+                Some((punktfunk_core::video_fit::VideoFit::Fit, shown))
+            }
+            _ => None,
+        };
+        let tenure = Tenure::of(joined, matches!(at, Welcomed::Mirror));
+        let exact = runs_exact_rate(
+            Some(crate::vdisplay::Compositor::Mutter),
+            tenure.shares_capture(),
+        );
+        let mode = deliverable_rate(mode, exact);
+        let intent = Intent::at_hello(mode, asked.view(), &tenure, codec);
+        let kbps = resolve_bitrate_kbps_for(
+            codec,
+            kbps,
+            &intent.picture(),
+            crate::encode::ChromaFormat::Yuv420,
+            8,
+            session_pyrowave_bpp(160),
+            None,
+        );
+        (mode, kbps, intent.picture().wire(mode))
+    }
+
+    /// One Hello and the Welcome it gets.
+    struct WelcomeRow {
+        name: &'static str,
+        asked: punktfunk_core::Mode,
+        view: Option<(u32, u32)>,
+        codec: crate::encode::Codec,
+        kbps: u32,
+        at: Welcomed,
+        welcome: (punktfunk_core::Mode, u32, Option<(u32, u32)>),
+        verdict: crate::native::tests::Verdict,
+    }
+
+    #[rustfmt::skip]
+    fn welcome_rows() -> Vec<WelcomeRow> {
+        use crate::encode::Codec::{PyroWave, H265};
+        use crate::native::tests::Verdict::Wanted;
+        let (hd, qhd, uhd) = (mode(1920, 1080, 60), mode(2560, 1440, 60), mode(3840, 2160, 60));
+        let row = |name, asked, view, codec, kbps, at, welcome, verdict| WelcomeRow {
+            name,
+            asked,
+            view,
+            codec,
+            kbps,
+            at,
+            welcome,
+            verdict,
+        };
+        let exact = punktfunk_core::Mode::exact(1920, 1080, 59_940);
+        vec![
+            row("HEVC Automatic: the host's default", hd, None, H265, 0, Welcomed::Own,
+                (hd, 20_000, None), Wanted),
+            row("HEVC Automatic with a view: not priced by size, told the view", uhd,
+                Some((1920, 1080)), H265, 0, Welcomed::Own, (uhd, 20_000, Some((1920, 1080))),
+                Wanted),
+            row("HEVC at a fixed rate: the rate stands", uhd, Some((1920, 1080)), H265, 50_000,
+                Welcomed::Own, (uhd, 50_000, Some((1920, 1080))), Wanted),
+            row("PyroWave at the mode", hd, None, PyroWave, 0, Welcomed::Own,
+                (hd, 199_065, None), Wanted),
+            row("PyroWave priced and told at its view", uhd, Some((1920, 1080)), PyroWave, 0,
+                Welcomed::Own, (uhd, 199_065, Some((1920, 1080))), Wanted),
+            row("PyroWave Fixed: the pin at the view, the client's number ignored", uhd,
+                Some((1920, 1080)), PyroWave, 80_000, Welcomed::Own,
+                (uhd, 199_065, Some((1920, 1080))), Wanted),
+            row("a view the mode's size: the mode", hd, Some((1920, 1080)), PyroWave, 0,
+                Welcomed::Own, (hd, 199_065, None), Wanted),
+            row("a view larger than the mode: the mode", hd, Some((2560, 1440)), PyroWave, 0,
+                Welcomed::Own, (hd, 199_065, None), Wanted),
+            row("a fraction on a display of its own stays", exact, None, H265, 0, Welcomed::Own,
+                (exact, 20_000, None), Wanted),
+            row("a joiner asking less: the owner's mode, priced and told at its ask",
+                mode(1280, 720, 120), None, PyroWave, 0, Welcomed::Joiner(hd),
+                (hd, 88_473, Some((1280, 720))), Wanted),
+            row("a joiner with a view: the owner's mode at that view", uhd, Some((1920, 1080)),
+                PyroWave, 0, Welcomed::Joiner(qhd), (qhd, 199_065, Some((1920, 1080))), Wanted),
+            row("a joiner at the owner's size: the mode, whole hertz", exact, None, PyroWave, 0,
+                Welcomed::Joiner(hd), (hd, 199_065, None), Wanted),
+            row("a joiner asking more than the owner runs: priced and told at the mode its fit \
+                 encodes", uhd, None, PyroWave, 0, Welcomed::Joiner(hd), (hd, 199_065, None),
+                Wanted),
+            row("an HEVC joiner asking more: the default, told the mode", uhd, None, H265, 0,
+                Welcomed::Joiner(hd), (hd, 20_000, None), Wanted),
+            row("a mirror: its view dropped, priced and told at the mode", hd,
+                Some((1280, 720)), PyroWave, 0, Welcomed::Mirror, (hd, 199_065, None), Wanted),
+            row("a cap keeps a view inside the capped mode", mode(3840, 2160, 120),
+                Some((1920, 1080)), PyroWave, 0, Welcomed::Capped(qhd),
+                (qhd, 199_065, Some((1920, 1080))), Wanted),
+            row("a cap to the view's size: the mode", uhd, Some((1920, 1080)), PyroWave, 0,
+                Welcomed::Capped(hd), (hd, 199_065, None), Wanted),
+            row("a cap under the view: the capped mode", uhd, Some((1920, 1080)), PyroWave, 0,
+                Welcomed::Capped(mode(1280, 720, 60)), (mode(1280, 720, 60), 88_473, None),
+                Wanted),
+        ]
+    }
+
+    /// The Welcome's mode, rate and picture for each Hello shape: HEVC and PyroWave, with and
+    /// without a view, as a joiner, as a mirror and under a cap.
+    #[test]
+    fn geometry_rows() {
+        use crate::encode::Codec::PyroWave;
+        // A host built without the PyroWave encoder takes no PyroWave size, nor its view.
+        let pyrowave = crate::encode::validate_dimensions(PyroWave, 1920, 1080).is_ok();
+        for r in welcome_rows() {
+            if r.codec == PyroWave && !pyrowave {
+                continue;
+            }
+            let got = welcomed(r.asked, r.view, r.codec, r.kbps, r.at);
+            assert_eq!(got, r.welcome, "{} ({:?}, {:?})", r.name, r.at, r.verdict);
+        }
     }
 
     /// A joiner's colour is the owner display's: an SDR display asks no HDR of an HDR client,
@@ -2153,6 +2671,27 @@ mod tests {
         assert!(hdr_asked(hdr_client, None), "not a joiner: its own ask");
     }
 
+    /// A display lit in HDR streams SDR while its content is SDR, to its owner and to a joiner
+    /// of its capture alike. A display that is not lit streams SDR whatever it shows.
+    #[test]
+    fn a_lit_display_streams_the_range_of_its_content() {
+        use crate::vdisplay::admission::SampleFormat;
+        let shared = |hdr| {
+            Some(SampleFormat {
+                bit_depth: 10,
+                chroma_444: false,
+                full_range: true,
+                hdr,
+            })
+        };
+        assert!(stream_hdr(true, None, None), "no content named: as lit");
+        assert!(stream_hdr(true, Some(true), None));
+        assert!(!stream_hdr(true, Some(false), None), "SDR content");
+        assert!(stream_hdr(true, None, shared(true)), "a joiner of PQ");
+        assert!(!stream_hdr(true, None, shared(false)), "a joiner of SDR");
+        assert!(!stream_hdr(false, Some(true), shared(true)), "not lit");
+    }
+
     /// A joiner of a limited-range capture streams limited range; a full-range one leaves its
     /// ask alone, and a session with no shared capture keeps its own.
     #[test]
@@ -2164,6 +2703,7 @@ mod tests {
                 bit_depth: 8,
                 chroma_444: false,
                 full_range,
+                hdr: false,
             })
         };
         let (none, both) = (
@@ -2332,8 +2872,28 @@ mod tests {
         assert!(pen_reaches(None));
     }
 
+    /// The touchpad goes where the pen does, and taps never without the pad.
+    #[test]
+    fn touchpad_offer_follows_the_pen_and_the_backend() {
+        use crate::vdisplay::Compositor;
+        use punktfunk_core::quic::v2::registry::{FEATURE_TOUCHPAD, FEATURE_TOUCHPAD_TAPS};
+        let kwin = touchpad_offer(Some(Compositor::Kwin), true, true);
+        assert!(kwin.has(FEATURE_TOUCHPAD) && kwin.has(FEATURE_TOUCHPAD_TAPS));
+        let no_taps = touchpad_offer(None, true, false);
+        assert!(no_taps.has(FEATURE_TOUCHPAD) && !no_taps.has(FEATURE_TOUCHPAD_TAPS));
+        let empty = punktfunk_core::quic::v2::features::FeatureSet::default();
+        assert_eq!(
+            touchpad_offer(Some(Compositor::Gamescope), true, true),
+            empty
+        );
+        assert_eq!(
+            touchpad_offer(Some(Compositor::Windows), false, true),
+            empty
+        );
+    }
+
     /// The negotiation line names the preference, and a preference that lost says which
-    /// side lacks it — the reporter's 0x0b client against a 0x0f host, and the reverse.
+    /// side lacks it — a 0x0b client against a 0x0f host, and the reverse.
     #[test]
     fn a_lost_codec_preference_names_the_missing_side() {
         use punktfunk_core::quic::{
@@ -2431,6 +2991,7 @@ mod tests {
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
                 Some(DGRAM),
+                false,
             );
             assert!(p.is_pcm(), "{rate}/{bits} should have resolved to PCM");
             assert_eq!(p.rate_hz, rate);
@@ -2457,6 +3018,7 @@ mod tests {
             HONEST_CAPTURE,
             FAT_LINK_KBPS,
             Some(DGRAM),
+            false,
         );
         assert_eq!(p, AudioPlane::opus());
     }
@@ -2473,6 +3035,7 @@ mod tests {
             HONEST_CAPTURE,
             FAT_LINK_KBPS,
             Some(DGRAM),
+            false,
         );
         assert_eq!(p, AudioPlane::opus());
     }
@@ -2523,6 +3086,7 @@ mod tests {
                 HONEST_CAPTURE,
                 HUGE_LINK_KBPS,
                 Some(DGRAM),
+                false,
             );
             match want_us {
                 Some(us) => {
@@ -2549,6 +3113,121 @@ mod tests {
         }
     }
 
+    /// A client that joins parts gets the 24-bit surround one datagram cannot hold. One that
+    /// does not keeps Opus, and a format that fits one datagram keeps its one-datagram rung.
+    #[test]
+    fn a_client_that_joins_parts_gets_surround_above_48_khz() {
+        let resolve = |rate, ch, parts| {
+            resolve_audio_plane(
+                true,
+                true,
+                rate,
+                pcm::BITS_24,
+                ch,
+                HONEST_CAPTURE,
+                HUGE_LINK_KBPS,
+                Some(DGRAM),
+                parts,
+            )
+        };
+        for (rate, ch, want_us) in [
+            (88_200, 6, Some(2000)),
+            (88_200, 8, Some(1500)),
+            (96_000, 6, Some(2000)),
+            (96_000, 8, Some(1500)),
+            (176_400, 6, Some(1000)),
+            // Over the datagram send buffer at the shortest rung.
+            (176_400, 8, None),
+        ] {
+            assert_eq!(
+                resolve(rate, ch, false),
+                AudioPlane::opus(),
+                "{rate} {ch}ch"
+            );
+            let p = resolve(rate, ch, true);
+            match want_us {
+                Some(us) => {
+                    assert_eq!((p.is_pcm(), p.rate_hz, p.frame_us), (true, rate, us));
+                    assert!(
+                        pcm::frame_payload_bytes(rate, pcm::BITS_24, ch, us as u32) > DGRAM,
+                        "{rate} {ch}ch is a frame in parts"
+                    );
+                }
+                None => assert_eq!(p, AudioPlane::opus(), "{rate} {ch}ch"),
+            }
+        }
+        // One datagram first: 48 kHz 7.1 and 96 kHz stereo are the same plane either way.
+        for (rate, ch) in [(48_000, 8), (96_000, 2), (48_000, 6)] {
+            assert_eq!(resolve(rate, ch, true), resolve(rate, ch, false));
+            assert!(resolve(rate, ch, true).is_pcm());
+        }
+    }
+
+    /// Only a format in the gap between a new connection's datagram and the discovered one
+    /// waits. 1 161 bytes at connect, 272 more by the 1 472-byte ceiling.
+    #[test]
+    fn only_a_frame_mtu_discovery_can_reach_waits_for_it() {
+        const NEW: usize = 1161;
+        const CLIMB: usize = 272;
+        assert!(pcm_awaits_mtu(48_000, pcm::BITS_24, 8, NEW, CLIMB));
+        // Fits now: 5.1 takes the 1 ms rung, stereo a longer one.
+        assert!(!pcm_awaits_mtu(48_000, pcm::BITS_24, 6, NEW, CLIMB));
+        assert!(!pcm_awaits_mtu(96_000, pcm::BITS_24, 2, NEW, CLIMB));
+        // Never fits: nothing to wait for.
+        assert!(!pcm_awaits_mtu(96_000, pcm::BITS_24, 6, NEW, CLIMB));
+        // Already climbed.
+        assert!(!pcm_awaits_mtu(48_000, pcm::BITS_24, 8, NEW + CLIMB, 0));
+        // The climbed size resolves the plane the wait was for.
+        let plane = resolve_audio_plane(
+            true,
+            true,
+            48_000,
+            pcm::BITS_24,
+            8,
+            HONEST_CAPTURE,
+            HUGE_LINK_KBPS,
+            Some(NEW + CLIMB),
+            false,
+        );
+        assert_eq!((plane.is_pcm(), plane.frame_us), (true, 1000));
+        let declined = resolve_audio_plane(
+            true,
+            true,
+            48_000,
+            pcm::BITS_24,
+            8,
+            HONEST_CAPTURE,
+            HUGE_LINK_KBPS,
+            Some(NEW),
+            false,
+        );
+        assert_eq!(declined, AudioPlane::opus());
+    }
+
+    /// A connection asked the moment it opens, 4 bytes short of 48 kHz/24-bit 7.1, waits into
+    /// a datagram that carries it. Discovery needs no traffic of ours.
+    #[tokio::test]
+    async fn a_connection_waits_into_the_frame_it_needs() {
+        use punktfunk_core::quic::endpoint;
+        let server = endpoint::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            (server, conn)
+        });
+        let client = endpoint::client_insecure().unwrap();
+        let _client_conn = client.connect(addr, "punktfunk").unwrap().await.unwrap();
+        let (_server, conn) = accept.await.unwrap();
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let link = super::super::link::SessionLink::QuicV2(
+            conn.clone(),
+            Arc::new(super::super::link::V2Link::new(conn, socket)),
+        );
+        let got = pcm_datagram(&link, 48_000, pcm::BITS_24, 8).await;
+        let fits = got.and_then(|d| pcm::frame_us_for(48_000, pcm::BITS_24, 8, d));
+        assert_eq!(fits, Some(1000), "datagram {got:?}");
+    }
+
     /// On an ordinary link surround declines on bandwidth before the ladder. 48/24 5.1 is
     /// 6 912 kbps and wants ≥ 27.6 Mbps of video.
     #[test]
@@ -2562,7 +3241,8 @@ mod tests {
                 6,
                 HONEST_CAPTURE,
                 20_000,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             ),
             AudioPlane::opus(),
             "5.1 at 48/24 costs 6 912 kbps — more than a 20 Mbps session's 25 % allowance"
@@ -2575,7 +3255,8 @@ mod tests {
             6,
             HONEST_CAPTURE,
             28_000,
-            Some(DGRAM)
+            Some(DGRAM),
+            false
         )
         .is_pcm());
     }
@@ -2600,6 +3281,7 @@ mod tests {
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
                 Some(DGRAM),
+                false,
             );
             assert!(p.is_pcm(), "{rate}/{bits} should have resolved to PCM");
             assert_eq!(p.rate_hz, rate, "the Welcome must state what was ASKED for");
@@ -2622,6 +3304,7 @@ mod tests {
             HONEST_CAPTURE,
             FAT_LINK_KBPS,
             Some(DGRAM),
+            false,
         );
         assert_eq!(p.rate_hz, 44_100);
     }
@@ -2639,6 +3322,7 @@ mod tests {
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
                 Some(DGRAM),
+                false,
             );
             assert_eq!(p, AudioPlane::opus(), "{rate} Hz");
         }
@@ -2659,6 +3343,7 @@ mod tests {
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
                 Some(DGRAM),
+                false,
             );
             assert_eq!(p, AudioPlane::opus(), "{bits}-bit");
         }
@@ -2680,7 +3365,8 @@ mod tests {
                 2,
                 engine_48,
                 FAT_LINK_KBPS,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             ),
             AudioPlane::opus(),
             "96 kHz on a 48 kHz engine must decline rather than pad"
@@ -2694,7 +3380,8 @@ mod tests {
                 2,
                 engine_48,
                 FAT_LINK_KBPS,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             )
             .is_pcm(),
             "48 kHz on a 48 kHz engine is bit-exact and must be honoured"
@@ -2708,7 +3395,8 @@ mod tests {
             2,
             CaptureRate::Engine(96_000),
             FAT_LINK_KBPS,
-            Some(DGRAM)
+            Some(DGRAM),
+            false
         )
         .is_pcm());
         // Narrow endpoint cannot even do the base rate.
@@ -2721,7 +3409,8 @@ mod tests {
                 2,
                 CaptureRate::Engine(24_000),
                 FAT_LINK_KBPS,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             ),
             AudioPlane::opus()
         );
@@ -2741,7 +3430,8 @@ mod tests {
                     2,
                     CaptureRate::Unknown,
                     FAT_LINK_KBPS,
-                    Some(DGRAM)
+                    Some(DGRAM),
+                    false
                 ),
                 AudioPlane::opus(),
                 "{rate}/{bits} with an unknowable capture rate"
@@ -2785,6 +3475,7 @@ mod tests {
                 HONEST_CAPTURE,
                 5_000,
                 Some(DGRAM),
+                false,
             );
             assert_eq!(p, AudioPlane::opus(), "{rate}/{bits} on a 5 Mbps session");
         }
@@ -2797,7 +3488,8 @@ mod tests {
             2,
             HONEST_CAPTURE,
             10_000,
-            Some(DGRAM)
+            Some(DGRAM),
+            false
         )
         .is_pcm());
         assert_eq!(
@@ -2809,7 +3501,8 @@ mod tests {
                 2,
                 HONEST_CAPTURE,
                 10_000,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             ),
             AudioPlane::opus()
         );
@@ -2823,7 +3516,8 @@ mod tests {
                 2,
                 HONEST_CAPTURE,
                 0,
-                Some(DGRAM)
+                Some(DGRAM),
+                false
             ),
             AudioPlane::opus()
         );
@@ -2842,7 +3536,8 @@ mod tests {
                 2,
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
-                None
+                None,
+                false
             ),
             AudioPlane::opus()
         );
@@ -2856,7 +3551,8 @@ mod tests {
                 2,
                 HONEST_CAPTURE,
                 FAT_LINK_KBPS,
-                Some(200)
+                Some(200),
+                false
             ),
             AudioPlane::opus()
         );

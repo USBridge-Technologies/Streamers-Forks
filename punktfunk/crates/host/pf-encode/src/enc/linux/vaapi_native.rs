@@ -28,6 +28,7 @@ use crate::env_knobs::Knobs;
 use crate::rfi::{
     self, plan_slot_recovery, FrameRef, MidWave, Pending, Recovery, RecoveryPolicy, WaveMark,
 };
+use crate::unspent::Unspent;
 
 /// Slots a session keeps: how far back a recovery anchor may reach. A report
 /// names frames the client missed two frames ago and spends a round trip
@@ -58,6 +59,9 @@ pub struct NativeVaapiEncoder {
     reference_floor: Option<crate::Acked>,
     /// What the client confirmed it decoded clean, whatever the link.
     confirmed: Option<crate::Acked>,
+    /// `distrust_references` latched, at this wire: no slot anchors a loss until an IDR
+    /// goes out or the client confirms a frame from that wire on.
+    distrusted: Option<i64>,
     /// The two pictures the session never replaces, in host wires: a late loss's anchor.
     kept: rfi::Kept,
     /// Intra refresh wave in flight: the rung a loss with no anchor takes instead of the
@@ -65,6 +69,9 @@ pub struct NativeVaapiEncoder {
     recovery: Recovery,
     /// The host's wire index minus the session's own picture count.
     wire_offset: i64,
+    /// The host's index for the picture being submitted, until `submit` has a session to
+    /// measure [`Self::wire_offset`] against: a reopened session counts from zero.
+    wire_index: Option<u32>,
     frames: u64,
     /// One [`PendingMeta`] per picture the session holds, in encode order —
     /// `poll` pairs a collected picture back with its meta.
@@ -78,6 +85,12 @@ pub struct NativeVaapiEncoder {
     crop: Option<[u32; 4]>,
     /// `PUNKTFUNK_VAAPI_DUMP=<file>`: every access unit, appended, for a decoder to look at.
     dump: Option<std::fs::File>,
+    /// What the firmware may carry unspent since the session opened, on a VCN that carries
+    /// any ([`crate::VcnFirmware::carries_unspent`]). The session is CBR with no filler.
+    rate_unspent: Option<Unspent>,
+    /// Access units collected ahead of a planned reopen, oldest first. `poll` hands them out
+    /// before the new session's.
+    drained: VecDeque<EncodedFrame>,
 }
 
 impl NativeVaapiEncoder {
@@ -142,11 +155,13 @@ impl NativeVaapiEncoder {
             hdr: None,
             force_kf: true,
             anchor: None,
+            distrusted: None,
             reference_floor: None,
             confirmed: None,
             kept: rfi::Kept::default(),
             recovery: Recovery::default(),
             wire_offset: 0,
+            wire_index: None,
             frames: 0,
             meta: VecDeque::new(),
             pipelined: false,
@@ -156,6 +171,8 @@ impl NativeVaapiEncoder {
                 .vaapi_dump
                 .as_deref()
                 .and_then(|p| std::fs::File::create(p).ok()),
+            rate_unspent: None,
+            drained: VecDeque::new(),
         };
         this.open_session()?;
         tracing::info!(
@@ -165,6 +182,7 @@ impl NativeVaapiEncoder {
             fps,
             bitrate_bps,
             slots = params.slots,
+            reopens_on_a_count = this.rate_unspent.is_some(),
             "native VAAPI encode session open"
         );
         Ok(this)
@@ -180,16 +198,95 @@ impl NativeVaapiEncoder {
             Session::new(display, self.params, self.codec).map_err(|e| anyhow!("{e:#}"))?;
         session.set_hdr(self.hdr);
         session.set_source_crop(self.crop);
+        session.set_au_buffers(crate::au_pool::take);
         self.session = Some(session);
         self.force_kf = true;
+        self.rate_unspent = crate::vcn_firmware::query(&node)
+            .filter(|vcn| vcn.carries_unspent())
+            .map(|_| Unspent::new(true));
         Ok(())
+    }
+
+    /// Drop the session; the next submit reopens it with an IDR.
+    fn drop_session(&mut self) {
+        self.session = None;
+        self.meta.clear();
+        self.anchor = None;
+        self.recovery = Recovery::default();
+        self.force_kf = true;
+    }
+
+    /// Reopen before the firmware's unspent budget overflows: only a new context initializes
+    /// its rate control. The pictures in flight are collected first and wait in `drained`,
+    /// because the host pairs each access unit with a frame by order.
+    fn reopen_if_due(&mut self) -> Result<()> {
+        if !self.rate_unspent.is_some_and(|u| u.due()) {
+            return Ok(());
+        }
+        while !self.meta.is_empty() {
+            let Some(au) = self.collect(true)? else {
+                return Ok(());
+            };
+            self.drained.push_back(au);
+        }
+        tracing::info!(
+            bits = self.rate_unspent.map(|u| u.bits()),
+            "VAAPI rate control carries unspent budget near its limit — reopening the session"
+        );
+        self.drop_session();
+        Ok(())
+    }
+
+    /// Collect the oldest finished picture. `wait` waits the driver's surface out; without
+    /// it an encode still running yields `None`.
+    fn collect(&mut self, wait: bool) -> Result<Option<EncodedFrame>> {
+        let Some(session) = &mut self.session else {
+            return Ok(None);
+        };
+        let Some(pic) = session.collect(wait)? else {
+            return Ok(None);
+        };
+        // The hold rides `meta` through `collect`: the producer stays locked out of
+        // the source dmabuf until the encode that read it has synced.
+        let PendingMeta {
+            pts_ns,
+            mark,
+            source_hold: _hold,
+        } = self
+            .meta
+            .pop_front()
+            .expect("every enqueued picture queued its meta");
+        if let Some(f) = &mut self.dump {
+            use std::io::Write as _;
+            let _ = f.write_all(&pic.bytes);
+        }
+        if let Some(unspent) = &mut self.rate_unspent {
+            let fps = (self.params.fps_num / self.params.fps_den.max(1)).max(1);
+            let budget = u64::from(self.params.bitrate_bps / fps);
+            unspent.note(budget, pic.bytes.len() as u64 * 8);
+        }
+        Ok(Some(EncodedFrame {
+            data: pic.bytes,
+            pts_ns,
+            keyframe: pic.is_idr,
+            recovery_anchor: pic.recovery_anchor,
+            recovery_point: mark.point() && !pic.is_idr,
+            recovery_close: mark.close() && !pic.is_idr,
+            chunk_aligned: false,
+        }))
     }
 }
 
-/// Probe picture size: large enough to exercise the real import + VPP path.
-const PROBE_DIM: u32 = 64;
+/// Probe picture size. iHD binds a Tile4 import compressed only above 64×64, so a smaller probe
+/// never reads a compressed candidate the way a capture frame is read.
+const PROBE_DIM: u32 = 128;
+/// Edge of one probe cell, and the gray level each cell is painted at.
+const PROBE_CELL: u32 = 32;
+const PROBE_LEVELS: [u8; 4] = [32, 96, 160, 224];
+/// Luma a cell may stray from its level and still read as written.
+const PROBE_SLACK: u8 = 16;
 
-/// Allocate a 64x64 BO tiled exactly as `modifier` on `node`'s GBM device, one plane.
+/// Allocate a `PROBE_DIM`² BO tiled exactly as `modifier` on `node`'s GBM device, one plane.
 /// `None` is a refused candidate, never a host failure.
 fn alloc_probe_bo(node: &std::path::Path, fourcc: u32, modifier: u64) -> Option<GbmBo> {
     let file = std::fs::OpenOptions::new()
@@ -210,14 +307,27 @@ fn alloc_probe_bo(node: &std::path::Path, fourcc: u32, modifier: u64) -> Option<
     (bo.planes == 1 && bo.modifier == modifier && bo.stride != 0).then_some(bo)
 }
 
-/// Prove one candidate: allocate the modifier on the session's own render node
-/// and run a real 64x64 H.264/8-bit dmabuf submit through the native session —
-/// `Display::import_dmabuf` plus the source VPP into the NV12 target is the
-/// import contract being proved (the source VPP also serves a 10-bit source).
+/// Prove one candidate on the session's own render node: the GPU paints gray cells
+/// into a BO of that modifier, a real H.264/8-bit dmabuf submit goes through the
+/// native session, then the same import is converted to NV12 and every cell must
+/// read back at its level. An import libva accepts but reads wrong, such as a
+/// compressed layout read raw, fails here. A probe the driver cannot paint or read
+/// back keeps the submit's verdict.
 fn probe_capture_modifier(node: &std::path::Path, fourcc: u32, modifier: u64) -> bool {
     use pf_frame::DmabufFrame;
     let Some(bo) = alloc_probe_bo(node, fourcc, modifier) else {
         return false;
+    };
+    let painted = match paint_probe(&bo, fourcc) {
+        Ok(painted) => painted,
+        Err(e) => {
+            tracing::info!(
+                modifier = format_args!("{modifier:#x}"),
+                error = %format!("{e:#}"),
+                "VAAPI capture modifier kept unchecked: the probe was not painted"
+            );
+            false
+        }
     };
     let Ok(mut enc) = NativeVaapiEncoder::open(
         Codec::H264,
@@ -257,7 +367,156 @@ fn probe_capture_modifier(node: &std::path::Path, fourcc: u32, modifier: u64) ->
         }),
         cursor: None,
     };
-    enc.submit(&frame).is_ok()
+    if enc.submit(&frame).is_err() {
+        return false;
+    }
+    if !painted {
+        return true;
+    }
+    let plane = ExportedPlane {
+        fd: bo.fd.as_raw_fd(),
+        offset: bo.offset,
+        stride: bo.stride,
+    };
+    match probe_read_back(node, fourcc, modifier, &[plane]) {
+        Ok(None) => true,
+        Ok(Some(OffLevel { x, y, got, want })) => {
+            tracing::info!(
+                fourcc = format_args!("{fourcc:#010x}"),
+                modifier = format_args!("{modifier:#x}"),
+                x,
+                y,
+                got,
+                want,
+                "VAAPI capture modifier refused: the picture reads back wrong"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::info!(
+                modifier = format_args!("{modifier:#x}"),
+                error = %format!("{e:#}"),
+                "VAAPI capture modifier kept unchecked: the read-back did not run"
+            );
+            true
+        }
+    }
+}
+
+/// Paint the probe's gray cells through the GPU. `false` for a fourcc it has no gray for.
+fn paint_probe(bo: &GbmBo, fourcc: u32) -> Result<bool> {
+    let Some(format) = PixelFormat::from_drm_fourcc(fourcc) else {
+        return Ok(false);
+    };
+    if probe_gray(format, 0).is_none() {
+        return Ok(false);
+    }
+    bo.write(PROBE_DIM, PROBE_DIM, |rows, pitch| {
+        for y in 0..PROBE_DIM {
+            for x in 0..PROBE_DIM {
+                let at = y as usize * pitch + x as usize * 4;
+                if let Some(px) = probe_gray(format, probe_level(x, y)) {
+                    rows[at..at + 4].copy_from_slice(&px);
+                }
+            }
+        }
+    })?;
+    Ok(true)
+}
+
+/// The level of the cell holding (`x`, `y`): every level on every row of cells.
+fn probe_level(x: u32, y: u32) -> u8 {
+    PROBE_LEVELS[((x / PROBE_CELL + 2 * (y / PROBE_CELL)) % 4) as usize]
+}
+
+/// One gray pixel of luma `v` in `format`'s little-endian bytes.
+fn probe_gray(format: PixelFormat, v: u8) -> Option<[u8; 4]> {
+    match format {
+        PixelFormat::Bgrx | PixelFormat::Bgra | PixelFormat::Rgbx | PixelFormat::Rgba => {
+            Some([v, v, v, 0xff])
+        }
+        PixelFormat::X2Rgb10 | PixelFormat::X2Bgr10 => {
+            let c = u32::from(v) << 2 | u32::from(v) >> 6;
+            Some((3 << 30 | c << 20 | c << 10 | c).to_le_bytes())
+        }
+        _ => None,
+    }
+}
+
+/// A probe cell read back off its level: the luma at its centre (`x`, `y`) and the level.
+#[derive(Debug, PartialEq, Eq)]
+struct OffLevel {
+    x: u32,
+    y: u32,
+    got: u8,
+    want: u8,
+}
+
+/// Import the painted probe again, convert it to full-range NV12 and return the first cell
+/// off its level; `None` when every cell reads as painted. One plane is packed RGB, two a
+/// producer's own NV12 or P010.
+fn probe_read_back(
+    node: &std::path::Path,
+    fourcc: u32,
+    modifier: u64,
+    planes: &[ExportedPlane],
+) -> Result<Option<OffLevel>> {
+    use pf_vaapi::drm::VA_FOURCC_NV12;
+    use pf_vaapi::vpp::VA_RT_FORMAT_YUV420;
+    let display = Display::open_path(Libva::load()?, &node.to_string_lossy())?;
+    let converter = pf_libva::vpp::Vpp::new(&display, PROBE_DIM, PROBE_DIM, true)?;
+    let mut surfaces = Vec::new();
+    let found = (|| {
+        let source = display.import_dmabuf(&DmabufSource {
+            width: PROBE_DIM,
+            height: PROBE_DIM,
+            drm_fourcc: fourcc,
+            modifier,
+            planes,
+        })?;
+        surfaces.push(source);
+        let target = display.create_surface(
+            VA_RT_FORMAT_YUV420,
+            Some(VA_FOURCC_NV12),
+            PROBE_DIM,
+            PROBE_DIM,
+        )?;
+        surfaces.push(target);
+        converter.convert(
+            &display,
+            source,
+            (PROBE_DIM, PROBE_DIM),
+            planes.len() == 1,
+            COLOUR_BT709,
+            target,
+        )?;
+        display.map_image(target, |image, ptr| {
+            let pitch = image.pitches[0] as usize;
+            let len = pitch * (PROBE_DIM as usize - 1) + PROBE_DIM as usize;
+            // SAFETY: the mapped image holds its luma plane at `offsets[0]`, `PROBE_DIM` rows
+            // `pitch` apart, until `map_image` unmaps it after this closure.
+            let luma =
+                unsafe { std::slice::from_raw_parts(ptr.add(image.offsets[0] as usize), len) };
+            Ok(first_off_level(luma, pitch))
+        })
+    })();
+    for surface in surfaces {
+        display.destroy_surface(surface);
+    }
+    converter.destroy(&display);
+    found
+}
+
+/// The first cell whose centre luma strays more than [`PROBE_SLACK`] from its level.
+fn first_off_level(luma: &[u8], pitch: usize) -> Option<OffLevel> {
+    let half = PROBE_CELL / 2;
+    (0..PROBE_DIM / PROBE_CELL)
+        .flat_map(|cy| (0..PROBE_DIM / PROBE_CELL).map(move |cx| (cx, cy)))
+        .map(|(cx, cy)| (cx * PROBE_CELL + half, cy * PROBE_CELL + half))
+        .find_map(|(x, y)| {
+            let (got, want) = (luma[y as usize * pitch + x as usize], probe_level(x, y));
+            (got.abs_diff(want) > PROBE_SLACK).then_some(OffLevel { x, y, got, want })
+        })
 }
 
 /// Intel's single-plane layouts, newest first: 4-tiled, Y-tiled, X-tiled.
@@ -286,9 +545,9 @@ pub(crate) fn capture_candidates(fourcc: u32) -> Vec<u64> {
     }
 }
 
-/// The `candidates` subset libva actually imports for `fourcc` on this render
-/// node, proved by a real GBM alloc + encoder submit per candidate. Verdicts are
-/// cached per (node rdev, fourcc, modifier) so each is proved once per device.
+/// The `candidates` subset libva imports and reads right for `fourcc` on this render
+/// node, each proved by [`probe_capture_modifier`]. Verdicts are cached per
+/// (node rdev, fourcc, modifier) so each is proved once per device.
 pub(crate) fn vaapi_capture_modifiers(fourcc: u32, candidates: &[u64]) -> Vec<u64> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
@@ -333,6 +592,178 @@ pub(crate) fn vaapi_capture_modifiers(fourcc: u32, candidates: &[u64]) -> Vec<u6
         "VAAPI: encoder-proved tiled capture modifiers (LINEAR is always appended)"
     );
     accepted
+}
+
+/// Intel's layouts a two-plane picture is read from where it lies: 4-tiled, Y-tiled. Mesa's
+/// Intel driver allows a video surface no other tiling.
+pub(crate) const INTEL_PLANAR_TILED: [u64; 2] = [0x0100_0000_0000_0009, 0x0100_0000_0000_0002];
+
+/// What a producer's own NV12 or P010 may arrive as for the session that opens for `codec`
+/// at this depth: the whole offer, LINEAR (0) included.
+///
+/// Intel's full encode entrypoint reads its source as tiled: the driver copies a LINEAR NV12
+/// first and reads a LINEAR P010 as it lies. There the proved tiled layouts lead and a
+/// ten-bit offer has no LINEAR. The low-power entrypoint reads LINEAR in place, and so does
+/// every other vendor, so those keep LINEAR alone. Cached per (node, codec, depth).
+pub(crate) fn planar_capture_modifiers(codec: Codec, ten_bit: bool) -> Vec<u64> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    #[allow(clippy::type_complexity)]
+    static CACHE: OnceLock<Mutex<HashMap<(u64, bool, bool), Vec<u64>>>> = OnceLock::new();
+    let node = pf_gpu::linux_render_node();
+    let rdev = std::fs::metadata(&node).map(|m| m.rdev()).unwrap_or(0);
+    let key = (rdev, codec == Codec::H264, ten_bit);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    // The lock guards the map, not the probe, as in `vaapi_capture_modifiers`.
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    if let Some(offer) = cached {
+        return offer;
+    }
+    let intel = pf_gpu::enumerate()
+        .iter()
+        .find(|g| g.handle.render_node.as_deref() == Some(node.as_path()))
+        .is_some_and(|g| g.vendor_id == pf_gpu::VENDOR_INTEL);
+    let offer = if intel && reads_tiled_only(codec, ten_bit) {
+        let mut offer: Vec<u64> = INTEL_PLANAR_TILED
+            .into_iter()
+            .filter(|&m| probe_planar_modifier(&node, codec, ten_bit, m))
+            .collect();
+        if !ten_bit {
+            offer.push(0);
+        }
+        tracing::info!(
+            ?codec,
+            ten_bit,
+            ?offer,
+            "VAAPI: the full encode entrypoint reads a tiled planar capture in place"
+        );
+        offer
+    } else {
+        vec![0]
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, offer.clone());
+    offer
+}
+
+/// Whether the session for `codec` at this depth runs on the full entrypoint. A session that
+/// does not open answers `false`: nothing reads the capture then.
+fn reads_tiled_only(codec: Codec, ten_bit: bool) -> bool {
+    probe_session(codec, ten_bit)
+        .ok()
+        .and_then(|enc| enc.session.as_ref().map(|s| !s.low_power()))
+        .unwrap_or(false)
+}
+
+/// A `PROBE_DIM`² session of the codec and depth a real one opens with.
+fn probe_session(codec: Codec, ten_bit: bool) -> Result<NativeVaapiEncoder> {
+    NativeVaapiEncoder::open(
+        codec,
+        PROBE_DIM,
+        PROBE_DIM,
+        60,
+        1_000_000,
+        if ten_bit { 10 } else { 8 },
+        ChromaFormat::Yuv420,
+        false,
+        true,
+        &Knobs::from_env(),
+    )
+}
+
+/// The probe's gray cells as a two-plane picture in tight rows, chroma neutral. A ten-bit
+/// sample is the level in the high byte of a little-endian word.
+fn planar_probe_picture(ten_bit: bool) -> Vec<u8> {
+    let sample = |v: u8| if ten_bit { vec![0, v] } else { vec![v] };
+    let luma = (0..PROBE_DIM)
+        .flat_map(|y| (0..PROBE_DIM).map(move |x| probe_level(x, y)))
+        .flat_map(sample);
+    let chroma = (0..PROBE_DIM * PROBE_DIM / 2).flat_map(|_| sample(128));
+    luma.chain(chroma).collect()
+}
+
+/// [`probe_capture_modifier`] for a producer's own NV12 or P010: the Vulkan device that owns
+/// the node paints the cells into an image of that modifier, the session of the real codec
+/// and depth takes it as its picture, and the import must read back at every level. Any step
+/// that does not run refuses the candidate; LINEAR or packed RGB carries the stream then.
+fn probe_planar_modifier(
+    node: &std::path::Path,
+    codec: Codec,
+    ten_bit: bool,
+    modifier: u64,
+) -> bool {
+    use super::planar_probe;
+    let (format, fourcc) = if ten_bit {
+        (PixelFormat::P010, u32::from_le_bytes(*b"P010"))
+    } else {
+        (PixelFormat::Nv12, u32::from_le_bytes(*b"NV12"))
+    };
+    let dim = (PROBE_DIM, PROBE_DIM);
+    let picture = planar_probe_picture(ten_bit);
+    let Some(buf) = planar_probe::paint(node, modifier, ten_bit, dim, &picture) else {
+        return false;
+    };
+    let (Ok(mut enc), Ok(fd)) = (probe_session(codec, ten_bit), buf.fd.try_clone()) else {
+        return false;
+    };
+    let [luma, chroma] = buf.planes;
+    let frame = CapturedFrame {
+        provenance: Default::default(),
+        width: PROBE_DIM,
+        height: PROBE_DIM,
+        pts_ns: 0,
+        format,
+        payload: FramePayload::Dmabuf(pf_frame::DmabufFrame {
+            fd,
+            fourcc,
+            modifier,
+            offset: luma.0,
+            stride: luma.1,
+            plane1: Some(chroma),
+            hold: None,
+            health: pf_zerocopy::zero_copy_health(modifier ^ u64::from(fourcc)),
+            rebuild: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+        cursor: None,
+    };
+    if enc.submit(&frame).is_err() {
+        return false;
+    }
+    let plane = |(offset, stride)| ExportedPlane {
+        fd: buf.fd.as_raw_fd(),
+        offset,
+        stride,
+    };
+    match probe_read_back(node, fourcc, modifier, &[plane(luma), plane(chroma)]) {
+        Ok(None) => true,
+        Ok(Some(OffLevel { x, y, got, want })) => {
+            tracing::info!(
+                fourcc = format_args!("{fourcc:#010x}"),
+                modifier = format_args!("{modifier:#x}"),
+                x,
+                y,
+                got,
+                want,
+                "VAAPI capture modifier refused: the planar picture reads back wrong"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::info!(
+                modifier = format_args!("{modifier:#x}"),
+                error = %format!("{e:#}"),
+                "VAAPI capture modifier refused: the planar read-back did not run"
+            );
+            false
+        }
+    }
 }
 
 /// Whether the host's render node offers an encode entrypoint for `codec`
@@ -469,10 +900,14 @@ impl Encoder for NativeVaapiEncoder {
             self.params.width,
             self.params.height
         );
+        self.reopen_if_due()?;
         if self.session.is_none() {
             self.open_session()?;
         }
         let session = self.session.as_mut().expect("opened above");
+        if let Some(wire_index) = self.wire_index.take() {
+            self.wire_offset = i64::from(wire_index) - session.next_wire();
+        }
         let source_hold = match &frame.payload {
             FramePayload::Cpu(_) => {
                 let staged = self.ingest.stage(frame, Target::AsCaptured)?;
@@ -496,8 +931,8 @@ impl Encoder for NativeVaapiEncoder {
                 }
             }
             FramePayload::Cuda(_) => bail!(
-                "a CUDA frame reached the VAAPI encoder — that payload is NVENC-only; unset \
-                 PUNKTFUNK_ZEROCOPY or do not pin PUNKTFUNK_ENCODER=vaapi-native on an NVIDIA host"
+                "a CUDA frame reached the VAAPI encoder — that payload is NVENC-only; set \
+                 PUNKTFUNK_ZEROCOPY=0 or don't pin PUNKTFUNK_ENCODER=vaapi-native on an NVIDIA host"
             ),
             FramePayload::Pixelless => {
                 bail!("the VAAPI encoder needs pixels; got a pixel-less frame")
@@ -539,6 +974,9 @@ impl Encoder for NativeVaapiEncoder {
             }
             (None, None) => session.encode(plan.refs == FrameRef::Idr)?,
         }
+        if plan.refs == FrameRef::Idr {
+            self.distrusted = None;
+        }
         // The picture is in: spend the plan. A failed encode above leaves the anchor, the
         // owed IDR and the wave as they were, and the retry plans the same frame.
         self.anchor = None;
@@ -569,9 +1007,7 @@ impl Encoder for NativeVaapiEncoder {
     /// The session numbers pictures from zero; the host's index is that plus an
     /// offset, re-learnt on every submit so a rebuild cannot desync the two.
     fn submit_indexed(&mut self, frame: &CapturedFrame, wire_index: u32) -> Result<()> {
-        if let Some(s) = &self.session {
-            self.wire_offset = i64::from(wire_index) - s.next_wire();
-        }
+        self.wire_index = Some(wire_index);
         self.submit(frame)
     }
 
@@ -604,8 +1040,8 @@ impl Encoder for NativeVaapiEncoder {
 
     /// The slot plan on the session's trusted slots, in the host's wire domain:
     /// taint what the loss touched, anchor the next picture on the newest older
-    /// one. With none, a wave answers. `false` when the session cannot wave either —
-    /// the caller keyframes.
+    /// one. With none, or while distrusted, a wave answers. `false` when the session
+    /// cannot wave either — the caller keyframes.
     fn invalidate_ref_frames(&mut self, first: i64, last: i64) -> bool {
         if first < 0 || last < first {
             return false;
@@ -620,7 +1056,18 @@ impl Encoder for NativeVaapiEncoder {
             .collect();
         let plan = plan_slot_recovery(&refs, first, self.reference_floor.as_ref());
         session.distrust(plan.tainted);
-        self.anchor = plan.anchor.map(|(slot, _)| slot);
+        // A frame coded since the distrust decoded clean at the client: its chain is whole.
+        if self
+            .distrusted
+            .zip(self.confirmed)
+            .is_some_and(|(at, c)| c.last >= at)
+        {
+            self.distrusted = None;
+        }
+        self.anchor = plan
+            .anchor
+            .map(|(slot, _)| slot)
+            .filter(|_| self.distrusted.is_none());
         if self.anchor.is_some() {
             return true;
         }
@@ -659,51 +1106,31 @@ impl Encoder for NativeVaapiEncoder {
         self.reference_floor = acked;
     }
 
+    fn set_wave_heals(&mut self, heals: bool) {
+        self.waves.enabled = heals && rfi::wave_enabled();
+    }
+
     fn note_confirmed(&mut self, acked: Option<crate::Acked>) {
         self.confirmed = acked;
     }
 
+    /// The slots stay predicted from, so no IDR comes unasked: the loop owns that.
     fn distrust_references(&mut self) {
         // A pending anchor names a slot that is no longer trusted.
         self.anchor = None;
-        if let Some(s) = &mut self.session {
-            s.distrust_all();
+        if let Some(s) = &self.session {
+            self.distrusted = Some(s.next_wire() + self.wire_offset);
         }
     }
 
-    /// Collect the oldest finished picture. Sync mode waits the driver's surface
-    /// out; `pipelined` probes it, so an encode still running yields `None` and
-    /// the AU rides a tick behind instead of holding the loop.
+    /// The oldest finished picture. Sync mode waits the driver's surface out; `pipelined`
+    /// probes it, so an encode still running yields `None` and the AU rides a tick behind
+    /// instead of holding the loop.
     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
-        let Some(session) = &mut self.session else {
-            return Ok(None);
-        };
-        let Some(pic) = session.collect(!self.pipelined)? else {
-            return Ok(None);
-        };
-        // The hold rides `meta` through `collect`: the producer stays locked out of
-        // the source dmabuf until the encode that read it has synced.
-        let PendingMeta {
-            pts_ns,
-            mark,
-            source_hold: _hold,
-        } = self
-            .meta
-            .pop_front()
-            .expect("every enqueued picture queued its meta");
-        if let Some(f) = &mut self.dump {
-            use std::io::Write as _;
-            let _ = f.write_all(&pic.bytes);
+        if let Some(au) = self.drained.pop_front() {
+            return Ok(Some(au));
         }
-        Ok(Some(EncodedFrame {
-            data: pic.bytes,
-            pts_ns,
-            keyframe: pic.is_idr,
-            recovery_anchor: pic.recovery_anchor,
-            recovery_point: mark.point() && !pic.is_idr,
-            recovery_close: mark.close() && !pic.is_idr,
-            chunk_aligned: false,
-        }))
+        self.collect(!self.pipelined)
     }
 
     /// Probe instead of wait: under contention the AU rides a tick behind rather
@@ -713,13 +1140,10 @@ impl Encoder for NativeVaapiEncoder {
         self.pipelined
     }
 
-    /// Drop the session; the next submit reopens it with an IDR.
+    /// Drop the session and what it owed; the next submit reopens it with an IDR.
     fn reset(&mut self) -> bool {
-        self.session = None;
-        self.meta.clear();
-        self.anchor = None;
-        self.recovery = Recovery::default();
-        self.force_kf = true;
+        self.drained.clear();
+        self.drop_session();
         true
     }
 
@@ -787,6 +1211,100 @@ fn packed_rgb(staged: PixelFormat) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe read back as painted passes; one cell off its level by more than the slack
+    /// names that cell.
+    #[test]
+    fn the_probe_check_finds_a_cell_off_its_level() {
+        let pitch = PROBE_DIM as usize + 64;
+        let mut luma = vec![0u8; pitch * PROBE_DIM as usize];
+        for y in 0..PROBE_DIM {
+            for x in 0..PROBE_DIM {
+                luma[y as usize * pitch + x as usize] = probe_level(x, y);
+            }
+        }
+        assert_eq!(first_off_level(&luma, pitch), None);
+        luma[48 * pitch + 80] = probe_level(80, 48) + PROBE_SLACK;
+        assert_eq!(first_off_level(&luma, pitch), None, "within the slack");
+        luma[48 * pitch + 80] = probe_level(80, 48) + PROBE_SLACK + 1;
+        let want = probe_level(80, 48);
+        assert_eq!(
+            first_off_level(&luma, pitch),
+            Some(OffLevel {
+                x: 80,
+                y: 48,
+                got: want + PROBE_SLACK + 1,
+                want
+            })
+        );
+    }
+
+    /// Every row of cells holds every level, and gray packs the same in each 10-bit order.
+    #[test]
+    fn the_probe_paints_every_level_in_each_fourcc() {
+        let mut seen: Vec<u8> = (0..PROBE_DIM / PROBE_CELL)
+            .map(|cx| probe_level(cx * PROBE_CELL, 0))
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, PROBE_LEVELS);
+        assert_eq!(probe_gray(PixelFormat::Bgrx, 96), Some([96, 96, 96, 0xff]));
+        let ten = u32::from_le_bytes(probe_gray(PixelFormat::X2Rgb10, 255).unwrap());
+        assert_eq!(ten, 0xffff_ffff);
+        assert_eq!(
+            probe_gray(PixelFormat::X2Bgr10, 160),
+            probe_gray(PixelFormat::X2Rgb10, 160)
+        );
+        assert_eq!(probe_gray(PixelFormat::Nv12, 96), None);
+    }
+
+    /// Each packed-RGB capture candidate of this box's render node through the full proof,
+    /// with refusals logged. Ignored: needs a VAAPI device; run with `--nocapture`.
+    #[test]
+    #[ignore = "needs a VAAPI device"]
+    fn capture_candidates_prove_on_this_device() {
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter("pf_encode=info")
+            .try_init();
+        for fourcc in [vpp::DRM_FORMAT_XRGB8888, vpp::DRM_FORMAT_ARGB8888] {
+            let candidates = capture_candidates(fourcc);
+            let accepted = vaapi_capture_modifiers(fourcc, &candidates);
+            println!("{fourcc:#010x}: candidates {candidates:#x?} accepted {accepted:#x?}");
+            assert!(accepted.iter().all(|m| candidates.contains(m)));
+        }
+    }
+
+    /// The read-back catches a wrong read on real hardware: a probe painted in the first tiled
+    /// candidate, imported as the last, must leave a cell off its level. Ignored: needs a VAAPI
+    /// device with two tiled candidates.
+    #[test]
+    #[ignore = "needs a VAAPI device"]
+    fn the_read_back_catches_a_layout_read_as_another() {
+        let fourcc = vpp::DRM_FORMAT_XRGB8888;
+        let tiled: Vec<u64> = capture_candidates(fourcc)
+            .into_iter()
+            .filter(|&m| m != 0)
+            .collect();
+        let (Some(&painted), Some(&declared)) = (tiled.first(), tiled.last()) else {
+            panic!("no tiled candidate on this device");
+        };
+        assert_ne!(painted, declared, "needs two tiled candidates");
+        let node = pf_gpu::linux_render_node();
+        let bo = alloc_probe_bo(&node, fourcc, painted).expect("allocate the probe");
+        assert!(paint_probe(&bo, fourcc).expect("paint the probe"));
+        let plane = [ExportedPlane {
+            fd: bo.fd.as_raw_fd(),
+            offset: bo.offset,
+            stride: bo.stride,
+        }];
+        assert_eq!(
+            probe_read_back(&node, fourcc, painted, &plane).unwrap(),
+            None
+        );
+        let wrong = probe_read_back(&node, fourcc, declared, &plane).unwrap();
+        println!("{painted:#x} read as {declared:#x}: {wrong:?}");
+        assert!(wrong.is_some(), "a layout read as another passed");
+    }
 
     /// 24-bit CPU frames become 32-bit with an opaque alpha; 32-bit ones upload
     /// as they are.
@@ -895,8 +1413,49 @@ mod tests {
             "a rebuild starts with an IDR"
         );
     }
-    /// BGRX frame of horizontal bands scrolled down by `shift` rows, with a diagonal so no
-    /// two rows are alike: the encoder must reach for rows above to predict it.
+    /// A planned reopen on real silicon: the pictures in flight come out first and in
+    /// order, the new session opens on an IDR and counts from zero, and none is lost.
+    ///
+    /// `cargo test -p pf-encode native_vaapi_planned_reopen -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a real VAAPI device"]
+    fn native_vaapi_planned_reopen() {
+        let (w, h) = (320u32, 240u32);
+        let mut enc = NativeVaapiEncoder::open(
+            Codec::H264,
+            w,
+            h,
+            60,
+            4_000_000,
+            8,
+            ChromaFormat::Yuv420,
+            false,
+            true,
+            &Knobs::from_env(),
+        )
+        .expect("open");
+        for i in 0..2u32 {
+            enc.submit_indexed(&scroll_frame(w, h, i), 100 + i)
+                .expect("submit");
+        }
+        let mut due = Unspent::new(true);
+        while !due.due() {
+            due.note(1 << 24, 0);
+        }
+        enc.rate_unspent = Some(due);
+        enc.submit_indexed(&scroll_frame(w, h, 2), 102)
+            .expect("submit");
+        assert_eq!(enc.wire_offset, 102, "the new session counts from zero");
+        assert!(!enc.rate_unspent.is_some_and(|u| u.due()));
+        let mut keys = Vec::new();
+        while let Some(au) = enc.poll().expect("poll") {
+            keys.push(au.keyframe);
+        }
+        assert_eq!(keys, [true, false, true]);
+    }
+
+    /// BGRX frame `i` of `smoke_pattern::scroll_pattern`: rows band by luma and move `i`
+    /// frames' worth (down by default), so the encoder must reach for rows above to predict it.
     fn scroll_frame(w: u32, h: u32, i: u32) -> CapturedFrame {
         let buf = crate::smoke_pattern::scroll_pattern(w as usize, h as usize, i as usize);
         CapturedFrame {
@@ -1155,5 +1714,201 @@ mod tests {
         assert!(probe_can_encode(Codec::H265, true));
         assert!(!probe_can_encode(Codec::Av1, false));
         assert!(!probe_can_encode(Codec::H264, true));
+    }
+
+    /// A producer's planar picture in tight rows: luma, then chroma. Dark left half, bright
+    /// right half, and a coloured band over picture rows `h/4..h/2`.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    fn planar_picture(w: u32, h: u32, ten_bit: bool) -> Vec<u8> {
+        let sample = |v: u8| if ten_bit { vec![0, v] } else { vec![v] };
+        let luma = (0..h)
+            .flat_map(|_| (0..w).map(move |x| if x < w / 2 { 60 } else { 200 }))
+            .flat_map(sample);
+        let chroma = (0..h / 2).flat_map(move |cy| {
+            let band = (h / 8..h / 4).contains(&cy);
+            let pair = if band { [90, 180] } else { [128, 128] };
+            (0..w).map(move |i| pair[(i % 2) as usize])
+        });
+        luma.chain(chroma.flat_map(sample)).collect()
+    }
+
+    /// [`planar_picture`] as `modifier` lays it out, through the lane that hands it to the
+    /// encoder as imported: the first decoded picture's Y, U and V planes at 8 bits. LINEAR
+    /// puts chroma on the 16-row boundary gamescope puts it on.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    fn direct_planar(
+        codec: Codec,
+        (w, h): (u32, u32),
+        ten_bit: bool,
+        modifier: u64,
+    ) -> [Vec<u8>; 3] {
+        use crate::test_dmabuf::{decode_first, LinearDmabuf};
+        let node = pf_gpu::linux_render_node();
+        let tight = planar_picture(w, h, ten_bit);
+        let (fmt, fourcc, depth) = if ten_bit {
+            (PixelFormat::P010, b"P010", 10u8)
+        } else {
+            (PixelFormat::Nv12, b"NV12", 8)
+        };
+        let stride = w * u32::from(depth.div_ceil(8));
+        let luma_len = (stride * h) as usize;
+        // Held to the end: each frame is a dup of one of these.
+        let (linear, tiled);
+        let frame = if modifier == 0 {
+            let chroma_row = h.next_multiple_of(16);
+            let mut bytes = tight[..luma_len].to_vec();
+            bytes.resize((stride * chroma_row) as usize, 0);
+            bytes.extend_from_slice(&tight[luma_len..]);
+            let vendor = pf_gpu::enumerate()
+                .iter()
+                .find(|g| g.handle.render_node.as_deref() == Some(node.as_path()))
+                .map(|g| g.vendor_id)
+                .expect("the render node's GPU");
+            linear = LinearDmabuf::on(vendor, &bytes);
+            linear.planar_frame(fmt, fourcc, (w, h), stride, chroma_row * stride)
+        } else {
+            tiled = crate::planar_probe::paint(&node, modifier, ten_bit, (w, h), &tight)
+                .expect("the node's Vulkan device has that planar image");
+            let mut frame = linear_frame_shell(fmt, fourcc, (w, h), &tiled.fd);
+            if let FramePayload::Dmabuf(d) = &mut frame.payload {
+                d.modifier = modifier;
+                (d.offset, d.stride) = tiled.planes[0];
+                d.plane1 = Some(tiled.planes[1]);
+            }
+            frame
+        };
+        let mut enc = NativeVaapiEncoder::open(
+            codec,
+            w,
+            h,
+            60,
+            20_000_000,
+            depth,
+            ChromaFormat::Yuv420,
+            false,
+            false,
+            &Knobs::from_env(),
+        )
+        .expect("open");
+        enc.submit(&frame).expect("submit");
+        let stream = enc.poll().expect("poll").expect("an AU").data;
+        let name = format!("pf-direct-{codec:?}-{depth}-{modifier:x}");
+        let raw = decode_first(
+            &stream,
+            &name,
+            if ten_bit { "yuv420p10le" } else { "yuv420p" },
+        );
+        let eight: Vec<u8> = if ten_bit {
+            raw.chunks_exact(2)
+                .map(|p| (u16::from_le_bytes([p[0], p[1]]) >> 2) as u8)
+                .collect()
+        } else {
+            raw
+        };
+        let (luma, chroma) = ((w * h) as usize, (w * h / 4) as usize);
+        assert_eq!(eight.len(), luma + 2 * chroma, "{name}: one 4:2:0 picture");
+        [
+            eight[..luma].to_vec(),
+            eight[luma..luma + chroma].to_vec(),
+            eight[luma + chroma..].to_vec(),
+        ]
+    }
+
+    /// A held dmabuf frame over `fd`, its layout left for the caller to fill.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    fn linear_frame_shell(
+        fmt: PixelFormat,
+        fourcc: &[u8; 4],
+        (w, h): (u32, u32),
+        fd: &std::os::fd::OwnedFd,
+    ) -> CapturedFrame {
+        CapturedFrame {
+            provenance: Default::default(),
+            width: w,
+            height: h,
+            pts_ns: 0,
+            format: fmt,
+            payload: FramePayload::Dmabuf(pf_frame::DmabufFrame {
+                fd: fd.try_clone().expect("dup"),
+                fourcc: u32::from_le_bytes(*fourcc),
+                modifier: 0,
+                plane1: None,
+                offset: 0,
+                stride: 0,
+                hold: Some(std::sync::Arc::new(())),
+                health: pf_zerocopy::zero_copy_health(0x5003),
+                rebuild: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            cursor: None,
+        }
+    }
+
+    /// The decoded [`planar_picture`]: its luma edge in one column on every row, its colour
+    /// on the band's rows and on no others. A misread pitch walks the edge; chroma read from
+    /// another row moves the band.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    fn assert_planar_picture(name: &str, [y, u, v]: &[Vec<u8>; 3], w: u32, h: u32) {
+        let (w, h) = (w as usize, h as usize);
+        for row in [8, h / 2, h - 8] {
+            let edge = (0..w).find(|&x| y[row * w + x] > 128);
+            assert_eq!(edge, Some(w / 2), "{name}: luma edge on row {row}");
+        }
+        let (cw, ch) = (w / 2, h / 2);
+        let near = |got: u8, want: i32| (i32::from(got) - want).abs() <= 16;
+        for (row, (want_u, want_v)) in [
+            (ch / 4 - 6, (128, 128)),
+            (ch / 4 + 6, (90, 180)),
+            (ch / 2 - 6, (90, 180)),
+            (ch / 2 + 6, (128, 128)),
+            (ch - 1, (128, 128)),
+        ] {
+            let (got_u, got_v) = (u[row * cw + cw / 4], v[row * cw + cw / 4]);
+            assert!(
+                near(got_u, want_u) && near(got_v, want_v),
+                "{name}: chroma row {row} is ({got_u}, {got_v}), want ({want_u}, {want_v})"
+            );
+        }
+    }
+
+    /// Every layout the host offers a producer's own picture in decodes as the picture: at
+    /// both depths, at a height off the 16-row grid and one on it. On Intel's full entrypoint
+    /// that is the tiled layouts, and a ten-bit offer without LINEAR.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    #[test]
+    #[ignore = "needs a real VAAPI device and ffmpeg"]
+    fn every_offered_planar_layout_decodes_as_the_picture() {
+        for (codec, ten_bit) in [
+            (Codec::H264, false),
+            (Codec::H265, false),
+            (Codec::H265, true),
+        ] {
+            let offer = planar_capture_modifiers(codec, ten_bit);
+            eprintln!("{codec:?} ten_bit={ten_bit}: offer {offer:x?}");
+            for modifier in offer {
+                for (w, h) in [(1920, 1080), (1280, 720)] {
+                    let name = format!("{codec:?} ten_bit={ten_bit} {modifier:#x} {w}x{h}");
+                    let planes = direct_planar(codec, (w, h), ten_bit, modifier);
+                    assert_planar_picture(&name, &planes, w, h);
+                }
+            }
+        }
+    }
+
+    /// The full entrypoint reads a LINEAR P010 as if it were tiled, so the offer leaves it
+    /// out there; the picture it would have made is not the picture.
+    #[cfg(any(feature = "nvenc", feature = "vulkan-encode"))]
+    #[test]
+    #[ignore = "needs an Intel VAAPI device on its full entrypoint, and ffmpeg"]
+    fn the_full_entrypoint_misreads_a_linear_p010() {
+        assert!(
+            reads_tiled_only(Codec::H265, true),
+            "not the full entrypoint"
+        );
+        assert!(!planar_capture_modifiers(Codec::H265, true).contains(&0));
+        let (w, h) = (1280, 720);
+        let [y, _, _] = direct_planar(Codec::H265, (w, h), true, 0);
+        let row = (h / 2 * w) as usize;
+        let edge = (0..w as usize).find(|&x| y[row + x] > 128);
+        assert_ne!(edge, Some(w as usize / 2), "the driver reads it right now");
     }
 }

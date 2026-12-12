@@ -69,9 +69,10 @@ def _flatpak_ref() -> dict | None:
     """The installed client flatpak as ``{scope, branch, arch, app_id, ref}``, or None.
 
     ``ref`` names the branch in full (``io.unom.punktfunk//canary``): the remote publishes
-    ``stable`` and ``canary``, so flatpak refuses an unqualified ref even with one branch
-    installed. With both installed, ``stable`` wins, because that is what a plain ``flatpak run``
-    starts. ``app_id`` is :data:`LEGACY_APP_ID` only when that is all the box has.
+    ``stable`` and ``canary`` with no default branch, so ``flatpak remote-info`` refuses an
+    unqualified ref even with one branch installed. With both installed this picks ``stable``;
+    a plain ``flatpak run`` starts the last-installed branch, so :func:`_client_argv` pins
+    ``--branch=``. ``app_id`` is :data:`LEGACY_APP_ID` only when that is all the box has.
 
     Read off the installed tree, not ``flatpak list``: every headless call passes through here.
     ``active`` marks a deployed branch. The arch comes from the tree too, because Decky's Python
@@ -162,8 +163,8 @@ def _flatpak_env() -> dict:
     """The user-session environment for a client run from the backend, which may not inherit it.
     Right for a native client too: it needs the same HOME and library-path repair."""
     env = dict(os.environ)
-    # Decky is a PyInstaller binary: its bundled libs (an older libssl) lead LD_LIBRARY_PATH, and
-    # the flatpak's libcurl needs the system libssl's OPENSSL_3.3.0. Restore the value PyInstaller
+    # Decky is a PyInstaller binary: its bundled libssl leads LD_LIBRARY_PATH and can be older
+    # than the system libssl the flatpak binary's libcurl needs. Restore the value PyInstaller
     # saved as <VAR>_ORIG, or drop the var so the loader uses system libraries.
     for var in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
         orig = env.pop(f"{var}_ORIG", None)
@@ -192,11 +193,12 @@ async def _exec(
     stdin_text: str | None = None,
     merge_stderr: bool = False,
     env_extra: dict[str, str] | None = None,
-) -> tuple[int, str, str]:
-    """Run ``argv`` in the user-session env: ``(returncode, stdout, stderr)``, decoded.
-    ``(-1, "", "")`` when ``argv`` is empty (nothing installed), or the call errors or times out.
-    ``merge_stderr`` folds stderr into stdout, ``env_extra`` adds to the environment. A timed-out
-    child is killed and reaped, so its pipes close with it."""
+    text: bool = True,
+) -> tuple[int, str | bytes, str]:
+    """Run ``argv`` in the user-session env: ``(returncode, stdout, stderr)``, decoded; stdout
+    stays bytes with ``text=False``. ``(-1, "", "")`` when ``argv`` is empty (nothing installed),
+    or the call errors or times out. ``merge_stderr`` folds stderr into stdout, ``env_extra`` adds
+    to the environment. A timed-out child is killed and reaped, so its pipes close with it."""
     if not argv:
         return -1, "", ""
     proc = None
@@ -213,7 +215,7 @@ async def _exec(
         rc = proc.returncode if proc.returncode is not None else -1
         return (
             rc,
-            (out or b"").decode("utf-8", "replace"),
+            (out or b"").decode("utf-8", "replace") if text else (out or b""),
             (err or b"").decode("utf-8", "replace"),
         )
     except asyncio.TimeoutError:
@@ -287,6 +289,19 @@ def _stdout_json(out: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _said(out: str, err: str) -> dict:
+    """What a verb that acts told us, under ``--json``: ``{outcome, reason?}``, the id the panel
+    words and the cause in the CLI's own words. From a client too old for the flag, or a failure
+    before the verb ran, only its last line is left: ``{notice}``."""
+    data = _stdout_json(out)
+    outcome = data.get("outcome")
+    if isinstance(outcome, str):
+        reason = data.get("reason")
+        return {"outcome": outcome, **({"reason": reason} if isinstance(reason, str) else {})}
+    lines = (out.strip() or err.strip()).splitlines()
+    return {"notice": lines[-1] if lines else ""}
+
+
 _REJECT_TOKEN = re.compile(r"[a-z]+(-[a-z]+)*")
 
 
@@ -339,6 +354,15 @@ def _paired_fp(out: str) -> str:
     return ""
 
 
+def _host_ref(addr: str, port: int) -> str:
+    """``addr:port`` as the CLI reads it. An IPv6 literal goes in brackets: bare, its last group
+    would read as the port."""
+    addr = str(addr).strip()
+    if ":" in addr and not addr.startswith("["):
+        addr = f"[{addr}]"
+    return f"{addr}:{int(port)}"
+
+
 def _pair_failure(rc: int, out: str, err: str, fallback: str) -> dict:
     """A failed ``pair`` as the panel gets it: the exit-code error (``unreachable`` when the
     ``--json`` answer says the host never replied, which exit 3 alone cannot), the host's
@@ -357,7 +381,8 @@ def _pair_failure(rc: int, out: str, err: str, fallback: str) -> dict:
 async def discover() -> dict:
     """The LAN's hosts (``punktfunk discover --json``): ``{ok, hosts: [{name, addr, port, fp,
     pair, id, mgmt, os, saved, paired}]}``. 12 s covers a cold flatpak start on top of the CLI's
-    3 s browse. A client with the verb never exits 5 from it, so 5 is ``client-outdated``."""
+    browse (``DISCOVER_DEFAULT_SECS``). A client with the verb never exits 5 from it, so 5 is
+    ``client-outdated``."""
     return await _cli_json(["discover", "--json"], timeout=12.0, outdated_rc=(5,))
 
 
@@ -379,7 +404,7 @@ async def pair(addr: str, port: int, pin: str, name: str) -> dict:
     """
     rc, out, err = await _run_cli(
         [
-            "pair", f"{addr}:{int(port)}",
+            "pair", _host_ref(addr, port),
             "--pin", "-",
             "--name", name,
             "--json",
@@ -396,17 +421,17 @@ async def pair(addr: str, port: int, pin: str, name: str) -> dict:
 async def request_access(addr: str, port: int, name: str, fp: str) -> dict:
     """No-PIN pairing (``punktfunk pair <addr:port> --request-access --name LABEL --fp HEX``).
 
-    Waits up to ~185 s for the host's operator, pinned to ``fp``, the fingerprint the host
-    advertised and :func:`trust_host` saved. Without it the CLI takes the newest record at the
-    address, which at a dual-boot box can be the other OS. Never streams. Same result as
-    :func:`pair`, plus ``bad-fingerprint`` for an ``fp`` that is not 64 hex digits. A client too
-    old for the flag asks for a PIN and exits 6, which a current one never does here:
-    ``client-outdated``.
+    Waits for the host's operator (``REQUEST_ACCESS_TIMEOUT`` in ``pf_client_core``), pinned to
+    ``fp``, the fingerprint the host advertised and :func:`trust_host` saved. Without it the CLI
+    takes the newest record at the address, which at a dual-boot box can be the other OS. Never
+    streams. Same result as :func:`pair`, plus ``bad-fingerprint`` for an ``fp`` that is not 64
+    hex digits. A client too old for the flag asks for a PIN and exits 6, which a current one
+    never does here: ``client-outdated``.
     """
     fp = str(fp).strip()
     if fp and not re.fullmatch(r"[0-9a-fA-F]{64}", fp):
         return {"ok": False, "error": "bad-fingerprint", "detail": "bad host fingerprint"}
-    args = ["pair", f"{addr}:{int(port)}", "--request-access", "--name", name, "--json"]
+    args = ["pair", _host_ref(addr, port), "--request-access", "--name", name, "--json"]
     if fp:
         args += ["--fp", fp]
     rc, out, err = await _run_cli(args, timeout=200.0)
@@ -430,12 +455,11 @@ async def trust_host(addr: str, port: int, fp: str, name: str) -> dict:
     """Step 1 of request access: save the host pinned to the fingerprint it ADVERTISED, unpaired
     (``punktfunk hosts add <addr:port> --fp <hex> --name <label>``).
 
-    The launch that follows pins the same fingerprint, so the 185 s wait for an operator cannot be
+    The launch that follows pins the same fingerprint, so the wait for an operator cannot be
     answered by an impostor. Idempotent; a DIFFERENT fingerprint comes back ``refused`` and is
-    never overwritten. The only write this backend makes to the client's store, and the CLI makes
-    it.
+    never overwritten. The CLI makes the write; this backend never opens the client's store.
     """
-    args = ["hosts", "add", f"{addr}:{int(port)}", "--fp", fp.strip()]
+    args = ["hosts", "add", _host_ref(addr, port), "--fp", fp.strip()]
     if name.strip():
         args += ["--name", name.strip()]
     rc, _out, err = await _run_cli(args, timeout=20.0)
@@ -468,9 +492,10 @@ async def profiles(ref: str) -> dict:
 
 
 async def wake(ref: str) -> dict:
-    """Wake a saved host and wait for it (``punktfunk wake <host-ref> --wait``): a packet every
-    6 s, up to 90 s. ``{ok: True}`` once it answers; ``unresolved`` when no MAC is known,
-    ``unreachable`` when it never came up. A flag-shaped ref is refused, as in :func:`library`."""
+    """Wake a saved host and wait for it (``punktfunk wake <host-ref> --wait``), which resends
+    every ``WAKE_RESEND_SECS`` and gives up after ``WAKE_TIMEOUT_SECS`` (``pf_client_core``).
+    ``{ok: True}`` once it answers; ``unresolved`` when no MAC is known, ``unreachable`` when it
+    never came up. A flag-shaped ref is refused, as in :func:`library`."""
     ref = str(ref).strip()
     if not ref or ref.startswith("-"):
         return {"ok": False, "error": "unresolved"}
@@ -495,18 +520,17 @@ _ACTION_ID = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
 
 
 async def run_action(ref: str, action_id: str) -> dict:
-    """Run one of the host's actions (``punktfunk actions <host-ref> --run ID``): ``{ok, notice}``,
-    the notice the CLI's sentence either way. A flag-shaped ref or a malformed id is ``{ok:
-    False, error: "unresolved"}`` with no notice, never handed to the CLI."""
+    """Run one of the host's actions (``punktfunk actions <host-ref> --run ID --json``): ``{ok,
+    outcome, reason?}``, the outcome ``sent`` or ``failed``, else ``{ok, notice}`` (see
+    :func:`_said`). A flag-shaped ref or a malformed id is ``{ok: False, error: "unresolved"}``,
+    never handed to the CLI."""
     ref, action_id = str(ref).strip(), str(action_id).strip()
     if not ref or ref.startswith("-") or not _ACTION_ID.fullmatch(action_id):
         return {"ok": False, "error": "unresolved"}
-    rc, out, err = await _run_cli(["actions", ref, "--run", action_id], timeout=20.0)
-    lines = (out.strip() or err.strip()).splitlines()
-    notice = lines[-1] if lines else ""
+    rc, out, err = await _run_cli(["actions", ref, "--run", action_id, "--json"], timeout=20.0)
     if rc == 0:
-        return {"ok": True, "notice": notice}
-    return {"ok": False, "error": _cli_error(rc), "notice": notice}
+        return {"ok": True, **_said(out, err)}
+    return {"ok": False, "error": _cli_error(rc), **_said(out, err)}
 
 
 async def screens(ref: str) -> dict:

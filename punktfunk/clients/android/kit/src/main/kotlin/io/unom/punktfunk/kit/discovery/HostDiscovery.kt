@@ -27,16 +27,21 @@ data class DiscoveredHost(
     // TXT "mgmt" — the management-API port the library is served on, distinct from `port` (the
     // native QUIC plane). null on an older host / older native lib, meaning "assume 47990".
     val mgmtPort: Int? = null,
+    // TXT "pq" — the SHA-256 of the host's ML-DSA-87 certificate, which a saved host's pin moves
+    // to. null from a host that has none; advisory like `fingerprint`, and only ever compared.
+    val pq: String? = null,
 )
 
 /** Field separator the native browse uses inside one record (ASCII Unit Separator). */
 private const val FIELD_SEP = '\u001F'
 
 /**
- * Parse one record from [NativeBridge.nativeDiscoveryPoll] (`key␟name␟addr␟port␟fp␟pair␟mac␟os␟mgmt`),
- * or null if it's malformed. Fields past the 6th are optional — an older native lib omits them
- * (`mac` 7th, `os` 8th). Pure — unit-tested without Android (see ParseRecordTest). The native side
- * already applied the protocol gate and address selection, so this is just field marshaling.
+ * Parse one record from [NativeBridge.nativeDiscoveryPoll]
+ * (`key␟name␟addr␟port␟fp␟pair␟mac␟os␟mgmt␟pq`), or null if it's malformed. Fields past the 6th
+ * are optional — an older native lib omits them (`mac` 7th, `os` 8th, `mgmt` 9th, `pq` 10th).
+ * Pure — unit-tested without Android (see ParseRecordTest). The
+ * native side already applied the protocol gate and address selection, so this is just field
+ * marshaling.
  */
 fun parseHostRecord(record: String): DiscoveredHost? {
     val f = record.split(FIELD_SEP)
@@ -57,19 +62,21 @@ fun parseHostRecord(record: String): DiscoveredHost? {
         // 9th field, absent on an older native lib. `0` (and anything out of range) means "not
         // advertised" → null, and the caller falls back to 47990.
         mgmtPort = if (f.size > 8) f[8].toIntOrNull()?.takeIf { it in 1..65535 } else null,
+        pq = f.getOrNull(9)?.ifBlank { null },
     )
 }
 
 /**
  * Reduce a raw `os` TXT value to the trusted grammar (pf-client-core's `sanitize_os`, mirrored):
  * lowercase slash-separated tokens of `[a-z0-9._-]`, each ≤ 32 chars, at most 5. mDNS is
- * unauthenticated input; a value that sanitizes to nothing becomes "" (no icon, like an older host).
+ * unauthenticated input; a token of dots alone is dropped, and a value that sanitizes to nothing
+ * becomes "" (no icon, like an older host).
  */
 fun sanitizeOsChain(raw: String): String =
     raw.lowercase()
         .split('/')
         .map { token -> token.filter { it in 'a'..'z' || it in '0'..'9' || it in "._-" }.take(32) }
-        .filter { it.isNotEmpty() }
+        .filter { token -> token.any { it != '.' } }
         .take(5)
         .joinToString("/")
 
@@ -104,7 +111,7 @@ fun osIconTokens(chain: String): List<String> =
  *
  * We hold a Wi-Fi [WifiManager.MulticastLock] for the browse lifetime — raw multicast *reception*
  * needs it. (The Android emulator's SLIRP NAT drops multicast, so on the emulator discovery starts
- * but never finds a LAN host — same as before; that's the network, not the API.)
+ * but never finds a LAN host; that's the network, not the API.)
  *
  * The daemon's sockets belong to the interface they were built on. A TV that moves from Wi-Fi to
  * Ethernet never backgrounds the app, so nothing else would rebuild them: the default-network

@@ -1,6 +1,6 @@
 //! Video decode: reassembled access units → frames for the presenter.
 //!
-//! Ladder: Vulkan Video, D3D11VA/VAAPI, then openh264 or rav1d. The order per
+//! Ladder: Vulkan Video, D3D11VA/VAAPI, V4L2, then openh264 or rav1d. The order per
 //! platform and GPU vendor is `video_ladder`; [`Decoder::new`] walks it and a rung
 //! that keeps failing demotes along it. [`native_evidence`] records which
 //! pairs have hardware validation; [`native_rung_admitted`] yields an unverified
@@ -36,7 +36,7 @@ pub use crate::video_color::{csc_rows, ColorDesc};
 use crate::video_ladder::{demotions, ladder, Note, Os, Step};
 use crate::video_rung::Rung;
 /// Re-export so SESSION (and its tests) can name the refusal by type.
-/// The module stays private, like every other backend.
+/// The module stays private.
 pub use crate::video_software::NoSoftwareRung;
 use crate::video_software::SoftwareDecoder;
 /// Defined in [`crate::video_types`] so `d3d11va` can name them without this
@@ -62,6 +62,9 @@ pub struct DecodedFrame {
     /// Local wall (ns) when the decoder emitted this image (`decoded` stage).
     /// The presenter subtracts it from its paintable-set stamp for `display`.
     pub decoded_ns: u64,
+    /// Local wall (ns) when the decoder call returned, its pixels maybe still on the GPU:
+    /// where Moonlight's frame queue delay starts.
+    pub returned_ns: u64,
     /// The host re-encoded the picture already sent (`USER_FLAG_REPEAT`): nothing new.
     pub repeat: bool,
     pub image: DecodedImage,
@@ -81,12 +84,12 @@ pub enum DecodedImage {
     /// CAPTURE buffer. [`DmabufFrame::path`] names which for `stats:`.
     #[cfg(target_os = "linux")]
     NativeDmabuf(DmabufFrame),
-    /// D3D11VA shareable NT-handle texture the presenter imports
-    /// (`VK_KHR_external_memory_win32`) on GPUs without Vulkan Video.
+    /// A D3D11VA picture: a shareable NT-handle texture the Vulkan presenter imports
+    /// (`VK_KHR_external_memory_win32`), or a pool slice the D3D11 presenter samples.
     #[cfg(windows)]
     D3d11(crate::video_d3d11::D3d11Frame),
-    /// Three R8 plane views on the presenter's device, fence-complete, GENERAL.
-    /// Planar CSC samples them as BT.709 limited (the codec's colour contract).
+    /// Three plane views (R8, or R16 at 10-bit) on the presenter's device, fence-complete,
+    /// GENERAL. Planar CSC samples them with the frame's own `color`.
     #[cfg(all(any(target_os = "linux", windows), feature = "pyrowave"))]
     PyroWave(crate::video_pyrowave::PyroWavePlanarFrame),
     /// pf-vkdecode image + plane views already on the presenter's device.
@@ -174,8 +177,8 @@ impl ReleaseGuard<NativeReleaseToken> {
     }
 }
 
-/// One natively decoded frame (pf-vkdecode). Raw `u64` handles; this crate
-/// stays ash-free. Valid until the guard drops AND `generation` is current.
+/// One natively decoded frame (pf-vkdecode). Raw `u64` handles, no ash types.
+/// Valid until the guard drops AND `generation` is current.
 /// The backend keeps the decoder alive until every shipped token returns.
 pub struct NativeVkFrame {
     /// Raw `VkImage`; the picture occupies array layer [`Self::layer`].
@@ -263,7 +266,7 @@ impl DecodedImage {
     }
 
     /// Corroboration for `USER_FLAG_RECOVERY_ANCHOR`. Only a rung that planned the
-    /// AU knows its references: native Vulkan, native VAAPI, and native D3D11 answer.
+    /// AU knows its references: native Vulkan, VAAPI, V4L2 and D3D11 answer.
     /// The CPU and PyroWave rungs report
     /// [`punktfunk_core::reanchor::AnchorEvidence::Unavailable`] — silence is not refutation.
     pub fn anchor_evidence(&self) -> punktfunk_core::reanchor::AnchorEvidence {
@@ -376,7 +379,7 @@ impl CpuPlanarFrame {
         }
     }
 
-    /// Copy strided I420 into one tightly-packed allocation.
+    /// Copy strided I420 into one tightly-packed allocation, writing each byte once.
     ///
     /// Refuses rather than truncates: a short plane is a geometry disagreement,
     /// and reading the rows that are there would paint uninitialized memory.
@@ -393,9 +396,8 @@ impl CpuPlanarFrame {
         let (cw, ch) = Self::chroma_dims(width, height);
         let dims = [(width, height), (cw, ch), (cw, ch)];
         let total: usize = dims.iter().map(|(w, h)| *w as usize * *h as usize).sum();
-        let mut data = vec![0u8; total];
+        let mut data = Vec::with_capacity(total);
         let mut offsets = [0usize; 3];
-        let mut at = 0usize;
         for i in 0..3 {
             let (w, h) = (dims[i].0 as usize, dims[i].1 as usize);
             anyhow::ensure!(
@@ -409,11 +411,10 @@ impl CpuPlanarFrame {
                 planes[i].len(),
                 strides[i]
             );
-            offsets[i] = at;
+            offsets[i] = data.len();
             for row in 0..h {
                 let src = row * strides[i];
-                data[at..at + w].copy_from_slice(&planes[i][src..src + w]);
-                at += w;
+                data.extend_from_slice(&planes[i][src..src + w]);
             }
         }
         Ok(CpuPlanarFrame {
@@ -428,45 +429,31 @@ impl CpuPlanarFrame {
         })
     }
 
-    /// Take three already tight planes. Refuses a plane whose length is not
-    /// its size: uploading it would shear the picture.
+    /// Take one buffer of tight planes: Y, then Cb, then Cr. Refuses a buffer
+    /// whose length is not the planes' sum: uploading it would shear the picture.
     #[cfg(target_os = "linux")]
-    pub(crate) fn from_planes(
+    pub(crate) fn from_tight(
         width: u32,
         height: u32,
-        planes: [Vec<u8>; 3],
+        data: Vec<u8>,
         color: ColorDesc,
         keyframe: bool,
         path: &'static str,
     ) -> Result<CpuPlanarFrame> {
-        let (cw, ch) = Self::chroma_dims(width, height);
-        let sizes = [
-            width as usize * height as usize,
-            cw as usize * ch as usize,
-            cw as usize * ch as usize,
-        ];
         anyhow::ensure!(width > 0 && height > 0, "empty picture {width}x{height}");
-        let mut offsets = [0usize; 3];
-        let mut at = 0usize;
-        for i in 0..3 {
-            anyhow::ensure!(
-                planes[i].len() == sizes[i],
-                "plane {i}: {} bytes for a {} byte plane",
-                planes[i].len(),
-                sizes[i]
-            );
-            offsets[i] = at;
-            at += sizes[i];
-        }
-        let [mut data, cb, cr] = planes;
-        data.reserve_exact(sizes[1] + sizes[2]);
-        data.extend_from_slice(&cb);
-        data.extend_from_slice(&cr);
+        let (cw, ch) = Self::chroma_dims(width, height);
+        let (luma, chroma) = (width as usize * height as usize, cw as usize * ch as usize);
+        anyhow::ensure!(
+            data.len() == luma + 2 * chroma,
+            "{} bytes for a {} byte {width}x{height} picture",
+            data.len(),
+            luma + 2 * chroma
+        );
         Ok(CpuPlanarFrame {
             width,
             height,
             data,
-            offsets,
+            offsets: [0, luma, luma + chroma],
             color,
             keyframe,
             recovery: punktfunk_core::reanchor::LocalRecovery::NONE,
@@ -476,9 +463,9 @@ impl CpuPlanarFrame {
 }
 
 /// GPU frame: dmabuf fds + plane layout for the Vulkan importer
-/// (`pf-presenter::dmabuf`). Fds belong to `guard`'s mapped DRM frame; valid
-/// until the guard drops. Tiled addressing is defined over the coded extent;
-/// the importer crops sampling to the visible picture.
+/// (`pf-presenter::dmabuf`). Fds belong to `guard`; valid until it drops.
+/// Tiled addressing is defined over the coded extent; the importer crops
+/// sampling to the visible picture.
 #[cfg(target_os = "linux")]
 pub struct DmabufFrame {
     /// Visible picture extent.
@@ -488,8 +475,8 @@ pub struct DmabufFrame {
     /// the presenter crops it to the visible picture.
     pub coded_width: u32,
     pub coded_height: u32,
-    /// Combined DRM fourcc of the whole surface (NV12 for 8-bit VAAPI), from the
-    /// decoder's software format — not the per-plane component formats.
+    /// Combined DRM fourcc of the whole surface (NV12 for 8-bit VAAPI), not the
+    /// per-plane component formats.
     pub fourcc: u32,
     pub modifier: u64,
     pub planes: Vec<DmabufPlane>,
@@ -617,7 +604,7 @@ fn clears_demotion_streak(delivered: bool, concealed: bool) -> bool {
 }
 
 /// `VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR` — raw flag in
-/// [`VulkanDecodeDevice::decode_video_caps`] (this crate stays ash-free).
+/// [`VulkanDecodeDevice::decode_video_caps`] (plain integers, no ash types).
 pub(crate) const VIDEO_CODEC_OP_DECODE_H264: u32 = 0x0000_0001;
 /// `VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR`.
 pub(crate) const VIDEO_CODEC_OP_DECODE_H265: u32 = 0x0000_0002;
@@ -783,7 +770,7 @@ fn report_au_fault_env(native_rung: bool) {
         Some(_) if native_rung => {}
         Some(_) => tracing::warn!(
             value = %spec,
-            "PUNKTFUNK_AU_FAULT is armed, but this session is NOT on the native \
+            "PUNKTFUNK_AU_FAULT is armed, but this session isn't on the native \
              Vulkan rung — no AU will be corrupted and no detector will fire"
         ),
         None => tracing::warn!(
@@ -891,7 +878,7 @@ impl Decoder {
                 stored,
                 using = choice,
                 "the decoder preference named libavcodec's rung, which no longer exists \
-                 (M10 removed FFmpeg from the client) — using the native rung for the \
+                 (the client no longer ships FFmpeg) — using the native rung for the \
                  same hardware path"
             );
         }
@@ -957,9 +944,14 @@ impl Decoder {
     }
 
     /// Newest planned decode-order ordinal — the freeze watermark
-    /// ([`NativeVkFrame::decode_order`]). 0 on lanes with no bitstream parser (and no local recovery).
+    /// ([`NativeVkFrame::decode_order`]). 0 on a rung that stamps none.
     pub fn decode_order(&self) -> u64 {
         self.rung.decode_order()
+    }
+
+    /// Frames were lost ahead of the next AU: a rung that orders frames itself starts over.
+    pub fn lost_before(&mut self) {
+        self.rung.lost_before();
     }
 
     /// Open a PyroWave decoder: compute on the presenter's device.
@@ -1014,8 +1006,6 @@ impl Decoder {
         std::mem::take(&mut self.want_keyframe)
     }
 
-    /// Swap the rung in and reset the old one's health. One place so a call
-    /// site cannot forget [`Self::ran`] and loop the ladder.
     /// Run `wake` off the pump's thread as each hardware decode completes, so the pump
     /// can block for the next AU and the pixels at once ([`Rung::set_decode_wake`]).
     pub fn set_decode_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
@@ -1023,6 +1013,8 @@ impl Decoder {
         self.wake = Some(wake);
     }
 
+    /// Swap the rung in and reset the failure streak. One place so a call
+    /// site cannot forget [`Self::ran`] and loop the ladder.
     fn install(&mut self, rung: Box<dyn Rung>) {
         self.ran.extend(rung.id());
         let old = std::mem::replace(&mut self.rung, rung);
@@ -1273,6 +1265,26 @@ mod tests {
         assert!(
             CpuPlanarFrame::from_i420(4, 2, [&y, &u, &v], [2, 5, 5], color, true, none).is_err()
         );
+    }
+
+    /// One tight buffer is taken as it is, Y then Cb then Cr; any other length is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tight_buffer_becomes_its_three_planes() {
+        let color = ColorDesc {
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+            full_range: false,
+        };
+        // 5×3 luma, 3×2 chroma.
+        let data: Vec<u8> = (0..15 + 6 + 6).collect();
+        let f = CpuPlanarFrame::from_tight(5, 3, data.clone(), color, true, "test").unwrap();
+        assert_eq!(f.plane(0), &data[..15]);
+        assert_eq!(f.plane(1), &data[15..21]);
+        assert_eq!(f.plane(2), &data[21..]);
+        assert!(CpuPlanarFrame::from_tight(5, 3, data[1..].to_vec(), color, true, "test").is_err());
+        assert!(CpuPlanarFrame::from_tight(0, 3, Vec::new(), color, true, "test").is_err());
     }
 
     /// An `Ok` clears the demotion streak only when it proves the rung works.

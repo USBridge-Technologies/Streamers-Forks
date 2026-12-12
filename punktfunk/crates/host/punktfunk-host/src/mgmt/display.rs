@@ -39,10 +39,10 @@ pub(crate) struct DisplaySettingsState {
     custom_presets: Vec<crate::vdisplay::policy::CustomPreset>,
     /// Names this build acts on (live vs coming-soon). Per-backend nuance is on `/display/state`.
     enforced: Vec<String>,
-    /// Overlay fields this build acts on PER DEVICE. A strict subset of
-    /// `enforced`: an axis can be host-wide and not yet per-device, and the
-    /// console must not offer a device control the host would store and ignore
-    /// (`design/web-console-overhaul.md` D1).
+    /// Overlay fields this build acts on PER DEVICE. Not a subset of `enforced`:
+    /// `max_mode` and `scale` are only here, and an axis can be host-wide and not yet
+    /// per-device. The console must not offer a device control the host would store and
+    /// ignore (`design/web-console-overhaul.md` D1).
     client_enforced: Vec<String>,
     /// Stored per-device overlays, so one fetch paints the device rows.
     /// READ-ONLY here — writes go to `/display/clients/{fingerprint}`, and the
@@ -65,7 +65,7 @@ pub(crate) fn preset_summary(id: &str) -> &'static str {
 /// Whether the AMD driver's control library loads — the EDID lever's only precondition.
 ///
 /// The lever is that driver's connector-emulation call, so the DLL is the honest question; a
-/// GPU-vendor check is a proxy for it, and was the console's own gate until this moved here.
+/// GPU-vendor check is only a proxy for it.
 fn edid_lock_available() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -76,13 +76,25 @@ fn edid_lock_available() -> bool {
 }
 
 /// What the session's backends act on: a listed monitor kept lit under `exclusive`, a launch
-/// on a workspace of its own (`vdisplay::claim_workspace`), a device's screen at its own scale.
+/// on a workspace of its own (`vdisplay::claim_workspace`), a device's screen at its own scale,
+/// the console's layout.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct SessionTerms {
     keep_monitors: bool,
     launch_workspace: bool,
     scale: bool,
+    layout: bool,
+}
+
+/// Whether the console's layout acts on any of `backends`: one where the registry places the
+/// displays it makes ([`Compositor::placing`]). A compositor that places its own outputs would
+/// store a pin and ignore it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn any_places(backends: &[Compositor]) -> bool {
+    backends
+        .iter()
+        .any(|c| c.placing() != crate::vdisplay::Placing::Compositor)
 }
 
 /// [`SessionTerms`] as of the current session epoch. `available()` walks /proc and forks, so
@@ -100,6 +112,7 @@ fn session_terms() -> SessionTerms {
                 keep_monitors: backends.iter().any(|c| c.honours_keep_monitors()),
                 launch_workspace: backends.iter().any(|c| c.places_launch_workspace()),
                 scale: backends.iter().any(|c| c.applies_device_scale()),
+                layout: any_places(&backends),
             };
             *last = Some((epoch, terms));
             terms
@@ -107,13 +120,16 @@ fn session_terms() -> SessionTerms {
     }
 }
 
-/// Whether a gamescope backend is usable on this host. Cached: see the call site.
+/// Whether a compositor the host starts itself, gamescope, is usable on this host. Cached: see
+/// the call site.
 fn gamescope_present() -> bool {
     #[cfg(target_os = "linux")]
     {
         static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *PRESENT.get_or_init(|| {
-            crate::vdisplay::available().contains(&crate::vdisplay::Compositor::Gamescope)
+            crate::vdisplay::available()
+                .iter()
+                .any(|c| c.session().is_nested())
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -142,13 +158,24 @@ pub(crate) fn display_settings_state() -> DisplaySettingsState {
         })
     })
     .collect();
+    #[cfg(target_os = "linux")]
+    let session = session_terms();
     let mut enforced: Vec<String> = vec![
         "keep_alive".into(),
         "topology".into(),
         "mode_conflict".into(),
         "identity".into(),
-        "layout".into(),
     ];
+    // Where `Compositor::placing` says the registry places, or the host's own manager lays out
+    // the group (Windows). A compositor that places its own outputs would store the pins and
+    // ignore them; macOS puts a display where it likes.
+    #[cfg(target_os = "linux")]
+    let lays_out = session.layout;
+    #[cfg(not(target_os = "linux"))]
+    let lays_out = cfg!(not(target_os = "macos"));
+    if lays_out {
+        enforced.push("layout".into());
+    }
     // `game_session: dedicated` routes a launch to its own headless gamescope
     // (`compositor_route.rs`), so without the binary the axis stores and does nothing.
     // Probed once: `available()` forks `gamescope --version` and walks /proc, and an
@@ -166,26 +193,33 @@ pub(crate) fn display_settings_state() -> DisplaySettingsState {
     if edid_lock_available() {
         enforced.push("edid_lock".into());
     }
-    // A monitor `screen` needs the mirror backend (`vdisplay::open_for`): Linux and Windows.
+    // A monitor `screen` needs the mirror backend (`vdisplay::open_for`): Linux, Windows, macOS.
     // Do not advertise it elsewhere — a stored monitor would never take effect.
-    let mirrors = cfg!(any(target_os = "linux", target_os = "windows"));
+    let mirrors = cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    ));
     if mirrors {
         enforced.push("screen".into());
         enforced.push("capture_monitor".into());
     }
-    #[cfg(target_os = "linux")]
-    let session = session_terms();
-    // Hyprland and sway only. KWin is a later step, and Mutter/GNOME, gamescope and Windows
-    // have no per-output workspace to aim a launch at, so the axis would store and do nothing
-    // there — the dead control this gate exists to prevent.
+    // Only backends where `Compositor::places_launch_workspace` holds. Elsewhere the axis
+    // would store and do nothing — the dead control this gate exists to prevent.
     #[cfg(target_os = "linux")]
     if session.launch_workspace {
         enforced.push("launch_workspace".into());
     }
-    // KWin, Hyprland and sway. Mutter and the Windows CCD isolate darken every head they
-    // find, so the keep-list would store and do nothing there.
+    // Backends where `Compositor::honours_keep_monitors` holds. Mutter and the Windows CCD
+    // isolate darken every head they find, so the keep-list would store and do nothing there.
     #[cfg(target_os = "linux")]
     if session.keep_monitors {
+        enforced.push("keep_monitors".into());
+    }
+    // A macOS display ends with its session and sits where macOS puts it; its `exclusive`
+    // reads the keep-list.
+    if cfg!(target_os = "macos") {
+        enforced.retain(|f| f != "keep_alive");
         enforced.push("keep_monitors".into());
     }
     // What acts per device. The rest are stored and served but read inside a backend
@@ -196,13 +230,15 @@ pub(crate) fn display_settings_state() -> DisplaySettingsState {
         "mode_conflict".into(),
         "identity".into(),
     ];
+    // A device field the host ignores everywhere would be a dead control.
+    client_enforced.retain(|f| enforced.contains(f));
     // The cap is applied in the native handshake, before Welcome, so the client is told the
     // mode it actually gets rather than the one it asked for.
     client_enforced.push("max_mode".into());
     // A Linux backend reads it at `create`, after `set_client_identity` named the device. The
     // Windows isolate is one topology per group, so the device that opens the group decides it.
     client_enforced.push("topology".into());
-    // Mutter mints a fresh EDID serial per session, so the host remembers the scale for it.
+    // Backends where `Compositor::applies_device_scale` holds: the host remembers the scale.
     #[cfg(target_os = "linux")]
     if session.scale {
         client_enforced.push("scale".into());
@@ -262,7 +298,8 @@ pub(crate) async fn get_display_settings() -> Json<DisplaySettingsState> {
 /// Set the display-management policy
 ///
 /// Persists (validated + clamped). Applies on the next connect/teardown; a running session keeps
-/// the display it opened on. `keep_alive: forever` pins until `POST /display/release`.
+/// the display it opened on. `keep_alive: forever` pins until `POST /display/release`. Switching
+/// the layout from manual to automatic arranges the screens on a Linux desktop again at once.
 #[utoipa::path(
     put,
     path = "/display/settings",
@@ -284,7 +321,7 @@ pub(crate) async fn set_display_settings(ApiJson(body): ApiJson<serde_json::Valu
     let serde_json::Value::Object(mut body) = body else {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "Couldn't read the display policy — it isn't a JSON object",
+            "read the display policy: not a JSON object",
         );
     };
     // The overlay map never rides the policy object. A console that fetched
@@ -294,30 +331,39 @@ pub(crate) async fn set_display_settings(ApiJson(body): ApiJson<serde_json::Valu
         .remove("clients")
         .is_some_and(|c| c != serde_json::json!({}))
     {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "Per-device display settings are saved on their own — this request carried them \
-             with the host policy.",
-        );
+        return api_error_coded(StatusCode::BAD_REQUEST, "display_clients_with_policy");
     }
+    // The layout in effect: a named preset decides it over the stored field.
+    let manual = || {
+        (crate::vdisplay::policy::prefs().configured_effective())
+            .is_some_and(|e| e.layout.mode == crate::vdisplay::policy::LayoutMode::Manual)
+    };
+    let was_manual = manual();
     if let Some(refused) = write(body) {
         return refused;
     }
     tracing::info!("management API: display policy updated");
+    if was_manual && !manual() {
+        arrange_live(true).await;
+    }
     Json(display_settings_state()).into_response()
+}
+
+/// Arrange the displays that are up after a layout change, off the async worker: a pass reads
+/// and moves outputs over compositor IPC. Answered once done, so the console's next read of
+/// `/display/state` shows the result.
+async fn arrange_live(fresh: bool) {
+    let done = tokio::task::spawn_blocking(move || crate::vdisplay::registry::arrange_all(fresh));
+    if let Err(e) = done.await {
+        tracing::warn!(error = %e, "display layout not applied to live screens");
+    }
 }
 
 /// A contract seat has no display settings of its own: every write is the box's to make.
 fn refused_on_seat() -> Option<Response> {
     crate::vdisplay::policy::prefs()
         .follows_contract()
-        .then(|| {
-            api_error_coded(
-                StatusCode::CONFLICT,
-                "seat_display_read_only",
-                "A seat's display can't be changed here. Change display settings on the box.",
-            )
-        })
+        .then(|| api_error_coded(StatusCode::CONFLICT, "seat_display_read_only"))
 }
 
 /// Lay `body` over the stored policy in one store transaction ([`merged`]), then re-aim
@@ -330,12 +376,12 @@ fn write(body: serde_json::Map<String, serde_json::Value>) -> Option<Response> {
     let stored = crate::vdisplay::policy::prefs().update(|p| match merged(p, body) {
         Ok(next) => {
             *p = next.sanitized();
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
             if let Some(dropped) = p.screen.take().and_then(DisplayTarget::into_monitor) {
                 p.capture_monitor = None;
                 tracing::warn!(
-                    "management API: ignoring screen={dropped:?} — this host cannot \
-                     stream a chosen physical monitor; the pin was NOT stored"
+                    "management API: ignoring screen={dropped:?} — this host can't \
+                     stream a chosen physical monitor; the pin was not stored"
                 );
             }
             true
@@ -348,14 +394,13 @@ fn write(body: serde_json::Map<String, serde_json::Value>) -> Option<Response> {
     if let Some(e) = malformed {
         return Some(api_error(
             StatusCode::BAD_REQUEST,
-            &format!("Couldn't read the display policy — {e}"),
+            &format!("read the display policy: {e}"),
         ));
     }
     if let Err(e) = stored {
         return Some(api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "display_policy_not_saved",
-            "Couldn't save the display policy",
             &format!("{e:#}"),
         ));
     }
@@ -503,7 +548,6 @@ pub(crate) async fn set_display_client(
         return api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "device_display_not_saved",
-            "Couldn't save the display settings for this device",
             &format!("{e:#}"),
         );
     }
@@ -513,11 +557,7 @@ pub(crate) async fn set_display_client(
 
 /// What a device without `GRANT_DISPLAY` is told when it picks a screen.
 pub(super) fn screen_choice_refused() -> Response {
-    api_error_coded(
-        StatusCode::FORBIDDEN,
-        "screen_choice_not_granted",
-        "This host decides the screen for this device.",
-    )
+    api_error_coded(StatusCode::FORBIDDEN, "screen_choice_not_granted")
 }
 
 /// A paired device `me` writes the pick of its row `key` ([`device_pick`]), while its live
@@ -548,7 +588,6 @@ fn set_own_pick(st: &MgmtState, me: &str, key: &str, body: serde_json::Value) ->
         return api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "device_display_not_saved",
-            "Couldn't save the display settings for this device",
             &format!("{e:#}"),
         );
     }
@@ -625,7 +664,6 @@ pub(crate) async fn delete_display_client(Path(fingerprint): Path<String>) -> Re
             return api_error_logged(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "device_display_not_cleared",
-                "Couldn't clear the display settings for this device",
                 &format!("{e:#}"),
             );
         }
@@ -668,9 +706,14 @@ pub(crate) struct ApiDisplayInfo {
     group: u32,
     /// Ordinal within the group, acquire order, 0-based.
     display_index: u32,
-    /// Desktop-space top-left (auto-row or manual layout).
+    /// Desktop-space top-left. On Linux and macOS where the compositor has it, in
+    /// `/display/monitors`' space; on Windows and gamescope where the host computes it, in the
+    /// group's own space.
     x: i32,
     y: i32,
+    /// The compositor's scale for it: its desktop size is `mode` over this. 1 where positions
+    /// are pixels (Windows) or a point is a pixel (macOS).
+    scale: f64,
     /// Per-client identity slot (absent = shared/anonymous). Keys persistent config and manual layout.
     identity_slot: Option<u32>,
     /// Group topology: `extend` | `primary` | `exclusive`.
@@ -701,7 +744,8 @@ pub(crate) struct ApiMonitorInfo {
     /// One of our virtual displays, not a real head. Best-effort on Sway, whose
     /// `HEADLESS-N` may be the operator's own.
     managed: bool,
-    /// True when `PUNKTFUNK_CAPTURE_MONITOR` currently names this monitor.
+    /// True when the host-wide pin (`PUNKTFUNK_CAPTURE_MONITOR`, else the stored policy) names
+    /// this monitor.
     selected: bool,
 }
 
@@ -709,7 +753,7 @@ pub(crate) struct ApiMonitorInfo {
 pub(crate) struct MonitorsResponse {
     /// Enumeration source (`kwin`, `mutter`, `windows`), when resolved.
     compositor: Option<String>,
-    /// Heads, ordered left-to-right by desktop position.
+    /// Heads sorted by `(x, y, connector)`; Windows keeps CCD path priority order.
     monitors: Vec<ApiMonitorInfo>,
     /// Configured pin, even when it matches no head (console can show a dangling pin).
     pinned: Option<String>,
@@ -737,7 +781,11 @@ pub(crate) struct MonitorsResponse {
     )
 )]
 pub(crate) async fn get_display_monitors() -> Result<Json<MonitorsResponse>, Response> {
-    let pin_supported = cfg!(any(target_os = "linux", target_os = "windows"));
+    let pin_supported = cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    ));
     // Effective pin (env override, else stored policy): highlight what sessions will mirror.
     // With no mirror backend report `None` even if a pin is stored — highlighting a head
     // nothing will capture is the false signal this field exists to avoid.
@@ -944,7 +992,11 @@ pub(crate) async fn get_display_targets(
         enabled: None,
         in_use_by: None,
     };
-    if !cfg!(any(target_os = "linux", target_os = "windows")) {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    )) {
         return Ok(Json(DisplayTargets {
             locked: false,
             host_default: DisplayTarget::Own,
@@ -1053,6 +1105,7 @@ pub(crate) async fn get_display_state() -> Json<DisplayStateResponse> {
         display_index: d.display_index,
         x: d.position.0,
         y: d.position.1,
+        scale: d.scale,
         identity_slot: d.identity_slot,
         topology: d.topology,
     });
@@ -1092,6 +1145,7 @@ fn held_game_mode() -> Option<ApiDisplayInfo> {
         display_index: 0,
         x: 0,
         y: 0,
+        scale: 1.0,
         identity_slot: None,
         topology: crate::vdisplay::registry::topology_str(),
     })
@@ -1146,10 +1200,10 @@ pub(crate) struct DisplayLayoutRequest {
 
 /// Arrange virtual displays
 ///
-/// Persist per-identity-slot `(x, y)` offsets and switch the layout to manual. Applies on the next
-/// connect (a live group re-applies on its next acquire). Locks current effective behavior into
-/// explicit fields so arranging never silently changes keep-alive/topology/conflict/identity.
-/// See `design/display-management.md`.
+/// Persist per-identity-slot `(x, y)` offsets and switch the layout to manual. Screens on a Linux
+/// desktop move at once; on Windows the layout applies at the group's next change. Locks current
+/// effective behavior into explicit fields so arranging never silently changes
+/// keep-alive/topology/conflict/identity. See `design/display-management.md`.
 #[utoipa::path(
     put,
     path = "/display/layout",
@@ -1175,7 +1229,6 @@ pub(crate) async fn set_display_layout(ApiJson(req): ApiJson<DisplayLayoutReques
         return api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "display_layout_not_saved",
-            "Couldn't save the display layout",
             &format!("{e:#}"),
         );
     }
@@ -1183,6 +1236,7 @@ pub(crate) async fn set_display_layout(ApiJson(req): ApiJson<DisplayLayoutReques
         positions = display_settings_state().settings.layout.positions.len(),
         "management API: display layout updated"
     );
+    arrange_live(false).await;
     Json(display_settings_state()).into_response()
 }
 
@@ -1231,7 +1285,6 @@ pub(crate) async fn create_custom_preset(
         Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "display_preset_not_saved",
-            "Couldn't save the preset",
             &e,
         ),
     }
@@ -1266,7 +1319,6 @@ pub(crate) async fn update_custom_preset(
         Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "display_preset_not_saved",
-            "Couldn't save the preset",
             &e,
         ),
     }
@@ -1296,7 +1348,6 @@ pub(crate) async fn delete_custom_preset(Path(id): Path<String>) -> Response {
         Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "display_preset_not_deleted",
-            "Couldn't delete the preset",
             &e,
         ),
     }

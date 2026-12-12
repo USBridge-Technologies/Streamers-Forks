@@ -1,20 +1,27 @@
-//! Turning seats on and off: the prerequisite checks, the seat display driver, the Remote
-//! Desktop listener and its firewall scope, the seat listener, and the pinned RDP certificate.
+//! Turns seats on and off on Windows. This covers the prerequisite checks, the seat display
+//! driver, the Remote Desktop listener and its firewall scope, the seat listener, and the pinned
+//! RDP certificate. Turning on pins the leaf Remote Desktop presents only when the machine holds
+//! that certificate in its store (`rdp.rs`).
 //!
-//! [`checks`] only reads. [`turn_on`] creates the Seats key and records there what it changed
-//! (`ListenerWasOff`, `AllowRdpFromNetwork`, `RdpRulesOpened`, `RdpRuleScopes`,
-//! `RdpRulesNarrowed`); [`turn_off`] undoes exactly that and deletes the key last, so a failed
-//! restore can be retried. Both read the key into [`Recorded`], take their steps from
-//! [`crate::seat_switch`] and [`perform`] them in order. A refusal carries one plain sentence for
-//! the operator; its cause goes to the log. The seat display driver stays in the driver store
-//! when seats go off.
+//! - [`checks`] only reads.
+//! - [`turn_on`] creates the Seats key and records in it what it changed (`ListenerWasOff`,
+//!   `AllowRdpFromNetwork`, `RdpRulesOpened`, `RdpRuleScopes`, `RdpRulesNarrowed`).
+//! - [`turn_off`] undoes exactly what is recorded and deletes the key last, so a restore that
+//!   failed can be tried again.
+//!
+//! Both read the key into [`Recorded`], take their steps from [`super::switch`] and [`perform`]
+//! them in order. A refusal carries one plain sentence for the operator, and its cause goes to
+//! the log. The seat display driver stays in the driver store when seats go off.
 
+use super::backend::{seats_enabled, server_edition, session_wrapper, ENABLING, SEATS_KEY};
+use super::doctor::DriverState;
+use super::keeper;
+use super::rdp;
+use super::switch::{self, Recorded, Step};
 use super::util::{backend_error, WinResult};
-use super::{keeper, seats_enabled, server_edition, session_wrapper, ENABLING, SEATS_KEY};
 use crate::backend::BackendError;
-use crate::doctor::DriverState;
 use crate::ipc::Diagnostic;
-use crate::seat_switch::{self, Recorded, Step};
+use crate::persistence::SecretRoot;
 use pf_paths::POWERSHELL;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -65,7 +72,7 @@ const QUERY_LIMIT: Duration = Duration::from_secs(180);
 pub(super) const DOCTOR_BUDGET: Duration = Duration::from_secs(240);
 const INSTALL_LIMIT: Duration = Duration::from_secs(900);
 const TOOL_LIMIT: Duration = Duration::from_secs(300);
-/// The keeper's own handshake gives up after 15 s.
+/// How long the keeper's `observe` may run; its own handshake gives up after 15 s.
 const KEEPER_LIMIT: Duration = Duration::from_secs(60);
 /// The role's install state, then licensing and a GPU as `0`/`1` flags, on the last line. A role
 /// the cmdlet can't read is `Unknown`, after the cmdlet's error. `Available`, a role not
@@ -110,14 +117,14 @@ pub(super) fn checks_until(deadline: Instant) -> Vec<Diagnostic> {
         Some(false) if session_wrapper() => {
             checks.push(Diagnostic::warning(
                 "windows_server",
-                "A Remote Desktop wrapper lets this desktop edition of Windows run concurrent seats. Only Windows Server is supported for that. To take turns instead, add an Own account profile.",
+                "A Remote Desktop wrapper lets this desktop edition of Windows run seats. Playing at the same time is supported only on Windows Server. To take turns instead, add an Own account profile.",
             ).worded("seatcheck_windows_server_wrapper"));
             false
         }
         Some(false) => {
             checks.push(Diagnostic::error(
                 "windows_server",
-                "Playing at the same time needs Windows Server — this is a desktop edition of Windows. To take turns, add an Own account profile instead.",
+                "This is a desktop edition of Windows. Playing at the same time needs Windows Server. To take turns instead, add an Own account profile.",
             ).worded("seatcheck_windows_server_desktop"));
             return checks;
         }
@@ -125,7 +132,7 @@ pub(super) fn checks_until(deadline: Instant) -> Vec<Diagnostic> {
             checks.push(
                 Diagnostic::error(
                     "windows_server",
-                    "Couldn't tell which edition of Windows this is.",
+                    "Couldn't tell which edition of Windows this is",
                 )
                 .worded("seatcheck_edition_unknown"),
             );
@@ -136,7 +143,7 @@ pub(super) fn checks_until(deadline: Instant) -> Vec<Diagnostic> {
         checks.push(
             Diagnostic::error(
                 "probe",
-                "Couldn't read this machine's Remote Desktop and graphics settings.",
+                "Couldn't read this machine's Remote Desktop and graphics settings",
             )
             .worded("seatcheck_probe"),
         );
@@ -160,7 +167,7 @@ pub(super) fn checks_until(deadline: Instant) -> Vec<Diagnostic> {
         "gpu",
         ["seatcheck_gpu_ok", "seatcheck_gpu_missing"],
         "A graphics card is installed.",
-        "No graphics card was found. Seats need a GPU.",
+        "No graphics card was found. Seats need one.",
     ));
     checks
 }
@@ -247,7 +254,7 @@ pub(super) fn turn_on(host_path: &Path, allow_rdp_from_network: bool) -> WinResu
     done
 }
 
-/// Undo what `turn_on` recorded ([`seat_switch::off`]), then remove the Seats key.
+/// Undo what `turn_on` recorded ([`switch::off`]), then remove the Seats key.
 pub(super) fn turn_off() -> WinResult<()> {
     let _switching = SWITCHING.lock().unwrap_or_else(PoisonError::into_inner);
     off()
@@ -262,7 +269,7 @@ fn off() -> WinResult<()> {
         return Ok(());
     };
     // No step of seats off reads the host path.
-    perform_all(&seat_switch::off(&recorded(&seats)), seats, Path::new(""))
+    perform_all(&switch::off(&recorded(&seats)), seats, Path::new(""))
 }
 
 /// What the Seats key records of the changes a turn-on made.
@@ -293,12 +300,12 @@ fn perform_all(steps: &[Step], seats: RegKey, host_path: &Path) -> WinResult<()>
 /// One step of a switch, against the open Seats key. A refusal names what didn't happen.
 fn perform(step: Step, seats: &RegKey, host_path: &Path) -> WinResult<()> {
     let key_on = |cause: std::io::Error| {
-        refuse("seats_key", "Couldn't turn seats on.", cause).said("seats_key_on")
+        refuse("seats_key", "Couldn't turn seats on", cause).said("seats_key_on")
     };
     let limit = |cause: String| {
         refuse(
             "rdp_firewall",
-            "Couldn't limit Remote Desktop to this machine.",
+            "Couldn't limit Remote Desktop to this machine",
             cause,
         )
         .said("rdp_firewall_limit")
@@ -332,7 +339,7 @@ fn perform(step: Step, seats: &RegKey, host_path: &Path) -> WinResult<()> {
         Step::DenyListener => deny_listener(true).map_err(|cause| {
             refuse(
                 "rdp_listener",
-                "Couldn't turn Remote Desktop back off.",
+                "Couldn't turn Remote Desktop back off",
                 cause,
             )
             .said("rdp_listener_off")
@@ -342,7 +349,7 @@ fn perform(step: Step, seats: &RegKey, host_path: &Path) -> WinResult<()> {
             Ok(())
         }
         Step::RestoreShortcuts => super::steam::unwrap_box_shortcuts().map_err(|cause| {
-            refuse("steam_shortcuts", "Couldn't turn seats off.", cause).said("seats_key_off")
+            refuse("steam_shortcuts", "Couldn't turn seats off", cause).said("seats_key_off")
         }),
         Step::RestoreRegistration => {
             super::steam::restore_registration();
@@ -356,7 +363,7 @@ fn delete_key() -> WinResult<()> {
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .delete_subkey_with_flags(SEATS_KEY, KEY_WOW64_64KEY)
         .map_err(|cause| {
-            refuse("seats_key", "Couldn't turn seats off.", cause).said("seats_key_off")
+            refuse("seats_key", "Couldn't turn seats off", cause).said("seats_key_off")
         })
 }
 
@@ -422,18 +429,35 @@ pub(super) fn rdp_local_chosen() -> bool {
 }
 
 /// A local or Group Policy firewall rule, in any group, lets an address other than this PC's
-/// reach Remote Desktop ([`seat_switch::reaches_rdp_from_network`]). For the doctor.
+/// reach Remote Desktop, or the seat listener while it is configured
+/// ([`switch::reaches_rdp_from_network`]). For the doctor.
 pub(super) fn rdp_reachable() -> bool {
+    let seat_listener = super::seat_listener::configured().then_some(keeper::SEAT_LISTENER_PORT);
     [FIREWALL_RULES, POLICY_RULES]
         .iter()
         .flat_map(|store| firewall_rules(store))
-        .any(|rule| seat_switch::reaches_rdp_from_network(&rule))
+        .any(|rule| switch::reaches_rdp_from_network(&rule, seat_listener))
 }
 
-/// Narrow Remote Desktop again where the operator keeps it on this PC and a rule of its groups
-/// is open to the network: the Session Host role, Windows updates and a restore of the defaults
-/// add or reset them. A registry read decides whether PowerShell runs, so the service repeats
-/// this on its tick. A look while seats turn on or off is skipped.
+/// The seat listener is configured, but a rule that keeps its port to this PC is gone or off
+/// ([`switch::seat_listener_blocked`]). For the doctor.
+pub(super) fn seat_listener_unblocked() -> bool {
+    let names = super::seat_listener::RULES.map(|(name, _)| name);
+    super::seat_listener::configured()
+        && !switch::seat_listener_blocked(
+            &firewall_rules(FIREWALL_RULES),
+            &names,
+            keeper::SEAT_LISTENER_PORT,
+        )
+}
+
+/// Narrows Remote Desktop's firewall rules again when the operator keeps Remote Desktop on this
+/// PC and a rule of Remote Desktop's groups is open to the network. That happens without the
+/// operator: the Session Host role, a Windows update and a restore of the firewall defaults
+/// each add or reset those rules.
+///
+/// A registry read decides whether PowerShell has to run, so the service repeats this on its
+/// tick. It does nothing while seats are being turned on or off.
 pub(super) fn keep_rdp_local() {
     let _switching = match SWITCHING.try_lock() {
         Ok(held) => held,
@@ -476,8 +500,8 @@ const LICENSING: &str = "$ErrorActionPreference='SilentlyContinue'; \
     '{0}|{1}' -f $days, $servers";
 
 /// How long Remote Desktop still runs without a licence server, for the doctor, until `deadline`.
-/// Windows Server signs seats in for 120 days without one. `None` when Windows doesn't say; a
-/// query that fails or runs out of time is a warning.
+/// Windows Server (2016-2025) signs seats in for 120 days without one. `None` when Windows
+/// doesn't say; a query that fails or runs out of time is a warning.
 pub(super) fn licensing_row(deadline: Instant) -> Option<Diagnostic> {
     let lines = time_left(deadline)
         .ok_or_else(|| "the doctor's time is up".to_owned())
@@ -522,7 +546,7 @@ fn grace_row(days_left: Option<u32>, licence_server: bool) -> Option<Diagnostic>
     Some(match days_left? {
         0 => Diagnostic::error(
             CODE,
-            "Remote Desktop's days without a license server are over, so seats can't sign in. \
+            "Remote Desktop's time without a license server has run out, so seats can't sign in. \
              Set up a license server with CALs.",
         )
         .worded("seatcheck_rds_grace_over"),
@@ -556,14 +580,14 @@ pub(super) fn refusal(error: BackendError) -> Diagnostic {
     row
 }
 
-/// Create or open the Seats key and perform [`seat_switch::on`] for what it records. A new key
+/// Create or open the Seats key and perform [`switch::on`] for what it records. A new key
 /// reads as off until the last step; a finished one stays on while it is redone.
 fn apply(host_path: &Path, allow_rdp_from_network: bool) -> WinResult<()> {
     let dir = package_dir(host_path);
     if PACKAGE.iter().any(|name| !dir.join(name).is_file()) {
         return Err(refuse(
             "driver_missing",
-            "The seat display driver isn't on this machine. Reinstall Punktfunk, then try again.",
+            "This Punktfunk install is missing the seat display driver. Reinstall Punktfunk, then try again.",
             dir.display(),
         )
         .said("seat_display_driver"));
@@ -571,11 +595,11 @@ fn apply(host_path: &Path, allow_rdp_from_network: bool) -> WinResult<()> {
     let (seats, disposition) = RegKey::predef(HKEY_LOCAL_MACHINE)
         .create_subkey_with_flags(SEATS_KEY, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)
         .map_err(|cause| {
-            refuse("seats_key", "Couldn't turn seats on.", cause).said("seats_key_on")
+            refuse("seats_key", "Couldn't turn seats on", cause).said("seats_key_on")
         })?;
     let recorded = (disposition != RegDisposition::REG_CREATED_NEW_KEY).then(|| recorded(&seats));
     perform_all(
-        &seat_switch::on(recorded, allow_rdp_from_network),
+        &switch::on(recorded, allow_rdp_from_network),
         seats,
         host_path,
     )
@@ -616,7 +640,7 @@ pub(super) fn ensure_driver(host_path: &Path) -> WinResult<()> {
     if PACKAGE.iter().any(|name| !dir.join(name).is_file()) {
         return Err(refuse(
             "seat_display_driver",
-            "The seat display driver isn't on this machine. Reinstall Punktfunk, then try again.",
+            "This Punktfunk install is missing the seat display driver. Reinstall Punktfunk, then try again.",
             dir.display(),
         )
         .said("seat_display_driver"));
@@ -671,8 +695,9 @@ fn store_versions() -> Vec<String> {
         .collect()
 }
 
-/// Whether Windows' own Remote Desktop display driver is dated after ours: the newer date wins
-/// the seat's display, and a seat on Microsoft's never streams. `None` when either is unreadable.
+/// Whether Windows' own Remote Desktop display driver is dated no earlier than ours: the newer
+/// date wins the seat's display, and a seat on Microsoft's never streams. `None` when either is
+/// unreadable.
 pub(super) fn inbox_display_driver_newer(host_path: &Path) -> Option<bool> {
     let ours = driver_ver(&package_dir(host_path).join(PACKAGE[0]))?;
     let windows = driver_ver(Path::new(&pf_paths::windows_dir(r"INF\rdpidd.inf")))?;
@@ -713,7 +738,7 @@ fn install_driver(dir: &Path, install: bool) -> WinResult<()> {
 /// Turn the Remote Desktop listener on, noting under the Seats key that it was off.
 fn allow_listener(seats: &RegKey) -> WinResult<()> {
     let listener = |cause: std::io::Error| {
-        refuse("rdp_listener", "Couldn't turn on Remote Desktop.", cause).said("rdp_listener_on")
+        refuse("rdp_listener", "Couldn't turn on Remote Desktop", cause).said("rdp_listener_on")
     };
     let terminal_server = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
@@ -770,7 +795,7 @@ fn record_scopes(seats: &RegKey) -> WinResult<()> {
     let fail = |cause: String| {
         refuse(
             "rdp_firewall",
-            "Couldn't read Remote Desktop's firewall rules.",
+            "Couldn't read Remote Desktop's firewall rules",
             cause,
         )
         .said("rdp_firewall_read")
@@ -797,7 +822,7 @@ fn restore_scopes(seats: &RegKey) -> WinResult<()> {
     let fail = |cause: String| {
         refuse(
             "rdp_firewall",
-            "Couldn't restore Remote Desktop's firewall rules.",
+            "Couldn't restore Remote Desktop's firewall rules",
             cause,
         )
         .said("rdp_firewall_restore")
@@ -844,7 +869,7 @@ fn open_rdp_rules(seats: &RegKey) -> WinResult<()> {
     let fail = |cause: String| {
         refuse(
             "rdp_firewall",
-            "Couldn't open Remote Desktop to the network.",
+            "Couldn't allow Remote Desktop from the network",
             cause,
         )
         .said("rdp_firewall_open")
@@ -891,7 +916,7 @@ fn close_rdp_rules(seats: &RegKey) -> WinResult<()> {
     let fail = |cause: String| {
         refuse(
             "rdp_firewall",
-            "Couldn't close Remote Desktop to the network.",
+            "Couldn't block Remote Desktop from the network",
             cause,
         )
         .said("rdp_firewall_close")
@@ -950,9 +975,10 @@ fn powershell_lines(script: &str, limit: Duration) -> Result<Vec<String>, String
         .collect())
 }
 
-/// Record the leaf TermService presents, in place of an earlier one: turning seats on is the
-/// operator's yes to the certificate as it is now. The keeper observes it, since the handshake
-/// needs IronRDP, which the service doesn't link.
+/// Record the leaf TermService presents, in place of an earlier one, when the machine holds it
+/// ([`rdp::machine_pins`]). The keeper's `observe` reads the leaf, since the handshake needs
+/// IronRDP, which the service doesn't link. A leaf the machine doesn't hold refuses, and the
+/// log names it and the ones the machine holds.
 fn trust_rdp_certificate(host_path: &Path) -> WinResult<()> {
     let keeper = keeper::keeper_path(host_path);
     if !keeper.is_file() {
@@ -970,13 +996,23 @@ fn trust_rdp_certificate(host_path: &Path) -> WinResult<()> {
         }
         match pf_paths::run_within(
             Command::new(&keeper)
-                .args(["trust", "--replace"])
+                .arg("observe")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
             KEEPER_LIMIT,
         ) {
-            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) if output.status.success() => {
+                let printed = String::from_utf8_lossy(&output.stdout);
+                cause = match rdp::parse_pin(&printed) {
+                    Some(leaf) => match record_held(leaf) {
+                        Ok(()) => return Ok(()),
+                        Err(refused) => refused,
+                    },
+                    None => format!("keeper observe printed {:?}", printed.trim()),
+                };
+                break;
+            }
             // STATUS_DLL_NOT_FOUND: a fresh Windows Server has no Visual C++ runtime.
             Ok(output) if output.status.code() == Some(0xC000_0135_u32 as i32) => {
                 return Err(refuse(
@@ -996,6 +1032,15 @@ fn trust_rdp_certificate(host_path: &Path) -> WinResult<()> {
         cause,
     )
     .said("rdp_trust"))
+}
+
+/// Store `leaf` as the pin, replacing any other, when the machine holds it. The pin goes to the
+/// service's own seat root, [`crate::persistence::default_root`]. `Err` is the cause for the log.
+fn record_held(leaf: [u8; 32]) -> Result<(), String> {
+    crate::pin::accept_leaf(leaf, &rdp::machine_pins())?;
+    let root = SecretRoot::open(crate::persistence::default_root())
+        .map_err(|error| format!("open the seat root: {error}"))?;
+    rdp::store_pin(&root, leaf, true).map_err(|error| error.to_string())
 }
 
 /// What a query may take: up to [`QUERY_LIMIT`], and none once `deadline` has passed.
@@ -1043,7 +1088,7 @@ fn role_check(state: &str) -> Diagnostic {
         .worded("seatcheck_rds_role_unknown"),
         _ => Diagnostic::error(
             CODE,
-            "Remote Desktop Session Host isn't installed. Press Set up Remote Desktop in Profiles → Seats to install it; Windows then needs a restart.",
+            "Remote Desktop Session Host isn't installed. Press Set up Remote Desktop in Profiles → Seats to install it. Windows then needs a restart.",
         )
         .worded("seatcheck_rds_role_missing"),
     }
@@ -1222,7 +1267,7 @@ mod tests {
              Set-NetFirewallRule -RemoteAddress '10.0.5.0/255.255.255.0','LocalSubnet';"
         ));
         assert!(script.contains("@('RemoteDesktop-UserMode-In-TCP','{guid-1}') -notcontains"));
-        // With no record every rule opens, as before the scopes were kept.
+        // With no record every rule opens.
         assert!(restore_script(&[]).contains("@() -notcontains $_.Name"));
     }
 

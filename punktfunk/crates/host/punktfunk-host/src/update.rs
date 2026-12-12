@@ -2,8 +2,9 @@
 //!
 //! Fetches the per-channel signed manifest and verifies it against the Ed25519
 //! keys pinned in `pf-update-check`. `GET /update/status` returns a process-wide
-//! cache and, when older than [`AUTO_REFRESH_AFTER`], kicks a background refresh —
-//! the console already polls, so this module has no timer of its own.
+//! cache and, when older than [`AUTO_REFRESH_AFTER`], kicks a background refresh. The
+//! tray's summary poll does the same ([`offered_version`]). The console and the tray
+//! already poll, so this module has no timer of its own.
 //! `POST /update/check` forces a refresh, rate-limited to one per [`FORCE_MIN_INTERVAL`].
 //!
 //! Apply takes no version, URL, or channel from the request; those come from the
@@ -62,6 +63,8 @@ struct Caps {
     opted_in: bool,
     /// Pacman's root-owned full-sysupgrade opt-in; the helper refuses pacman without it.
     pacman_optin: bool,
+    /// The feed sysext's updater exists. A sysext built by hand has none to run.
+    sysext_updater: bool,
     /// This host is the door, a system service as the `punktfunk` user: no group of the
     /// operator's lets it start the helper, and the Deck's checkout is not its own. Its console
     /// asks the owner's host for a helper kind's update ([`crate::mgmt::update`]).
@@ -81,6 +84,7 @@ impl Caps {
                 // Both shell out or read root-owned config, and neither matters without a helper.
                 opted_in: helper && linux::opted_in(),
                 pacman_optin: helper && linux::pacman_opted_in(),
+                sysext_updater: Path::new(pf_update_check::detect::SYSEXT_UPDATER).exists(),
                 door: pf_paths::seat::role().is_door(),
             }
         }
@@ -106,7 +110,10 @@ enum Leg {
 /// Kinds the root helper applies.
 pub(crate) fn helper_kind(kind: detect::InstallKind) -> bool {
     use detect::InstallKind as K;
-    matches!(kind, K::Apt | K::Dnf | K::Sysext | K::RpmOstree | K::Pacman)
+    matches!(
+        kind,
+        K::Apt | K::Dnf | K::Zypper | K::Sysext | K::RpmOstree | K::Pacman
+    )
 }
 
 /// The leg [`start_apply`] may run, or `None` where the console shows the command instead.
@@ -120,6 +127,7 @@ fn apply_leg(kind: detect::InstallKind, c: Caps) -> Option<Leg> {
         K::WindowsInstaller => Some(Leg::Installer),
         K::SteamosSource if c.linux => Some(Leg::SteamosSource),
         K::Pacman if !c.pacman_optin => None,
+        K::Sysext if !c.sysext_updater => None,
         k if helper_kind(k) && c.helper => Some(Leg::Helper),
         _ => None,
     }
@@ -138,13 +146,12 @@ fn support(kind: detect::InstallKind, c: Caps) -> &'static str {
 
 /// Joining `punktfunk-update` would turn the command into a button.
 fn opt_in_would_help(kind: detect::InstallKind, c: Caps) -> bool {
-    !c.apply_disabled && !c.omarchy && !c.door && c.helper && !c.opted_in && helper_kind(kind)
+    !c.opted_in && apply_leg(kind, c) == Some(Leg::Helper)
 }
 
-/// Shown instead of an Apply button when joining the group would enable one. The host picks the
-/// group up when it next starts with the computer.
-pub(crate) const OPT_IN_HINT: &str =
-    "sudo usermod -aG punktfunk-update $USER   # enables web-triggered updates after a restart";
+/// Shown instead of an Apply button when joining the group would enable one, under the console's
+/// own lead. The host picks the group up when it next starts with the computer.
+pub(crate) const OPT_IN_HINT: &str = "sudo usermod -aG punktfunk-update $USER";
 
 pub(crate) fn apply_support() -> &'static str {
     support(detect::detect().0, Caps::probe())
@@ -210,6 +217,7 @@ pub(crate) fn source_newer(behind: Option<u64>) -> bool {
 /// Does `manifest` offer an update to an install of `kind` running `current`? Status, the
 /// `update.available` event and apply all ask this, so apply never refuses an offer.
 /// A source build answers from its checkout: its version names a commit, not a published build.
+/// A release with no installer for this machine offers the Windows install nothing.
 pub(crate) fn offers_update(
     kind: detect::InstallKind,
     channel: detect::Channel,
@@ -217,17 +225,35 @@ pub(crate) fn offers_update(
     manifest: &Manifest,
     source_behind: Option<u64>,
 ) -> bool {
-    if kind == detect::InstallKind::SteamosSource {
-        source_newer(source_behind)
-    } else {
-        detect::is_newer(
+    match kind {
+        detect::InstallKind::SteamosSource => source_newer(source_behind),
+        detect::InstallKind::WindowsInstaller if windows_asset(manifest).is_none() => false,
+        _ => detect::is_newer(
             &manifest.version,
             manifest.ci_run,
             manifest.commit.as_deref(),
             current,
             channel,
-        )
+        ),
     }
+}
+
+/// This machine's installer in `manifest`. An ARM64 host never takes the x64 one, which is the
+/// wrong executable for it, not a fallback.
+fn windows_asset(manifest: &Manifest) -> Option<&manifest::WindowsHostAsset> {
+    if cfg!(target_arch = "aarch64") {
+        manifest.windows_host_arm64.as_ref()
+    } else {
+        manifest.windows_host.as_ref()
+    }
+}
+
+/// Where an install that updates by hand downloads the build `manifest` names: the Mac app's
+/// disk image. Only an Apple silicon host reads the arm64 image.
+pub(crate) fn download_url(kind: detect::InstallKind, manifest: &Manifest) -> Option<String> {
+    let mac = kind == detect::InstallKind::MacApp && cfg!(target_arch = "aarch64");
+    mac.then(|| manifest.macos_host_arm64.as_ref().map(|a| a.url.clone()))
+        .flatten()
 }
 
 /// Blocking feed fetch; call from a blocking thread.
@@ -311,36 +337,79 @@ fn classify_failure(e: &FeedError, had_manifest: bool) -> (Option<String>, bool)
     }
 }
 
+/// Claims the background refresh when the cache is older than [`AUTO_REFRESH_AFTER`]. On
+/// `true` the caller runs [`spawn_refresh`] once the lock is released. Never in a test: a
+/// refresh fetches the feed and writes the serial floor into the config directory.
+fn claim_auto_refresh(rt: &mut Runtime) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let cold = rt
+        .last_attempt
+        .map(|t| t.elapsed() >= AUTO_REFRESH_AFTER)
+        .unwrap_or(true);
+    let claimed = cold && !rt.refreshing && !check_disabled();
+    if claimed {
+        rt.refreshing = true;
+        rt.last_attempt = Some(Instant::now());
+    }
+    claimed
+}
+
+/// The outcome lands in the cache; the caller's next poll reads it.
+fn spawn_refresh() {
+    tokio::task::spawn_blocking(|| {
+        let _ = refresh_blocking();
+    });
+}
+
 /// Cache + errors; kick a background refresh when older than [`AUTO_REFRESH_AFTER`].
 pub(crate) fn snapshot_and_maybe_refresh() -> Snapshot {
-    let mut kick = false;
-    let snap = {
+    let (kick, snap) = {
         let mut rt = runtime().lock().unwrap();
-        let cold = rt
-            .last_attempt
-            .map(|t| t.elapsed() >= AUTO_REFRESH_AFTER)
-            .unwrap_or(true);
-        if cold && !rt.refreshing && !check_disabled() {
-            rt.refreshing = true;
-            rt.last_attempt = Some(Instant::now());
-            kick = true;
-        }
-        Snapshot {
+        let kick = claim_auto_refresh(&mut rt);
+        let snap = Snapshot {
             checked: rt.checked.clone(),
             last_error: rt.last_error.clone(),
             not_published: rt.not_published,
             job: rt.job.clone(),
             last_result: jobs::read_result(&jobs::result_path()),
             source_behind: rt.source_behind,
-        }
+        };
+        (kick, snap)
     };
     if kick {
-        // Outcome lands in the cache; the console's next poll reads it.
-        tokio::task::spawn_blocking(|| {
-            let _ = refresh_blocking();
-        });
+        spawn_refresh();
     }
     snap
+}
+
+/// The version the cached check offers this install, for the tray's summary. `None` when
+/// current, unchecked, or checks are off. Kicks the same refresh as status, so a host whose
+/// tray runs checks with the console closed.
+pub(crate) fn offered_version() -> Option<String> {
+    // Before the lock: the first call probes the install.
+    let (kind, channel) = detect::detect();
+    let (kick, offer) = {
+        let mut rt = runtime().lock().unwrap();
+        let kick = claim_auto_refresh(&mut rt);
+        (kick, offered(&rt, kind, channel, crate::version::get()))
+    };
+    if kick {
+        spawn_refresh();
+    }
+    offer
+}
+
+fn offered(
+    rt: &Runtime,
+    kind: detect::InstallKind,
+    channel: detect::Channel,
+    current: &str,
+) -> Option<String> {
+    let manifest = &rt.checked.as_ref()?.manifest;
+    offers_update(kind, channel, current, manifest, rt.source_behind)
+        .then(|| manifest.version.clone())
 }
 
 /// Rate-limited `POST /update/check`. Blocks until the refresh finishes.
@@ -379,6 +448,8 @@ pub(crate) enum ForceError {
 pub(crate) enum ApplyError {
     /// No one-click leg; the console shows the command instead.
     Unsupported,
+    /// The Mac app, which a person updates from its disk image.
+    DiskImage,
     Disabled,
     /// In-process job, or a spawned installer that has not resolved yet.
     JobRunning,
@@ -396,7 +467,10 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
     }
     let (kind, channel) = detect::detect();
     // The table [`apply_support`] reads, so a direct POST meets the same refusals.
-    let leg = apply_leg(kind, Caps::probe()).ok_or(ApplyError::Unsupported)?;
+    let leg = apply_leg(kind, Caps::probe()).ok_or(match kind {
+        detect::InstallKind::MacApp => ApplyError::DiskImage,
+        _ => ApplyError::Unsupported,
+    })?;
     let windows_leg = leg == Leg::Installer;
     if session_active && !force {
         return Err(ApplyError::SessionActive);
@@ -410,11 +484,7 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
         // Fresh intent + old version is still an apply in flight. Reconcile
         // owns it; do not start a second job under it.
         if matches!(
-            jobs::reconcile(
-                jobs::read_intent(&jobs::intent_path()),
-                crate::version::get(),
-                crate::clock::unix_secs_u64()
-            ),
+            reconcile_now(jobs::read_intent(&jobs::intent_path())),
             jobs::Reconciled::StillApplying
         ) {
             return Err(ApplyError::JobRunning);
@@ -432,13 +502,8 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
         if !newer {
             return Err(ApplyError::NothingToApply);
         }
-        // Linux legs resolve artifacts through the package manager. An ARM64 host reads only
-        // its own key: the x64 asset is the wrong exe, not a fallback.
-        let asset = if cfg!(target_arch = "aarch64") {
-            checked.manifest.windows_host_arm64.clone()
-        } else {
-            checked.manifest.windows_host.clone()
-        };
+        // Only the installer leg downloads an asset; the offer above already required it.
+        let asset = windows_asset(&checked.manifest).cloned();
         if windows_leg && asset.is_none() {
             return Err(ApplyError::NothingToApply);
         }
@@ -478,23 +543,21 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
                 let asset = asset.expect("windows leg reserved with an asset");
                 windows::run_apply(&asset, &target_version, serial, &progress, &stage)
                     .map(|()| PostApply::AwaitRestart)
-                    .map_err(jobs::ApplyFailed::from)
+                    .map_err(|e| jobs::installer_failure(e, &windows::log_path(&target_version)))
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = &asset; // unused: Linux legs use the package manager
-                let run = if leg == Leg::SteamosSource {
+                let _ = &asset; // unused: no Linux leg downloads an asset
+                if leg == Leg::SteamosSource {
+                    // The script queued our restart; boot reconcile writes the outcome.
                     linux::run_apply_steamos(&target_version, serial, &stage)
-                        .map_err(jobs::ApplyFailed::from)
+                        .map(|()| PostApply::AwaitRestart)
                 } else {
-                    linux::run_apply(&target_version, serial, &stage)
-                };
-                run.map(|()| {
                     // Staged / nothing-to-do wrote a durable result; in-place
                     // wrote the intent and queued restart. Either way the
                     // in-process job is finished.
-                    PostApply::Done
-                })
+                    linux::run_apply(&target_version, serial, &stage).map(|()| PostApply::Done)
+                }
             }
             #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             {
@@ -509,6 +572,7 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
             }
             Ok(PostApply::Done) => {
                 runtime().lock().unwrap().job = None;
+                await_own_restart();
             }
             Err(failed) => {
                 let record = jobs::ResultRecord {
@@ -518,7 +582,7 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
                     finished_unix: crate::clock::unix_secs_u64(),
                     stage: Some(failed.stage.into()),
                     error: Some(failed.error),
-                    log_path: None,
+                    log_path: failed.log_path,
                     staged: false,
                     error_code: failed.code,
                     error_params: failed.params,
@@ -541,14 +605,29 @@ enum PostApply {
     Done,
 }
 
-/// Close an intent left by a previous apply. Call once from `mgmt::run`
-/// before the API serves.
+/// [`jobs::reconcile`] now, with this process's version and a Deck rebuild's exit status.
+fn reconcile_now(intent: Option<jobs::IntentRecord>) -> jobs::Reconciled {
+    let status = intent.as_ref().and_then(jobs::rebuild_status);
+    let now = crate::clock::unix_secs_u64();
+    jobs::reconcile(intent, crate::version::get(), now, status.as_deref())
+}
+
+/// Close an intent left by a previous apply, and drop a stored result that no longer names the
+/// running version. Called from `mgmt::run` before the API serves, then again by
+/// [`reconcile_when_due`] while an apply is still in flight.
 pub(crate) fn reconcile_at_boot() {
+    let result = jobs::result_path();
+    if jobs::read_result(&result)
+        .is_some_and(|r| !jobs::result_still_current(&r, crate::version::get()))
+    {
+        let _ = std::fs::remove_file(&result);
+    }
     let path = jobs::intent_path();
-    let intent = jobs::read_intent(&path);
-    match jobs::reconcile(intent, crate::version::get(), crate::clock::unix_secs_u64()) {
-        jobs::Reconciled::None | jobs::Reconciled::StillApplying => {}
+    match reconcile_now(jobs::read_intent(&path)) {
+        jobs::Reconciled::None => {}
+        jobs::Reconciled::StillApplying => reconcile_when_due(),
         jobs::Reconciled::Success(record) => {
+            runtime().lock().unwrap().job = None;
             tracing::info!(from = %record.from, to = %record.to, "host update applied");
             let _ = jobs::write_json_atomic(&jobs::result_path(), &record);
             let _ = std::fs::remove_file(&path);
@@ -558,16 +637,58 @@ pub(crate) fn reconcile_at_boot() {
             });
         }
         jobs::Reconciled::Failed(record) => {
+            runtime().lock().unwrap().job = None;
             tracing::warn!(
                 from = %record.from,
                 to = %record.to,
                 error = record.error.as_deref().unwrap_or(""),
-                "host update did NOT stick"
+                "host update did not stick"
             );
             let _ = jobs::write_json_atomic(&jobs::result_path(), &record);
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// Seconds until the intent on disk is due: its grace window, or a Deck rebuild's longer one.
+fn intent_due_in() -> Option<u64> {
+    let intent = jobs::read_intent(&jobs::intent_path())?;
+    let window = if intent.source_build {
+        jobs::REBUILD_SECS
+    } else {
+        jobs::APPLY_GRACE_SECS
+    };
+    Some((intent.started_unix + window).saturating_sub(crate::clock::unix_secs_u64()) + 1)
+}
+
+/// Reconcile again once the intent is due, so a host that came back on its old version shows
+/// the failure without waiting for its next start.
+fn reconcile_when_due() {
+    let Some(wait) = intent_due_in() else { return };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(wait));
+        reconcile_at_boot();
+    });
+}
+
+/// The helper leg installed a new build and queued this process's restart. A process still
+/// alive when the intent is due never restarted: that is recorded, not left to go stale.
+fn await_own_restart() {
+    let Some(wait) = intent_due_in() else { return };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(wait));
+        let path = jobs::intent_path();
+        if let jobs::Reconciled::Failed(record) = reconcile_now(jobs::read_intent(&path)) {
+            tracing::warn!(to = %record.to, "host update installed, but the host never restarted");
+            let record = jobs::ResultRecord {
+                error: Some(format!("the host never restarted onto {}", record.to)),
+                error_code: Some("not_restarted".into()),
+                ..record
+            };
+            let _ = jobs::write_json_atomic(&jobs::result_path(), &record);
+            let _ = std::fs::remove_file(&path);
+        }
+    });
 }
 
 pub(crate) struct Snapshot {
@@ -592,11 +713,7 @@ impl Snapshot {
             return None;
         }
         let intent = jobs::read_intent(&jobs::intent_path())?;
-        match jobs::reconcile(
-            Some(intent.clone()),
-            crate::version::get(),
-            crate::clock::unix_secs_u64(),
-        ) {
+        match reconcile_now(Some(intent.clone())) {
             jobs::Reconciled::StillApplying => Some(intent),
             _ => None,
         }
@@ -641,19 +758,22 @@ mod tests {
             helper: true,
             opted_in: true,
             pacman_optin: true,
+            sysext_updater: true,
             door: false,
         }
     }
 
-    const KINDS: [detect::InstallKind; 10] = {
+    const KINDS: [detect::InstallKind; 12] = {
         use detect::InstallKind as K;
         [
             K::WindowsInstaller,
+            K::MacApp,
             K::Flatpak,
             K::Sysext,
             K::RpmOstree,
             K::Apt,
             K::Dnf,
+            K::Zypper,
             K::Pacman,
             K::SteamosSource,
             K::Nix,
@@ -709,11 +829,13 @@ mod tests {
             (K::WindowsInstaller, Some(Leg::Installer), "full"),
             (K::Apt, Some(Leg::Helper), "full"),
             (K::Dnf, Some(Leg::Helper), "full"),
+            (K::Zypper, Some(Leg::Helper), "full"),
             (K::Sysext, Some(Leg::Helper), "full"),
             (K::Pacman, Some(Leg::Helper), "full"),
             (K::RpmOstree, Some(Leg::Helper), "staged"),
             (K::SteamosSource, Some(Leg::SteamosSource), "full"),
             (K::Flatpak, None, "notify"),
+            (K::MacApp, None, "notify"),
             (K::Nix, None, "notify"),
             (K::Source, None, "notify"),
         ] {
@@ -732,7 +854,14 @@ mod tests {
             pacman_optin: false,
             ..ready()
         };
-        for kind in [K::Apt, K::Dnf, K::Sysext, K::RpmOstree, K::Pacman] {
+        for kind in [
+            K::Apt,
+            K::Dnf,
+            K::Zypper,
+            K::Sysext,
+            K::RpmOstree,
+            K::Pacman,
+        ] {
             assert_eq!(apply_leg(kind, bare), None, "{}", kind.as_str());
         }
         assert_eq!(apply_leg(K::SteamosSource, bare), Some(Leg::SteamosSource));
@@ -756,10 +885,18 @@ mod tests {
         assert_eq!(apply_leg(K::Apt, outside), Some(Leg::Helper));
         assert_eq!(support(K::Apt, outside), "notify");
         assert!(opt_in_would_help(K::Apt, outside));
-        assert!(opt_in_would_help(
+        // Joining alone gives pacman no button: the full-sysupgrade opt-in is missing too.
+        assert!(!opt_in_would_help(
             K::Pacman,
             Caps {
                 pacman_optin: false,
+                ..outside
+            }
+        ));
+        assert!(!opt_in_would_help(
+            K::Sysext,
+            Caps {
+                sysext_updater: false,
                 ..outside
             }
         ));
@@ -785,6 +922,27 @@ mod tests {
             let want = (kind == detect::InstallKind::WindowsInstaller).then_some(Leg::Installer);
             assert_eq!(apply_leg(kind, elsewhere), want, "{}", kind.as_str());
         }
+    }
+
+    /// The Mac app is offered the manifest's disk image; every other kind keeps its command,
+    /// and a manifest without the Mac leg leaves the Mac its fallback.
+    #[test]
+    fn the_mac_app_downloads_the_manifests_disk_image() {
+        use detect::InstallKind as K;
+        let url = "https://git.unom.io/unom/punktfunk/releases/download/v0.48.0/Punktfunk-Host-0.48.0-arm64.dmg";
+        let with: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1, "channel": "stable", "serial": 1, "version": "0.48.0",
+            "macos_host_arm64": { "url": url, "sha256": "cc".repeat(32) },
+        }))
+        .unwrap();
+        let want = cfg!(target_arch = "aarch64").then(|| url.to_string());
+        assert_eq!(download_url(K::MacApp, &with), want);
+        assert_eq!(download_url(K::Source, &with), None);
+        let without: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1, "channel": "stable", "serial": 1, "version": "0.48.0",
+        }))
+        .unwrap();
+        assert_eq!(download_url(K::MacApp, &without), None);
     }
 
     /// `last_error` and `not_published` never arrive together. The benign
@@ -863,5 +1021,54 @@ mod tests {
         assert!(offer(InstallKind::SteamosSource, Some(2)));
         assert!(!offer(InstallKind::SteamosSource, Some(0)));
         assert!(!offer(InstallKind::Pacman, Some(2)));
+    }
+
+    /// A Windows install is offered only a release that carries its machine's installer, so the
+    /// card never shows an Update now that apply then refuses.
+    #[test]
+    fn a_windows_install_is_offered_only_its_own_installer() {
+        use detect::{Channel, InstallKind};
+        let asset = serde_json::json!({ "url": "https://x/setup.exe", "sha256": "aa".repeat(32) });
+        let (own, other) = if cfg!(target_arch = "aarch64") {
+            ("windows_host_arm64", "windows_host")
+        } else {
+            ("windows_host", "windows_host_arm64")
+        };
+        let release = |leg: &str| -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "schema": 1, "channel": "canary", "serial": 1,
+                "version": "0.50.55570", "ci_run": 55570, leg: asset,
+            }))
+            .unwrap()
+        };
+        let offer = |m: &Manifest| {
+            offers_update(
+                InstallKind::WindowsInstaller,
+                Channel::Canary,
+                "0.50.55000",
+                m,
+                None,
+            )
+        };
+        assert!(offer(&release(own)));
+        assert!(!offer(&release(other)));
+    }
+
+    /// The tray is told a version only when the cached check offers this install one.
+    #[test]
+    fn the_tray_hears_a_version_only_when_one_is_offered() {
+        use detect::{Channel, InstallKind};
+        let mut rt = Runtime::default();
+        let offer = |rt: &Runtime, current| offered(rt, InstallKind::Dnf, Channel::Stable, current);
+        assert_eq!(offer(&rt, "0.48.0"), None, "nothing checked yet");
+        rt.checked = Some(Checked {
+            manifest: serde_json::from_value(serde_json::json!({
+                "schema": 1, "channel": "stable", "serial": 1, "version": "0.49.0",
+            }))
+            .unwrap(),
+            fetched_unix: 0,
+        });
+        assert_eq!(offer(&rt, "0.48.0").as_deref(), Some("0.49.0"));
+        assert_eq!(offer(&rt, "0.49.0"), None);
     }
 }

@@ -1,8 +1,8 @@
 //! The CLI: flags, env twins, the TTY probe, and the mode dispatch.
 //!
-//! Same flags, same env twins, same exit codes as `scripts/install.sh` (0 done, 1
-//! unsupported system or a step failed, 2 bad usage), plus `--host`/`--client` and
-//! the demo flags that are outside it.
+//! Exit codes: 0 done, 1 unsupported system or a step failed, 2 bad usage, as
+//! `scripts/install.sh` documents. That stub execs this binary with every argument and
+//! `PUNKTFUNK_INSTALL_*` variable untouched, so this parser owns the whole interface.
 //!
 //! No TTY behaves exactly like `--yes`. Probe by opening `/dev/tty`: in a container
 //! or under a service the node exists but open returns ENXIO, so `-r`/`-w` still
@@ -57,6 +57,8 @@ usage: punktfunk-setup [options]
   --no-start            install and configure, but don't enable the services
   -v, --verbose         echo every command instead of collapsing to a progress line
   --uninstall           stop the services and remove the packages + repo (config stays)
+  --delete-data         with --uninstall: also delete the config and data folders, and the
+                        accounts made for seat profiles
   --dry-run             print every command it would run, change nothing
   --facts FILE          load a box description instead of probing this one
   --demo PRESET         walk the whole flow against a canned box, changing nothing
@@ -69,7 +71,7 @@ PUNKTFUNK_INSTALL_PUNKTFUNK_GROUP, PUNKTFUNK_INSTALL_LINGER, PUNKTFUNK_INSTALL_C
 PUNKTFUNK_INSTALL_OMARCHY_SETUP, PUNKTFUNK_INSTALL_MGMT_PORT, PUNKTFUNK_INSTALL_WEB_BIND
 (1/0 for the flags)."#;
 
-/// 2 is bad usage, matching the sh installer's contract.
+/// 2 is bad usage, as `scripts/install.sh` documents.
 const BAD_USAGE: u8 = 2;
 
 /// `--web-bind` / its env twin. A value [`parse_web_bind`] refuses fails the run, so a typo
@@ -98,7 +100,7 @@ fn env_flag(env: &Env, key: &str) -> Option<bool> {
 }
 
 fn parse(args: Vec<String>, env: &Env) -> Result<Cli, (u8, String)> {
-    // Env first, then flags overwrite — the same order as the sh installer.
+    // Env first, then flags overwrite.
     let mut cli = Cli {
         pins: Pins {
             channel: env
@@ -182,6 +184,7 @@ fn parse(args: Vec<String>, env: &Env) -> Result<Cli, (u8, String)> {
             }
             "--no-start" => cli.pins.no_start = true,
             "--uninstall" => cli.pins.action = Action::Uninstall,
+            "--delete-data" => cli.pins.delete_data = true,
             "--dry-run" => cli.dry = true,
             "-v" | "--verbose" => cli.verbose = true,
             "--facts" => cli.facts_file = value().map(PathBuf::from),
@@ -331,7 +334,7 @@ fn run() -> Result<(), ExitCode> {
     }
 
     if choices.action == Action::Uninstall {
-        report::uninstall_outro(ui);
+        report::uninstall_outro(ui, choices.delete_data);
         return Ok(());
     }
     // A hand-off ends the plan early and its own summary went into the progress view's capture
@@ -367,8 +370,8 @@ fn resolve_facts(
         })
 }
 
-/// The version floor. It sits after the uninstall dispatch: a box below it must still be
-/// able to clean up. A confirm floor asks, and without a terminal its default no stands.
+/// The version floor. An uninstall passes it: a box below it must still be able to clean up.
+/// A confirm floor asks, and without a terminal its default no stands.
 fn gate_floor(
     ui: &dyn Reporter,
     facts: &Facts,
@@ -416,6 +419,10 @@ fn interactive_choices(
     // Edits live on the screen, not in the pins.
     choices = screen.choices;
     choices.action = action;
+    // Asked at every uninstall that `--delete-data` did not answer: deleting is never remembered.
+    if action == Action::Uninstall && !pins.delete_data {
+        choices.delete_data = tui.delete_data();
+    }
     let host_install = action == Action::Install && choices.components.host;
     let (ip, host) = (facts.ip.as_deref(), facts.console_host());
     // After the settings screen, not a row on it: the console password is the one thing
@@ -461,22 +468,23 @@ fn preflight(env: &Env, paths: &BasePaths, runner: &mut SystemRunner) -> Result<
     if !runner.which("curl") {
         return Err(t::setup_preflight_curl().to_string());
     }
-    // Root without sudo (a minimal Debian container): a shim so the verbatim `sudo …`
-    // lines from platforms.json still work. The dir leads root's PATH, so it is created
-    // fresh at 0700: a dir another user planted under that name fails the create.
-    if root && !runner.which("sudo") {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("punktfunk-setup-{}-{nanos}", std::process::id()));
-        if create_private_dir(&dir).is_ok()
+    // Steps run in a fresh 0700 dir: Bazzite's step downloads a script there that sudo then
+    // runs, and a dir another user planted under that name fails the create. Root without
+    // sudo (a minimal Debian container) also gets a `sudo` shim there, ahead on PATH.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("punktfunk-setup-{}-{nanos}", std::process::id()));
+    if create_private_dir(&dir).is_ok() {
+        if root
+            && !runner.which("sudo")
             && std::fs::write(dir.join("sudo"), "#!/bin/sh\nexec \"$@\"\n").is_ok()
         {
             set_executable(&dir.join("sudo"));
-            runner.path_prefix = Some(dir);
+            runner.path_prefix = Some(dir.clone());
         }
+        runner.cwd = Some(dir);
     }
     if !paths.os_release.exists() {
         return Err(Punt::NoOsRelease.message());
@@ -673,7 +681,9 @@ mod tests {
             gate_floor(&ui, &facts, Action::Install, false),
             Err(ExitCode::FAILURE)
         );
-        assert!(buf.borrow().contains("Debian 12 is below the glibc floor"));
+        assert!(buf
+            .borrow()
+            .contains("Debian 12 is too old for the host package"));
         assert_eq!(gate_floor(&ui, &facts, Action::Uninstall, false), Ok(()));
         facts.floor = Some(Floor::Confirm(FloorCause::UbuntuOld("24.04".into())));
         assert_eq!(

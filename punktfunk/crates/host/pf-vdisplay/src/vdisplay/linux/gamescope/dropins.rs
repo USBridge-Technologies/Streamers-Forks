@@ -12,9 +12,9 @@ fn headless_shim_dir() -> std::path::PathBuf {
 /// PATH shim: rewrite SteamOS's hardcoded panel args to headless at `PF_W`/`PF_H`/`PF_HZ`.
 /// `PF_HZ` is [`game_hz`] on `-r` only — it must not change the negotiated resolution.
 ///
-/// The session reads gamescope's ready line (`-R`) for 3 s, and its unit fails at 5 s without
-/// it. A headless start can take longer, so the shim takes the line on its own pipe for up to
-/// [`HEADLESS_READY_SECS`] and does what the session would: hand the line on, write
+/// SteamOS 3.8's session reads gamescope's ready line (`-R`) for 3 s, and its unit fails at 5 s
+/// without it. A headless start can take longer, so the shim takes the line on its own pipe for
+/// up to [`HEADLESS_READY_SECS`] and does what the session would: hand the line on, write
 /// `gamescope-environment`, notify systemd. It reads a second at a time and stops once gamescope
 /// is gone, so a start that dies fails the unit at once.
 fn headless_shim_body(bin: &str) -> String {
@@ -101,6 +101,7 @@ pub(super) fn write_steamos_dropin(
     shim_dir: &std::path::Path,
     mode: Mode,
     hdr: bool,
+    mm: Option<(u16, u16)>,
 ) -> Result<()> {
     // Stale desktop DISPLAY/WAYLAND_DISPLAY in the manager env would make gamescope attach instead
     // of becoming the display server. The start timeout sits above the shim's ready wait.
@@ -123,7 +124,7 @@ pub(super) fn write_steamos_dropin(
         hz = game_hz(mode.refresh_hz),
         // Quoted: systemd `Environment=` with spaces otherwise keeps only the first flag.
         // SteamOS never reads `CUSTOM_REFRESH_RATES`; the shim only forwards `PF_HDR_ARGS`.
-        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz))
+        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz), mm)
             .into_iter()
             // Advertised set vs `-r` = `PF_HZ` (frame-limited) — same split as `launch_session`.
             .chain(refresh_rate_args(mode.refresh_hz.max(1)))
@@ -154,7 +155,7 @@ pub(super) fn remove_steamos_dropin() -> bool {
 }
 
 /// Autologin-unit bind drop-in. Must live in `$XDG_RUNTIME_DIR`, not `$HOME`: it applies to the
-/// whole `gamescope-session-plus@` template, and both paths it names are tmpfs. A `$HOME` copy
+/// whole `gamescope-session-plus@` template, and every source it binds is tmpfs. A `$HOME` copy
 /// survives a reboot that deletes its sources, and a missing bind source fails Game Mode outright.
 pub(super) fn session_plus_dropin_path() -> std::path::PathBuf {
     let base = crate::session::runtime_dir();
@@ -202,9 +203,10 @@ pub(super) fn install_idle_dropin() -> Result<()> {
 }
 
 /// Empty `ExecStart=` first: the directive is list-valued, so an add-only drop-in would run the
-/// real session *and* the sleep.
+/// real session *and* the sleep. SIGKILL is the stop signal of the restart that idles the unit
+/// ([`super::idle_unit`]), as in [`super::kill_unit`].
 fn idle_dropin_body(sleep_bin: &str) -> String {
-    format!("[Service]\nExecStart=\nExecStart={sleep_bin} infinity\n")
+    format!("[Service]\nKillSignal=SIGKILL\nExecStart=\nExecStart={sleep_bin} infinity\n")
 }
 
 /// Not gated on the armed flag: a drop-in that outlived a dead host still has to be swept.
@@ -223,6 +225,7 @@ pub(super) fn write_session_plus_dropin(
     wrapper: &std::path::Path,
     mode: Mode,
     hdr: bool,
+    mm: Option<(u16, u16)>,
     wsi: WsiPlan,
 ) -> Result<bool> {
     let Some(bind) = arm_session_bind(wrapper) else {
@@ -243,7 +246,7 @@ pub(super) fn write_session_plus_dropin(
         binds = bind.unit_lines(),
         xkb = xkb_unit_lines(),
         hz = game_hz(mode.refresh_hz),
-        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz)).join(" "),
+        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz), mm).join(" "),
         wsi = wsi.unit_lines(hdr),
     );
     tracing::info!(game_cap = %game_cap(game_hz(mode.refresh_hz)), "gamescope: managed session's game cap");
@@ -282,11 +285,11 @@ mod tests {
     fn idle_dropin_replaces_exec_start_rather_than_appending() {
         let body = idle_dropin_body("/usr/bin/sleep");
         assert_eq!(
-            body, "[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n",
+            body, "[Service]\nKillSignal=SIGKILL\nExecStart=\nExecStart=/usr/bin/sleep infinity\n",
             "{body}"
         );
         let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines[1], "ExecStart=", "the reset must come first: {body}");
+        assert_eq!(lines[2], "ExecStart=", "the reset must come first: {body}");
         // The path is resolved per box ([`sleep_binary`]) and must reach the unit verbatim — a
         // bare `sleep` would depend on the unit's PATH, and an ExecStart that fails to execute is
         // the failing unit the display manager relogin-loops against.
@@ -295,7 +298,7 @@ mod tests {
 
     /// Runs the shim over a stand-in gamescope at `<tmp>/<sub>/gamescope`, with a session `-R`
     /// fifo when `ready`. Returns its exit status, how long it ran, and the scratch directory.
-    /// `bash` reads the shim, as in the sandbox tests: no `execve` of a file just written.
+    /// `bash` reads the shim, so no `execve` meets a file just written.
     fn run_shim(
         tag: &str,
         sub: &str,
@@ -376,7 +379,7 @@ mod tests {
     /// The shim answers for a gamescope slower than the session's 3 s ready wait.
     /// gamescope writes its ready line in pieces under load. A `read -t 1` that times out
     /// mid-line keeps the partial input, and the next read must continue that line, not start
-    /// a new one: `DISPLAY=7` instead of `:7` was the symptom.
+    /// a new one, which would give `DISPLAY=7` instead of `:7`.
     #[test]
     fn headless_shim_keeps_a_ready_line_split_across_a_timeout() {
         use std::os::unix::fs::PermissionsExt;
@@ -425,12 +428,14 @@ mod tests {
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
+        // The line lands inside the shim's second one-second read, and the fake outlives it as
+        // gamescope does. A fake that exits with its line can be gone before the shim looks.
         let fake = dir.join("fake-gamescope");
         script(
             &fake,
             "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$PF_T/argv\"\n\
              while [ $# -gt 0 ]; do [ \"$1\" = -R ] && r=\"$2\"; shift; done\n\
-             sleep 1; echo ':7 gamescope-7' > \"$r\"\n",
+             sleep 1.5; echo ':7 gamescope-7' > \"$r\"; sleep 0.5\n",
         );
         script(
             &bin.join("systemd-notify"),

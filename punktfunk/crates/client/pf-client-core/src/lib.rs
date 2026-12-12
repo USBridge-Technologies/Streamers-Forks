@@ -3,8 +3,7 @@
 //! needs; `clients/apple` is the client there.
 //!
 //! Nothing here may depend on a UI toolkit. Frames reach the screen through `session`'s
-//! `SessionHandle` channels and `video`'s `DecodedImage` (RGBA, dmabuf fds, or a decoded
-//! VkImage).
+//! `SessionHandle` channels and `video`'s `DecodedImage`.
 //!
 //! Audio is the one per-OS swap: `audio.rs` (PipeWire) vs `audio_wasapi.rs` (WASAPI),
 //! selected by `#[path]` so the session pump only names `crate::audio`. `keymap` stays
@@ -21,10 +20,12 @@ pub mod audio;
 // Playback counters both audio backends publish. Atomics only: the PipeWire callback is the graph's realtime loop.
 #[cfg(desktop)]
 pub mod audio_vitals;
-// Priority for threads that feed the device callbacks (decode, pad-audio, WASAPI). rtkit / Realtime portal on Linux, MMCSS on Windows.
+// Priority for the client's hot threads: the audio feeders (decode, pad-audio, WASAPI) and the
+// video path. rtkit / Realtime portal on Linux, MMCSS on Windows.
 #[cfg(desktop)]
 pub mod audio_rt;
 // mDNS browse of `_punktfunk._udp`. Android folds the same events behind its JNI poll.
+// Re-exports `host_list`.
 #[cfg(all(
     feature = "discovery",
     any(
@@ -38,6 +39,9 @@ pub mod audio_rt;
 pub mod discovery;
 #[cfg(desktop)]
 pub mod gamepad;
+// The advert fold and the saved-host match, without mDNS, so every target folds the same way.
+#[cfg(portable)]
+pub mod host_list;
 // The pad decisions without SDL (routing, feedback, DualSense packets), so their tests run on the Mac too.
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "gamepad"]
@@ -60,7 +64,7 @@ pub use punktfunk_core::decoder_pref;
 pub mod console;
 #[cfg(all(desktop, target_os = "linux"))]
 pub mod keymap;
-// Library model (`GameEntry`, `Artwork`, running set) is portable; the ureq fetches stay desktop-gated.
+// Library model (`GameEntry`, `Artwork`, running set) is portable; the ureq fetches need `fetch`.
 #[cfg(portable)]
 pub mod library;
 // Library sort/group policy, shared by every Rust shell so the console and the two desktop
@@ -75,16 +79,17 @@ pub mod library_cache;
 pub mod art_cache;
 /// A network check's findings in words, for every shell.
 pub mod findings;
-// Host power actions (`design/host-actions.md`). Android gets the row type and labels; ureq stays desktop-gated (Android uses OkHttp).
+// Host power actions (`design/host-actions.md`). Android gets the row type and labels; ureq needs `fetch` (Android uses OkHttp).
 #[cfg(portable)]
 pub mod host_actions;
 // A sentence the host sent by the id of its message, worded in this app's language.
 #[cfg(portable)]
 pub mod host_text;
-// Which host screen this device streams (`design/screen-pick.md`); ureq stays desktop-gated.
+// Which host screen this device streams (`design/screen-pick.md`); ureq needs `fetch`.
 #[cfg(portable)]
 pub mod display_targets;
-// Log ring (note/render, std only) on every platform. `send_to_host` stays desktop-gated; Android posts via OkHttp (`SkiaConsole.sendLogs`).
+// Log ring (note/render, std only) on every platform. `send_to_host` needs `fetch`;
+// Android posts via OkHttp (`SendLogs`).
 #[cfg(portable)]
 pub mod logring;
 // `punktfunk://` grammar (`design/client-deep-links.md`). One parser/emitter, held to the Swift/Kotlin ports by a shared vector file.
@@ -93,12 +98,15 @@ pub mod deeplink;
 // Where a bare launch opens (`design/default-host.md`). One resolver, held to the Swift/Kotlin ports by a shared vector file.
 #[cfg(portable)]
 pub mod start;
-// Connect, the wake state machine, and the session spawn + stdout contract (`design/client-architecture-split.md`).
+// The connect decisions without a process: dial target, trust and exit routes, outcome, wake cadence.
+#[cfg(portable)]
+pub mod connect;
+// Connect plans, the session spawn + stdout contract, the blocking wake (`design/client-architecture-split.md`). Re-exports `connect`.
 #[cfg(desktop)]
 pub mod orchestrate;
 // Session grant snapshot, overlay chip, and AccessUpdate toast (`design/per-client-access.md`).
-// Presentation only; Apple/Android mirror the rules. Gated with session: macOS has no punktfunk-core to name the grants.
-#[cfg(desktop)]
+// Presentation only; Apple/Android mirror the rules.
+#[cfg(fetch)]
 pub mod access;
 // Host OS-identity from mDNS `os=` TXT: sanitize + icon-walk order. Apple/Android mirror it rather than link it.
 pub mod os;
@@ -124,6 +132,9 @@ pub mod rgb;
 pub mod ring;
 // In-stream shortcuts: the bindings, their engine and the reference rows.
 pub mod shortcuts;
+// A Switch Pro's rumble reports from the host, paced for SDL's effect call.
+#[cfg(portable)]
+pub mod switch_rumble;
 // DualSense voice-coil + speaker on the pad's 4-ch device (0xD1 plane): correlation, per-session renderer, tier-A registry the gamepad worker feeds.
 #[cfg(desktop)]
 pub mod pad_audio;
@@ -142,9 +153,9 @@ pub mod session;
 #[cfg(portable)]
 pub mod settings;
 // One decode-less connect and one host burst — the shared half of every "Test network
-// speed…" row. Desktop-gated with `video`, whose codec advertisement the probe connect
-// sends; Android measures through its own JNI session instead.
-#[cfg(desktop)]
+// speed…" row. The caller names the codecs it decodes; Android measures through its own JNI
+// session instead.
+#[cfg(fetch)]
 pub mod speed;
 // The XDG and System32 path rules, as the host's pf-paths applies them.
 mod paths;

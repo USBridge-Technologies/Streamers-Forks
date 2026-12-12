@@ -33,8 +33,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore
 
 /// How often a watcher looks for pads arriving or leaving.
 const POLL_MS: u32 = 250;
-/// The endpoint class id the spike measured. Unregistered: the engine activates through
-/// `IMMDevice::Activate`, never by class.
+/// The endpoint class id `ACTIVATOR_KEY` reports. Unregistered (Windows 11 26200): the engine
+/// activates through `IMMDevice::Activate`, never by class.
 const ACTIVATOR: GUID = GUID::from_u128(0xbd646d45_d823_459a_98f2_4e64e627a21c);
 
 const fn pkey(fmtid: u128, pid: u32) -> PROPERTYKEY {
@@ -85,9 +85,8 @@ pub(crate) fn wrap(session: u32, base: IMMDeviceEnumerator) -> Result<IMMDeviceE
     .into())
 }
 
-/// Whether `session`'s host serves `slot` now: its presence section holds the magic. Only a
-/// privileged process can make that section and only SYSTEM may write it, so a user of another
-/// session can neither fake a pad here nor keep one listed.
+/// Whether `session`'s host serves `slot` now: its presence section holds the magic. Only
+/// SYSTEM may write a section the seat host made; this does not check who made the section.
 fn present(session: u32, slot: u8) -> bool {
     let name = HSTRING::from(proto::presence_name(session, slot));
     // SAFETY: opens a named section for reading; the handle is closed below.

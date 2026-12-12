@@ -20,9 +20,9 @@ use super::gamepad_raii::{
 use crate::pad_slots::PadCreateFault;
 use anyhow::{Context, Result};
 use pf_driver_proto::mouse::{
-    abs_report, keyboard_report, mouse_boot_name, relative_report, ring_slot_off, MouseShm,
-    DOORBELL_REPORT_ID, DOORBELL_USAGE_PAGE, KEYBOARD_BITMAP_LEN, MOUSE_FEATURE_RING, MOUSE_MAGIC,
-    MOUSE_RING_LEN,
+    abs_report, keyboard_report, mouse_boot_name, relative_moves, relative_report, ring_slot_off,
+    set_key, wheel_turns, MouseShm, DOORBELL_REPORT_ID, DOORBELL_USAGE_PAGE, KEYBOARD_BITMAP_LEN,
+    MOUSE_FEATURE_RING, MOUSE_HOST_DOORBELL, MOUSE_MAGIC, MOUSE_RING_LEN,
 };
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::Ordering;
@@ -34,6 +34,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 const SHM_SIZE: usize = core::mem::size_of::<MouseShm>();
 const OFF_DRIVER_PROTO: usize = core::mem::offset_of!(MouseShm, driver_proto);
@@ -45,32 +46,37 @@ const OFF_RING_HEAD: usize = core::mem::offset_of!(MouseShm, ring_head);
 const OFF_RING_TAIL: usize = core::mem::offset_of!(MouseShm, ring_tail);
 const OFF_WHEEL_COUNTS: usize = core::mem::offset_of!(MouseShm, wheel_counts);
 const OFF_PAN_COUNTS: usize = core::mem::offset_of!(MouseShm, pan_counts);
+const OFF_HOST_FEATURES: usize = core::mem::offset_of!(MouseShm, host_features);
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
-/// The driver's timer stamps the heartbeat every 8–16 ms; a second without one means it
+/// The driver's timer stamps the heartbeat at least every 250 ms; a second without one means it
 /// stopped taking reports.
 const DRIVER_STALE: Duration = Duration::from_secs(1);
-/// Between doorbell lookups while hidclass has not published the collection yet.
+/// The first wait between doorbell lookups while hidclass has not published the collection.
+/// Each miss doubles it, up to [`SETTLED_TICK`]: a lookup enumerates the HID children.
 const DOORBELL_RETRY: Duration = Duration::from_secs(1);
+/// The keeper's pump until the device is settled, and the input path's while input flows: how
+/// soon a restarted driver gets its section back.
+const PUMP_TICK: Duration = Duration::from_millis(250);
+/// The keeper's longest sleep once the device is settled ([`VirtualMouse::settled`]). Input
+/// pumps the channel itself, and the exit of the driver's WUDFHost wakes the keeper sooner.
+const SETTLED_TICK: Duration = Duration::from_secs(30);
 /// `PUNKTFUNK_HID_INPUT=0` keeps every event on `SendInput`.
 const HID_INPUT_ENV: &str = "PUNKTFUNK_HID_INPUT";
 
 /// The reserved display connector a seat host owns; unset on the console.
-/// `docs-site/content/docs/developers/multi-seat-contract.md` is the contract of record.
+/// `docs-site/content/docs/developers/multi-seat-contract/` is the contract of record.
 const SEAT_SLOT_ENV: &str = "PUNKTFUNK_SEAT_DISPLAY_SLOT";
-const FIRST_SEAT_SLOT: u8 = 12;
-const LAST_SEAT_SLOT: u8 = 15;
 
 /// This host's mouse index, from [`SEAT_SLOT_ENV`]. Every OS name the mouse needs — the
 /// `Global\pfmouse-boot-<i>` mailbox, the `pf_mouse_<i>` devnode, its container id — is
 /// machine-wide, so the several hosts on a seats box must each pick a different `i`. A seat's
 /// connector is already unique to it, so it is the index; the console keeps 0. A slot the
-/// display plane would refuse reads as the console, which is what an ordinary host has always
-/// done.
+/// display plane would refuse reads as the console, as it does for an ordinary host.
 fn mouse_index_for_slot(raw: Option<&std::ffi::OsStr>) -> u8 {
     raw.and_then(std::ffi::OsStr::to_str)
         .and_then(|slot| slot.parse::<u8>().ok())
-        .filter(|slot| (FIRST_SEAT_SLOT..=LAST_SEAT_SLOT).contains(slot))
+        .filter(|slot| pf_paths::seat::SEAT_SLOTS.contains(slot))
         .unwrap_or(0)
 }
 
@@ -87,9 +93,14 @@ pub struct VirtualMouse {
     /// The HID children carry this host's session. `false` while no driver has made any:
     /// [`Self::service`] reads them once they exist, and no input goes through before that.
     fenced: bool,
-    /// Write handle on the doorbell collection; `None` until hidclass publishes it.
+    /// Write handle on the doorbell collection; `None` until hidclass publishes it. Only
+    /// [`Self::set_doorbell`] writes it, which keeps the section's `host_features` in step.
     doorbell: Option<OwnedHandle>,
     doorbell_next_try: Instant,
+    /// The wait before the next lookup after a miss ([`DOORBELL_RETRY`]).
+    doorbell_retry: Duration,
+    /// When the channel was last pumped.
+    pumped: Instant,
     /// Heartbeat last seen, and when it last moved.
     beat: (u32, Instant),
     /// Whether the last [`Self::ready`] said yes, to log each change once.
@@ -179,6 +190,8 @@ impl VirtualMouse {
             fenced,
             doorbell: None,
             doorbell_next_try: Instant::now(),
+            doorbell_retry: DOORBELL_RETRY,
+            pumped: Instant::now(),
             beat: (0, Instant::now()),
             was_ready: false,
             full_warned: false,
@@ -188,13 +201,18 @@ impl VirtualMouse {
         })
     }
 
-    /// Pump sealed-channel delivery and feed the attach watcher (8 ms timer stamps `driver_proto`).
-    /// An unfenced device reads the fence once a late driver made its HID children. `false` means
-    /// they carry another session: the caller drops the device.
+    /// Pump sealed-channel delivery and feed the attach watcher (the driver's timer stamps
+    /// `driver_proto`). An unfenced device reads the fence once a late driver made its HID
+    /// children; a fenced one opens the doorbell once hidclass publishes it. `false` means the
+    /// children carry another session: the caller drops the device.
     pub fn service(&mut self) -> bool {
-        self.channel.pump();
+        self.pump();
         self.attach.observe(self.driver_proto());
-        if self.fenced || !self.has_hid_children() {
+        if self.fenced {
+            self.open_doorbell_when_due();
+            return true;
+        }
+        if !self.has_hid_children() {
             return true;
         }
         match verify_fence(
@@ -206,6 +224,40 @@ impl VirtualMouse {
             Err(_) => {}
         }
         true
+    }
+
+    /// A delivery means a new driver process with a new doorbell collection. The old handle is
+    /// dead, so `host_features` reads 0 until the new doorbell opens.
+    fn pump(&mut self) {
+        if self.channel.pump() {
+            self.set_doorbell(None);
+            self.doorbell_retry = DOORBELL_RETRY;
+            self.doorbell_next_try = Instant::now();
+        }
+        self.pumped = Instant::now();
+    }
+
+    /// Pump once [`PUMP_TICK`] has passed since the last one, so a driver that restarts while
+    /// input flows gets its section back as soon as the keeper's cadence would have.
+    fn pump_when_due(&mut self) {
+        if self.pumped.elapsed() >= PUMP_TICK {
+            self.pump();
+        }
+    }
+
+    /// Fenced, the driver attached, and the doorbell open: nothing is left for the keeper to
+    /// bring up, and every report rings the driver.
+    fn settled(&self) -> bool {
+        self.fenced && self.driver_proto() != 0 && self.doorbell.is_some()
+    }
+
+    /// The driver's WUDFHost while the device is settled, for the keeper to wait on.
+    fn settled_driver(&self) -> Option<OwnedHandle> {
+        if self.settled() {
+            self.channel.delivered_process()
+        } else {
+            None
+        }
     }
 
     /// Asked before [`verify_fence`], which waits 500 ms for a child that is not there yet.
@@ -282,10 +334,7 @@ impl VirtualMouse {
 
     /// Make the driver drain now. Without a doorbell its timer drains within a tick.
     fn ring_doorbell(&mut self) {
-        if self.doorbell.is_none() && Instant::now() >= self.doorbell_next_try {
-            self.doorbell_next_try = Instant::now() + DOORBELL_RETRY;
-            self.doorbell = self.open_doorbell();
-        }
+        self.open_doorbell_when_due();
         let Some(h) = &self.doorbell else {
             return;
         };
@@ -302,8 +351,36 @@ impl VirtualMouse {
         };
         if let Err(e) = r {
             tracing::debug!(error = %e, "virtual HID doorbell write failed — reopening");
-            self.doorbell = None;
+            self.set_doorbell(None);
         }
+    }
+
+    /// Open the doorbell if it is closed and the retry wait has passed since the last try.
+    fn open_doorbell_when_due(&mut self) {
+        if self.doorbell.is_none() && Instant::now() >= self.doorbell_next_try {
+            let opened = self.open_doorbell();
+            if opened.is_some() {
+                self.doorbell_retry = DOORBELL_RETRY;
+            } else {
+                self.doorbell_next_try = Instant::now() + self.doorbell_retry;
+                self.doorbell_retry = (self.doorbell_retry * 2).min(SETTLED_TICK);
+            }
+            self.set_doorbell(opened);
+        }
+    }
+
+    /// Hold `doorbell` and tell the driver whether it may idle its timer
+    /// ([`MOUSE_HOST_DOORBELL`]). A driver that predates the stamp ignores it.
+    fn set_doorbell(&mut self, doorbell: Option<OwnedHandle>) {
+        let features = if doorbell.is_some() {
+            MOUSE_HOST_DOORBELL
+        } else {
+            0
+        };
+        self.doorbell = doorbell;
+        self.channel
+            .data()
+            .store_u32(OFF_HOST_FEATURES, features, Ordering::Release);
     }
 
     fn open_doorbell(&self) -> Option<OwnedHandle> {
@@ -320,12 +397,9 @@ impl VirtualMouse {
     }
 
     /// Relative pointer motion, split into reports of at most ±32767.
-    pub fn move_by(&mut self, mut dx: i32, mut dy: i32) {
-        const MAX: i32 = i16::MAX as i32;
-        while dx != 0 || dy != 0 {
-            let (sx, sy) = (dx.clamp(-MAX, MAX), dy.clamp(-MAX, MAX));
-            self.push(&relative_report(self.buttons, sx as i16, sy as i16, 0, 0));
-            (dx, dy) = (dx - sx, dy - sy);
+    pub fn move_by(&mut self, dx: i32, dy: i32) {
+        for report in relative_moves(self.buttons, dx, dy) {
+            self.push(&report);
         }
     }
 
@@ -361,19 +435,10 @@ impl VirtualMouse {
         let per_notch = i64::from(self.channel.data().load_u32(off, Ordering::Relaxed).max(1));
         let axis = usize::from(horizontal);
         let total = self.wheel_rem[axis] + i64::from(v120) * per_notch;
-        let mut counts = total / 120;
+        let counts = total / 120;
         self.wheel_rem[axis] = total - counts * 120;
-        while counts != 0 {
-            let c = counts.clamp(-i64::from(i16::MAX), i64::from(i16::MAX));
-            let (wheel, pan) = if horizontal { (0, c) } else { (c, 0) };
-            self.push(&relative_report(
-                self.buttons,
-                0,
-                0,
-                wheel as i16,
-                pan as i16,
-            ));
-            counts -= c;
+        for report in wheel_turns(self.buttons, horizontal, counts) {
+            self.push(&report);
         }
     }
 
@@ -381,14 +446,8 @@ impl VirtualMouse {
     /// repeats a held HID key itself. `true` when the mirror moved; an up that moved nothing is
     /// a press this device never made.
     pub fn key(&mut self, usage: u8, down: bool) -> bool {
-        let Some(byte) = self.keys.get_mut(usize::from(usage / 8)) else {
-            return false;
-        };
-        let bit = 1 << (usage % 8);
-        let held = if down { *byte | bit } else { *byte & !bit };
-        let changed = held != *byte;
+        let changed = set_key(&mut self.keys, usage, down);
         if changed {
-            *byte = held;
             let report = keyboard_report(&self.keys);
             self.push(&report);
         }
@@ -398,6 +457,14 @@ impl VirtualMouse {
     /// Whether the doorbell collection is open, so reports leave without waiting for a tick.
     pub fn doorbell_open(&self) -> bool {
         self.doorbell.is_some()
+    }
+
+    /// Ring slots free for a report right now. The driver only frees more.
+    pub(crate) fn ring_free(&self) -> usize {
+        let shm = self.channel.data();
+        let head = shm.load_u32(OFF_RING_HEAD, Ordering::Relaxed);
+        let tail = shm.load_u32(OFF_RING_TAIL, Ordering::Relaxed);
+        MOUSE_RING_LEN.saturating_sub(head.wrapping_sub(tail) as usize)
     }
 
     fn driver_proto(&self) -> u32 {
@@ -414,7 +481,7 @@ impl VirtualMouse {
 }
 
 /// `CreateFileW` for writing, as a HID vendor collection allows.
-fn open_for_write(path: &str) -> Result<OwnedHandle> {
+pub(crate) fn open_for_write(path: &str) -> Result<OwnedHandle> {
     let wide = HSTRING::from(path);
     // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for the duration of the call; the
     // returned handle is owned solely by the `OwnedHandle` built from it.
@@ -442,8 +509,9 @@ static RESIDENT: Mutex<Option<VirtualMouse>> = Mutex::new(None);
 /// `None` = use `SendInput`.
 pub(crate) fn with_hid<R>(f: impl FnOnce(&mut VirtualMouse) -> R) -> Option<R> {
     let mut resident = RESIDENT.lock().unwrap_or_else(PoisonError::into_inner);
-    let m = resident.as_mut()?;
-    (m.route_input && m.fenced && m.ready()).then(|| f(m))
+    let m = resident.as_mut().filter(|m| m.route_input && m.fenced)?;
+    m.pump_when_due();
+    m.ready().then(|| f(m))
 }
 
 /// Let go of every button and key the resident device holds. A no-op while it carries no input.
@@ -476,11 +544,13 @@ pub(crate) fn ensure_resident() {
     });
 }
 
-/// Open-with-retry, then publish the device to [`RESIDENT`] and pump it every 250 ms. Open
-/// fails on a mailbox squat (another host) or a devnode in another session. A missing driver
-/// is not an open failure: the devnode stays and `DriverAttach` diagnoses via the pump, since
-/// each retry is a device arrival and removal the desktop announces. A late driver that
-/// breaks the fence ends the pump; the device goes and the open is retried.
+/// Open-with-retry, then publish the device to [`RESIDENT`] and service it every [`PUMP_TICK`]
+/// until it is settled. Settled, it waits on the driver's WUDFHost for up to [`SETTLED_TICK`],
+/// so a driver restart is re-delivered at once. Open fails on a mailbox squat (another
+/// host) or a devnode in another session. A missing driver is not an open failure: the devnode
+/// stays and `DriverAttach` diagnoses via the pump, since each retry is a device arrival and
+/// removal the desktop announces. A late driver that breaks the fence ends the pump; the device
+/// goes and the open is retried.
 fn keeper_thread() {
     loop {
         match VirtualMouse::open() {
@@ -492,12 +562,17 @@ fn keeper_thread() {
                 *RESIDENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
                 loop {
                     let mut resident = RESIDENT.lock().unwrap_or_else(PoisonError::into_inner);
-                    if resident.as_mut().is_some_and(|m| !m.service()) {
+                    let Some(m) = resident.as_mut() else { break };
+                    if !m.service() {
                         *resident = None;
                         break;
                     }
+                    let driver = m.settled_driver();
                     drop(resident);
-                    std::thread::sleep(Duration::from_millis(250));
+                    match driver {
+                        Some(process) => wait_for_exit(&process, SETTLED_TICK),
+                        None => std::thread::sleep(PUMP_TICK),
+                    }
                 }
             }
             Err(e) => {
@@ -510,6 +585,13 @@ fn keeper_thread() {
         }
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+/// Returns once `process` exits or `timeout` passes.
+fn wait_for_exit(process: &OwnedHandle, timeout: Duration) {
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `process` is a live handle with `SYNCHRONIZE`, borrowed for this call.
+    let _ = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), ms) };
 }
 
 /// Open a stand-alone device for the devtests and wait up to 10 s for its driver to take
@@ -581,15 +663,15 @@ pub fn spike_hold(secs: u64, relative: bool) -> Result<()> {
     Ok(())
 }
 
-/// Throwaway `pf_mouse_probe` at pad index 9: print which HID IOCTL hidclass
-/// forwards to a UMDF minidriver (`HidD_GetIndexedString` vs `IOCTL_HID_GET_STRING`).
+/// Throwaway `pf_mouse_probe` at index 9: print which HID string call hidclass forwards
+/// to a UMDF minidriver (`HidD_GetIndexedString` or `HidD_GetSerialNumberString`).
 /// The mailbox is LocalService-writable so the pad channel trusts the devnode's
 /// [`pf_driver_proto::gamepad::ChannelProof`] instead. Needs `pf_mouse` installed.
 pub fn channel_proof_probe() -> Result<()> {
     use crate::channel_proof::{self, ProofTransport};
 
-    /// A pad index no real pad uses, so the proof's index check is actually exercised and the
-    /// probe can never be confused with the resident mouse at 0.
+    /// Neither the console's mouse index (0) nor a seat's (12..=15), so the proof's index check
+    /// is actually exercised and the probe is never confused with a resident mouse.
     const PROBE_INDEX: u8 = 9;
 
     println!("creating a throwaway pf_mouse devnode (pad index {PROBE_INDEX})…");
@@ -630,15 +712,15 @@ pub fn channel_proof_probe() -> Result<()> {
         PROBE_INDEX as u32,
     ) {
         Ok(pid) => println!(
-            "RESULT: the devnode proved its driver is pid {pid} — the HID channel proof WORKS on \
+            "result: the devnode proved its driver is pid {pid} — the HID channel proof works on \
              this build of Windows, so the pad channel never has to trust the mailbox."
         ),
         Err(e) => println!(
-            "RESULT: no usable channel proof ({e:#}).\n\
-             If BOTH HID lines above say \"call failed\", hidclass on this build forwards neither \
+            "result: no usable channel proof ({e:#}).\n\
+             If both HID lines above say \"call failed\", hidclass on this build forwards neither \
              IOCTL to a UMDF minidriver and the HID pads/mouse need a different transport (the \
              xusb leg is unaffected — it owns its own device interface). If one says \"answered, \
-             but not a proof\", an OLD pf_mouse driver is installed: reinstall it by \
+             but not a proof\", an old pf_mouse driver is installed: reinstall it by \
              running the Punktfunk installer again."
         ),
     }
@@ -654,9 +736,7 @@ mod tests {
     #[test]
     fn only_a_reserved_seat_connector_moves_the_mouse_off_index_zero() {
         assert_eq!(mouse_index_for_slot(None), 0);
-        for refused in [
-            "", "0", "11", "16", "255", "999", "12.0", "-1", " 12", "12 ",
-        ] {
+        for refused in ["", "0", "7", "16", "255", "999", "12.0", "-1", " 12", "12 "] {
             assert_eq!(
                 mouse_index_for_slot(Some(OsStr::new(refused))),
                 0,
@@ -664,7 +744,7 @@ mod tests {
             );
         }
         let mut seen = Vec::new();
-        for slot in FIRST_SEAT_SLOT..=LAST_SEAT_SLOT {
+        for slot in pf_paths::seat::SEAT_SLOTS {
             let index = mouse_index_for_slot(Some(OsStr::new(&slot.to_string())));
             assert_eq!(index, slot);
             assert!(

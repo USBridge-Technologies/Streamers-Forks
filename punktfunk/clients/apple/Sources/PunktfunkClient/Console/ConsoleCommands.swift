@@ -9,7 +9,7 @@ import PunktfunkShared
 
 extension ConsoleModel {
     func drainCommands() {
-        guard let data = bridge.drainCmds().data(using: .utf8),
+        guard let data = bridge.drainCmds()?.data(using: .utf8),
             let cmds = try? JSONSerialization.jsonObject(with: data) as? [Any]
         else { return }
         for cmd in cmds {
@@ -49,6 +49,9 @@ extension ConsoleModel {
                 addr: a["addr"] as? String ?? "", port: port(a["port"]),
                 fpHex: a["fp_hex"] as? String ?? "",
                 deviceName: a["device_name"] as? String ?? "", req: a["req"] ?? ConsoleJSON.unasked)
+        case .cancelPair:
+            // The native request takes no cancel flag: it runs on, and its answer still pins.
+            break
         case .sendLogs:
             sendLogs(fp: a["fp_hex"] as? String ?? "", addr: a["addr"] as? String ?? "")
         case .saveHost:
@@ -59,6 +62,9 @@ extension ConsoleModel {
             updateHost(
                 key: a["key"] as? String ?? "", name: a["name"] as? String ?? "",
                 addr: a["addr"] as? String ?? "", port: port(a["port"]))
+        case .addHostAddress, .removeHostAddress, .useHostAddress:
+            editAddresses(command, key: a["key"] as? String ?? "", addr: a["addr"] as? String ?? "",
+                port: (a["port"] as? Int).map { UInt16($0) })
         case .forgetHost:
             if let host = host(key: a["key"] as? String ?? "") { store.remove(host) }
         case .savePreset:
@@ -112,6 +118,11 @@ extension ConsoleModel {
                 host.clipboardSync = a["on"] as? Bool ?? false
                 store.update(host)
             }
+        case .setKeepAddress:
+            if var host = host(key: a["key"] as? String ?? "") {
+                host.keepAddress = a["on"] as? Bool == true ? true : nil
+                store.update(host)
+            }
         case .endGame:
             endGame(
                 addr: a["addr"] as? String ?? "", mgmt: port(a["mgmt"]),
@@ -124,9 +135,7 @@ extension ConsoleModel {
                 fp: a["fp_hex"] as? String ?? "", appID: a["app_id"] as? String ?? "",
                 title: a["title"] as? String ?? "", action: action)
         case .hostAction:
-            hostAction(
-                fp: a["fp_hex"] as? String ?? "", id: a["action_id"] as? String ?? "",
-                label: a["label"] as? String ?? "")
+            hostAction(fp: a["fp_hex"] as? String ?? "", id: a["action_id"] as? String ?? "")
         case .setScreen:
             setScreen(
                 fp: a["fp_hex"] as? String ?? "", mgmt: port(a["mgmt"]),
@@ -183,26 +192,32 @@ extension ConsoleModel {
     /// The console's link test: one probe burst over a second connect, each phase pushed back
     /// as `SpeedPhase`. The console raised the takeover itself and owns clearing it. 720p60, as
     /// `pf_client_core::speed` connects: nothing presents a frame, and a 4K encode for a burst
-    /// would be slower for nothing. The recommendation is that module's integer rule.
+    /// would be slower for nothing. The recommendation is the integer rule of
+    /// `punktfunk_core::client::health::recommended_kbps`.
     private func speedTest(key: String, addr: String, port: UInt16, fp: String) {
         guard let identity = (try? ClientIdentityStore.shared.load())?.identity else {
             pushSpeed(key, ["Failed": String(localized: L10n.appleTrustNoIdentity)])
             return
         }
-        let pin = host(fp: fp, addr: addr, port: port)?.pinnedSHA256
+        let saved = host(fp: fp, addr: addr, port: port)
+        let pin = saved?.pinnedSHA256
         Task.detached(priority: .userInitiated) { [weak self] in
+            let pq = saved.flatMap { ClientIdentityStore.pqTrust(for: $0) }
             let conn: PunktfunkConnection
             do {
                 // A diagnostic session: probes only.
                 conn = try PunktfunkConnection(
                     host: addr, port: port, width: 1280, height: 720, refreshHz: 60,
-                    pinSHA256: pin, identity: identity,
+                    pinSHA256: pin, identity: identity, pq: pq,
                     deliveryFlags: PunktfunkConnection.deliveryProbeOnly)
             } catch {
                 await self?.pushSpeed(key, ["Failed": L10n.appleSpeedtestUnreachableBody(address: addr)])
                 return
             }
             defer { conn.close() }
+            // This connect may have moved the host's ML-DSA-87 pin: keep it.
+            let learned = conn.pqPin
+            if let saved { await self?.store.keepPQPin(saved.id, learned) }
             await self?.pushSpeed(key, "Measuring")
             // The whole check, reported once: the ceiling, the clean round and the findings.
             guard let r = conn.networkCheck() else {
@@ -258,7 +273,10 @@ extension ConsoleModel {
     // MARK: - library
 
     /// The shelf's catalog, its cached copy first so the grid is never empty while the fetch
-    /// runs, then what the host answers; a sleeping host is woken when auto-wake is on.
+    /// runs, then what the host answers; a sleeping host is woken when auto-wake is on. A live
+    /// answer is then watched (`LibraryLoad.changes`) until a newer list fetch or `detach`
+    /// cancels it: each change puts the titles in place under the same `req`, with no
+    /// `libraryBegin`, and posters only for titles that have none.
     /// `refreshOnly` asks about running titles alone. The list and phase go up under the last
     /// `FetchLibrary`'s `req`; a refetch this model starts reuses it, and `openShelf` says
     /// whether a fetch or an answer still belongs to the shelf the console has open.
@@ -267,6 +285,8 @@ extension ConsoleModel {
     func fetchLibrary(
         addr: String, port: UInt16 = 0, mgmt: UInt16, fp: String, refreshOnly: Bool
     ) {
+        // A list fetch ends the last shelf's load and watch, whichever way it goes on.
+        if !refreshOnly { fetching?.cancel() }
         let placeholder = store.hosts.first {
             $0.pinnedSHA256 == nil && $0.address == addr && $0.port == port
         }
@@ -309,7 +329,6 @@ extension ConsoleModel {
             }
             return
         }
-        fetching?.cancel()
         artTask?.cancel()
         artShown = []
         bridge.push(.libraryBegin, "{}")
@@ -317,10 +336,12 @@ extension ConsoleModel {
         let autoWake = UserDefaults.standard.object(forKey: DefaultsKey.autoWake) as? Bool
             ?? SettingDefault.autoWake
         // The console plays as a remembered pick only, so its shelf is that profile's.
+        let profile = host.pickedProfile.flatMap { $0.remember ? $0.id : nil }
         let events = LibraryLoad.run(
             target: target, hostID: host.id.uuidString, wakeMacs: host.wakeMacs, autoWake: autoWake,
-            profile: host.pickedProfile.flatMap { $0.remember ? $0.id : nil })
+            profile: profile)
         fetching = Task { [weak self] in
+            var since: UInt64?
             for await event in events {
                 guard let self, openShelf.accepts(.answer(serial: serial), fp: fp) else { return }
                 switch event {
@@ -330,11 +351,12 @@ extension ConsoleModel {
                     loadArt(cached.games, target: target, cachedOnly: true)
                 case .waking:
                     bridge.push(.libraryStale, "1")
-                case .fetched(let games):
+                case .fetched(let games, let seq):
                     bridge.push(.libraryGames, ConsoleJSON.libraryGames(req, games))
                     let phase = games.isEmpty ? "Empty" : "Ready"
                     bridge.push(.libraryPhase, ConsoleJSON.libraryPhase(req, phase))
                     loadArt(games, target: target)
+                    since = seq
                 case .failed(_, hadCache: true):
                     // The cached shelf stays up, marked offline, with the covers the cache held.
                     bridge.push(.libraryStale, "2")
@@ -347,6 +369,14 @@ extension ConsoleModel {
                 case .status(let answer):
                     pushStatus(answer, serial: serial, fp: fp)
                 }
+            }
+            guard let since, !Task.isCancelled else { return }
+            let changes = LibraryLoad.changes(
+                target: target, hostID: host.id.uuidString, profile: profile, since: since)
+            for await change in changes {
+                guard let self, openShelf.accepts(.answer(serial: serial), fp: fp) else { return }
+                bridge.push(.libraryGames, ConsoleJSON.libraryGames(req, change.games))
+                loadArt(change.games, target: target)
             }
         }
     }
@@ -502,27 +532,54 @@ extension ConsoleModel {
         }
     }
 
-    /// Starts a profile's stopped seat. The shell polls `FetchProfiles` for `ready` itself.
+    /// Starts a profile's stopped seat. A seat that does not start is pushed as `seatWake`; the
+    /// shell polls `FetchProfiles` for one that does.
     private func wakeProfile(addr: String, mgmt: UInt16, fp: String, id: String) {
         guard let host = host(fp: fp, addr: addr, port: 0) else { return }
-        Task { try? await ProfileFetch.wake(host, mgmt: mgmt, id: id) }
+        Task { [weak self] in
+            do {
+                try await ProfileFetch.wake(host, mgmt: mgmt, id: id)
+            } catch {
+                self?.bridge.push(.seatWake, ConsoleJSON.seatWake(fp: fp, id: id, error))
+            }
+        }
     }
 
     private func pushProfiles(_ fp: String, _ answer: Any) {
         bridge.push(.profiles, ConsoleJSON.string(["fp_hex": fp, "answer": answer]))
     }
 
+    /// The console's entry goes through the form's rules: the address is stored bare, and a
+    /// pasted port wins over the field. A saved host that answers there takes the address
+    /// (`HostStore.addTyped`), said in a notice.
     private func saveHost(name: String, addr: String, port: UInt16) {
-        var host = StoredHost(name: name, address: addr)
-        host.port = port
-        store.add(host)
+        var host = StoredHost(name: "", address: "")
+        HostFormDraft(name: name, address: addr, port: String(port)).apply(to: &host)
+        Task { [weak self] in
+            guard let self, let joined = await store.addTyped(host) else { return }
+            notice(L10n.hostsAddressJoined(host: joined.displayName))
+            pushHosts()
+        }
     }
 
     private func updateHost(key: String, name: String, addr: String, port: UInt16) {
         guard var host = host(key: key) else { return }
-        host.name = name
-        host.address = addr
-        host.port = port
+        HostFormDraft(name: name, address: addr, port: String(port)).apply(to: &host)
+        store.update(host)
+    }
+
+    /// One edit of a saved host's Addresses list, by the rule the host's own page uses. No
+    /// `port` is the host's own, which only an added address may leave out.
+    private func editAddresses(
+        _ command: ConsoleBridge.Command, key: String, addr: String, port: UInt16?
+    ) {
+        guard var host = host(key: key) else { return }
+        let port = port ?? host.port
+        switch command {
+        case .addHostAddress: host.giveAddress(addr, port: port)
+        case .removeHostAddress: host.removeAddress(addr, port: port)
+        default: host.move(to: addr, port: port)
+        }
         store.update(host)
     }
 
@@ -556,7 +613,9 @@ extension ConsoleModel {
             onOnline: { [weak self] in
                 guard let self else { return }
                 bridge.push(.wake, "null")
-                if thenConnect { actions.connect(host, preset, .send(host.pickedProfile?.id)) }
+                // Only a remembered pick plays unasked, as the console's own connect.
+                let remembered = host.pickedProfile.flatMap { $0.remember ? $0.id : nil }
+                if thenConnect { actions.connect(host, preset, .send(remembered)) }
             })
     }
 
@@ -585,8 +644,8 @@ extension ConsoleModel {
     private func pair(addr: String, port: UInt16, pin: String, deviceName: String, req: Any) {
         bridge.push(.pair, ConsoleJSON.pairBusy(req))
         accessRequest = UUID() // a request still waiting answers no screen now
-        ceremony.run(host: addr, port: port, pin: pin, clientName: deviceName) { [weak self] cert in
-            self?.paired(addr: addr, port: port, cert: cert, req: req)
+        ceremony.run(host: addr, port: port, pin: pin, clientName: deviceName) { [weak self] host in
+            self?.paired(addr: addr, port: port, as: host, req: req)
         }
     }
 
@@ -606,13 +665,14 @@ extension ConsoleModel {
                     guard let pin else { throw PunktfunkClientError.invalidPin }
                     let identity = try ClientIdentityStore.shared.loadForPairing()
                     return try PunktfunkKit.requestAccess(
-                        host: addr, port: port, identity: identity, pinSHA256: pin, name: name)
+                        host: addr, port: port, identity: identity,
+                        pq: ClientIdentityStore.pqIdentity(), pinSHA256: pin, name: name)
                 }
             }.value
             guard let self, accessRequest == token else { return }
             switch result {
-            case .success(let cert):
-                paired(addr: addr, port: port, cert: cert, req: req)
+            case .success(let host):
+                paired(addr: addr, port: port, as: host, req: req)
             case .failure(let error):
                 let hostName = host(fp: "", addr: addr, port: port)?.displayName ?? addr
                 let why = ConnectOffer.failureMessage(
@@ -623,15 +683,15 @@ extension ConsoleModel {
         }
     }
 
-    /// Pin `cert` and tell the Pair screen that sent `req`. The record is the one a command
-    /// naming `cert` at `addr:port` means (`ConsoleJSON.host`), else the advert there, saved as
-    /// a tap on it would.
-    private func paired(addr: String, port: UInt16, cert: Data, req: Any) {
-        let fp = cert.map { String(format: "%02x", $0) }.joined()
+    /// Pin what the pairing gave and tell the Pair screen that sent `req`. The record is the one
+    /// a command naming that fingerprint at `addr:port` means (`ConsoleJSON.host`), else the
+    /// advert there, saved as a tap on it would.
+    private func paired(addr: String, port: UInt16, as paired: PairedHost, req: Any) {
+        let fp = paired.fingerprint.map { String(format: "%02x", $0) }.joined()
         let host = self.host(fp: fp, addr: addr, port: port)
             ?? saveAdvert(addr: addr, port: port, fp: fp)
-        store.pin(host.id, fingerprint: cert)
-        actions.paired(host, cert)
+        let kept = store.pin(host.id, fingerprint: paired.fingerprint, pqPin: paired.pqPin)
+        actions.paired(kept ?? host, paired)
         bridge.push(.pair, ConsoleJSON.pairPaired(req, key: fp))
         pushHosts()
     }
@@ -695,13 +755,14 @@ extension ConsoleModel {
         }
     }
 
-    private func hostAction(fp: String, id: String, label: String) {
+    /// The notice is `HostPower.invoke`'s sentence, the one the host card shows.
+    private func hostAction(fp: String, id: String) {
         guard let host = host(fp: fp, addr: "", port: 0),
             let action = power.actions(for: host).first(where: { $0.id == id })
         else { return }
         Task { [weak self] in
             guard let outcome = await self?.power.invoke(action, on: host) else { return }
-            self?.notice(outcome.ok ? "\(label) sent." : outcome.message)
+            self?.notice(outcome.message)
         }
     }
 }

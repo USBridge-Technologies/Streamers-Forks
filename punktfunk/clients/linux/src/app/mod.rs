@@ -1,9 +1,9 @@
 //! The application shell as a relm4 component tree: [`AppModel`] owns the window, the
 //! [`Store`], navigation, and the spawned session children's lives. Hosts and Library are
-//! child components, the two destinations of one view stack (design §2.1); dialogs are plain
-//! GTK invoked from `update`. The connect flow is in `connect.rs`, host requests beside a
-//! stream in `host_ops.rs`. Every stream runs in the `punktfunk-session` Vulkan binary —
-//! the shell never touches video.
+//! child components, the two destinations of one view stack
+//! (design/linux-client-overhaul.md §2.1); dialogs are plain GTK invoked from `update`. The
+//! connect flow is in `connect.rs`, host requests beside a stream in `host_ops.rs`. Every
+//! stream runs in the `punktfunk-session` Vulkan binary — the shell never touches video.
 
 mod connect;
 pub mod gate;
@@ -18,8 +18,9 @@ use crate::store::{Changed, Store};
 use crate::trust;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use pf_client_core::connect::CardKey;
 use pf_client_core::orchestrate::{
-    self, trust_route, ConnectAttempt, ConnectOutcome, ExitRoute, HostTarget, TrustRoute,
+    self, Connect, ConnectOutcome, ExitRoute, Gate, HostTarget, WhoPlays,
 };
 use pf_client_core::profiles::{ListedProfile as ProfileRow, ProfilePick};
 use pf_client_core::settings::GamepadUi;
@@ -27,7 +28,7 @@ use pf_client_core::start;
 use pf_client_core::unlock::{starting_line, Pending};
 use pf_l10n::{client, desktop};
 use relm4::prelude::*;
-use spawn::{CancelHandle, SpawnOpts};
+use spawn::CancelHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -72,16 +73,26 @@ pub enum AppMsg {
     /// A `punktfunk://` URL arrived (scheme handler, a shortcut, or a second invocation
     /// forwarded to this instance by GApplication) — design/client-deep-links.md §4.1.
     DeepLink(String),
-    /// The trust gate in front of every connect (see `AppModel::connect`).
+    /// A click: the connect and the trust gate in front of it (see `AppModel::connect`).
     Connect(ConnectRequest),
-    /// Connect to a saved host that isn't advertising but has a known MAC: fire a wake
-    /// packet and DIAL IMMEDIATELY (mDNS absence ≠ unreachable — routed/Tailscale hosts
-    /// never advertise here); only a failed dial falls into the visible wake-and-wait.
+    /// A click on a saved host read as asleep: with auto-wake on, the magic packet goes out
+    /// and the dial starts at once, since mDNS absence is not unreachable. Only a failed dial
+    /// falls into the visible wake-and-wait.
     WakeConnect(ConnectRequest),
+    /// A link's PIN pairing held as `fp_hex`: the card's connect goes on.
+    Paired {
+        key: CardKey,
+        fp_hex: String,
+    },
+    /// The wake wait found the card's host at `at`.
+    Woken {
+        key: CardKey,
+        at: HostTarget,
+    },
     /// The SPAKE2 PIN ceremony dialog.
     Pair(ConnectRequest),
     SpeedTest(ConnectRequest),
-    /// The Library on this host's shelf.
+    /// The Library on this host's shelf. On this device's own host the request's title plays.
     OpenLibrary(ConnectRequest),
     /// "Switch profile…": the picker without a connect.
     SwitchProfile(ConnectRequest),
@@ -139,22 +150,19 @@ pub enum AppMsg {
     Find,
     /// Rescan the network, or reload the shelf.
     Reload,
-    /// Spawn the session child now (trust already decided; `tofu` = persist the
+    /// Spawn the card's session child now (trust already decided; `tofu` = persist the
     /// fingerprint once the child proves it).
     StartSession {
-        req: ConnectRequest,
+        key: CardKey,
         fp_hex: String,
         tofu: bool,
-        opts: SpawnOpts,
+        dial: WhoPlays,
     },
-    /// The child presented its first frame.
-    SessionReady {
-        req: ConnectRequest,
-        fp_hex: String,
-    },
-    /// The child exited (the session is over, or the connect failed).
+    /// The card's child presented its first frame.
+    SessionReady(CardKey),
+    /// The card's child exited (the session is over, or the connect failed).
     SessionExited {
-        req: ConnectRequest,
+        key: CardKey,
         code: i32,
         error: Option<pf_client_core::orchestrate::SessionError>,
         ended: Option<String>,
@@ -191,12 +199,12 @@ pub enum AppMsg {
     ShowAbout,
     ShowAddHost,
     /// End this card key's stream the way its window does, or every stream with `None`.
-    Disconnect(Option<String>),
+    Disconnect(Option<pf_client_core::connect::CardKey>),
     Toast(String),
     /// A title left the Library's shelf: the line, with Undo for the title's id.
     Hidden(String, String),
-    /// A plain connect the host parked for its operator: show the waiting dialog.
-    AwaitingApproval(ConnectRequest),
+    /// A plain connect the host parked for its operator: show the card's waiting dialog.
+    AwaitingApproval(CardKey),
 }
 
 pub struct AppInit {
@@ -213,8 +221,11 @@ impl SimpleComponent for AppModel {
     type Widgets = AppWidgets;
 
     fn init_root() -> Self::Root {
-        // The minimum size is what the narrow breakpoint is checked against.
+        // `init` presents the window before relm4 adds it to the application, and GTK names a
+        // Wayland surface by the application it belongs to when it maps. The minimum size is
+        // what the narrow breakpoint is checked against.
         adw::ApplicationWindow::builder()
+            .application(&relm4::main_application())
             .title("Punktfunk")
             .default_width(1200)
             .default_height(780)
@@ -252,10 +263,10 @@ impl SimpleComponent for AppModel {
             None if crate::shots::shot_scene().is_none() => remember_size(&window, &store),
             None => {}
         }
-        // Recolour the shell from the desktop theme (Omarchy only; one stat everywhere else).
-        // Every colour in `data/style.css` resolves through libadwaita's named palette, so
-        // redefining those names is all it takes. After the settings load, because the
-        // "Follow the Omarchy theme" switch decides whether it draws.
+        // Recolour the shell from the desktop theme (Omarchy only; one stat elsewhere).
+        // `data/style.css` takes its colours from libadwaita's named palette (scrims and preset
+        // swatches are fixed literals), so redefining those names is all it takes. After the
+        // settings load: the "Follow the Omarchy theme" switch decides whether it draws.
         crate::desktop::omarchy::install(store.settings().follow_os_theme);
         // Device lists for the settings pickers: probe in the background, ready long
         // before the dialog opens. A missing session binary or absent PipeWire just
@@ -401,24 +412,17 @@ impl SimpleComponent for AppModel {
             fullscreen_by_setting: false,
         };
         install_actions(&model.window, &sender);
-        // Controller-optimized UI reads the count on every change; the service has no event
-        // for a pad arriving, and a 1 s poll is one lock and a short Vec.
+        // Controller-optimized UI reads the count on every change, which the gamepad thread
+        // reports. A message to an app that has gone is dropped.
         if cfg!(feature = "console") && crate::shots::shot_scene().is_none() {
-            let (gamepad, sender) = (model.gamepad.clone(), sender.clone());
-            let mut last = 0;
-            glib::timeout_add_seconds_local(1, move || {
-                let n = gamepad.pads().len();
-                if n != last {
-                    last = n;
-                    sender.input(AppMsg::Pads(n));
-                }
-                glib::ControlFlow::Continue
-            });
+            let input = sender.input_sender().clone();
+            model.gamepad.on_pads_changed(Some(Box::new(move |n| {
+                let _ = input.send(AppMsg::Pads(n));
+            })));
         }
 
         // CI screenshot mode: dispatch the scripted scene once the window is actually
-        // mapped (AdwDialogs need a live window; relm4 maps it after `init` returns, so
-        // this can't run inline like the pre-relm4 `activate` path did).
+        // mapped. AdwDialogs need a live window, and relm4 maps it after `init` returns.
         if let Some(scene) = crate::shots::shot_scene() {
             let ctx = crate::shots::ShotCtx {
                 window: model.window.clone(),
@@ -459,14 +463,7 @@ impl SimpleComponent for AppModel {
         } else if bare {
             let settings = model.store.settings();
             let known = model.store.hosts();
-            let (default, source) = start::default_host_with_source(&settings, &known);
-            tracing::info!(
-                start_in = start::StartIn::parse(&settings.start_in).as_str(),
-                default = default.map_or("none", |i| known.hosts[i].name.as_str()),
-                source = source.as_str(),
-                "client start"
-            );
-            let screen = start::start_screen(&settings, &known);
+            let screen = start::start_screen_logged(&settings, &known, "client");
             drop(settings);
             if let Some(i) = screen.host_index() {
                 let req = ConnectRequest {
@@ -476,8 +473,17 @@ impl SimpleComponent for AppModel {
                 sender.input(AppMsg::OpenLibrary(req.clone()));
                 // Stream is the library PLUS a connect, never a screen of its own: the session
                 // window is the overlay, so ending it leaves the shelf on screen underneath.
+                // This device's own host stays on its shelf; asking that blocks, so off here.
                 if matches!(screen, start::Start::Stream(_)) {
-                    sender.input(AppMsg::WakeConnect(req));
+                    let sender = sender.input_sender().clone();
+                    std::thread::Builder::new()
+                        .name("punktfunk-start".into())
+                        .spawn(move || {
+                            if let orchestrate::Opens::Connect(req) = orchestrate::opens(req) {
+                                sender.emit(AppMsg::WakeConnect(req));
+                            }
+                        })
+                        .ok();
                 }
             }
         }
@@ -494,31 +500,13 @@ impl SimpleComponent for AppModel {
     fn update(&mut self, msg: AppMsg, sender: ComponentSender<Self>) {
         match msg {
             AppMsg::DeepLink(url) => self.open_deep_link(&url, &sender),
-            AppMsg::Connect(req) => self.connect(req, &sender),
-            AppMsg::WakeConnect(req) => {
-                let key = req.card_key();
-                if !self.flights.busy(&key) {
-                    // Never gate the dial on mDNS presence: a routed host (Tailscale/VPN) never
-                    // advertises. The magic packet goes first, fire-and-forget, so an asleep box
-                    // boots while the dial times out, and the fallback is armed for THIS request.
-                    // Auto-wake off means no packet and no wake-and-wait, just the normal dial
-                    // error; the host-card menu's explicit "Wake host" stays ungated.
-                    if self.store.settings().auto_wake {
-                        crate::wol::wake(&req.host.mac, req.host.addr.parse().ok());
-                        self.flights.of(&key).attempt.arm_wake(&req.host);
-                    }
-                    sender.input(AppMsg::Connect(req));
-                }
-            }
+            AppMsg::Connect(req) => self.connect(req, false, &sender),
+            AppMsg::WakeConnect(req) => self.connect(req, true, &sender),
+            AppMsg::Paired { key, fp_hex } => self.paired(key, fp_hex, &sender),
+            AppMsg::Woken { key, at } => self.woken(key, at, &sender),
             AppMsg::Pair(req) => {
                 if !self.flights.busy(&req.card_key()) {
-                    crate::app::gate::pin_dialog(
-                        &self.window,
-                        &sender,
-                        self.identity.clone(),
-                        req,
-                        false,
-                    );
+                    gate::pin_dialog(&self.window, &sender, self.identity.clone(), req);
                 }
             }
             AppMsg::SpeedTest(req) => self.speed_test(req, &sender),
@@ -586,18 +574,21 @@ impl SimpleComponent for AppModel {
                 _ => self.hosts.emit(HostsMsg::Rescan),
             },
             AppMsg::StartSession {
-                req,
+                key,
                 fp_hex,
                 tofu,
-                opts,
-            } => self.start_session(req, fp_hex, tofu, opts, &sender),
-            AppMsg::SessionReady { req, fp_hex } => self.session_ready(req, fp_hex),
+                dial,
+            } => self.start_session(key, fp_hex, tofu, dial, &sender),
+            AppMsg::SessionReady(key) => self.session_ready(key),
             AppMsg::SessionExited {
-                req,
+                key,
                 code,
                 error,
                 ended,
-            } => self.session_exited(req, code, error, ended, &sender),
+            } => {
+                self.library.emit(LibraryMsg::StreamEnded);
+                self.session_exited(key, code, error, ended, &sender)
+            }
             AppMsg::OpenConsole => self.open_console(&sender, false),
             AppMsg::Pads(n) => {
                 let prev = std::mem::replace(&mut self.pads, n);
@@ -633,7 +624,7 @@ impl SimpleComponent for AppModel {
             AppMsg::ShowAbout => crate::settings::show_about(&self.window),
             AppMsg::ShowAddHost => self.hosts.emit(HostsMsg::ShowAddHost),
             AppMsg::Disconnect(key) => {
-                self.flights.terminate(key.as_deref(), DISCONNECT_GRACE);
+                self.flights.terminate(key.as_ref(), DISCONNECT_GRACE);
                 self.show_streams();
             }
             AppMsg::Toast(msg) => self.toast(&msg),
@@ -646,16 +637,18 @@ impl SimpleComponent for AppModel {
                 });
                 self.toasts.add_toast(toast);
             }
-            AppMsg::AwaitingApproval(req) => {
-                let flight = self.flights.of(&req.card_key());
+            AppMsg::AwaitingApproval(key) => {
+                let flight = self.flights.of(&key);
                 // A request for access already shows it. A dial with an unlock waits for its
                 // desktop to start, which is a progress line, not an approval.
                 if flight.waiting.borrow().is_none() {
-                    if let connect::Slot::Session(child, _) = &flight.slot {
+                    if let (connect::Slot::Session(child, _), Some(c)) =
+                        (&flight.slot, &flight.connect)
+                    {
                         let child = child.clone();
                         let cancel = move || child.terminate(DISCONNECT_GRACE);
-                        let name = &req.host.name;
-                        match flight.attempt.on_pending() {
+                        let name = &c.request().host.name;
+                        match c.on_pending() {
                             Pending::Starting => {
                                 let line = starting_line(name);
                                 gate::present_wait(
@@ -734,9 +727,9 @@ thread_local! {
     /// main thread: `connect_open` fires there, and so does the model's `init`.
     static LINK_TX: std::cell::RefCell<Option<relm4::Sender<AppMsg>>> =
         const { std::cell::RefCell::new(None) };
-    /// URLs that arrived before the model existed — the cold-start case, where GApplication
-    /// runs `open` before `activate` builds the window. A dropped URL is the one outcome a
-    /// link must never have, so they wait here instead.
+    /// URLs delivered before the model exists. relm4 builds the model on `startup`, which
+    /// GApplication emits before `open`; a dropped URL is the one outcome a link must never
+    /// have, so an early one waits here instead.
     static PENDING_LINKS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -812,10 +805,9 @@ pub fn run() -> glib::ExitCode {
     if let Some(code) = crate::cli::headless_host_command() {
         return code;
     }
-    // Streams and the console library live in the session binary now — exec it,
-    // forwarding the relevant argv (the Decky wrapper keeps working through the shell
-    // until it's repointed).
-    // `--browse` may be bare now (the console home — hosts, pairing, settings), so the
+    // Streams and the console library live in the session binary — exec it, forwarding the
+    // relevant argv (the Decky wrapper launches this shell with `--browse`).
+    // `--browse` may be bare (the console home — hosts, pairing, settings), so the
     // gate is the flag, not a value after it.
     if crate::cli::arg_value("--connect").is_some()
         || crate::cli::arg_flag("--browse")
@@ -824,6 +816,8 @@ pub fn run() -> glib::ExitCode {
         return crate::cli::exec_session();
     }
     set_language();
+    // X11's WM_CLASS is the program name; a desktop entry matches the window by it.
+    glib::set_prgname(Some(APP_ID));
 
     // HANDLES_OPEN is what makes `Exec=punktfunk-client %u` work: GApplication turns the URI
     // into an `open` call, and — this is the part that matters — a SECOND invocation forwards
@@ -843,7 +837,7 @@ pub fn run() -> glib::ExitCode {
         for f in files {
             deliver_deep_link(f.uri().to_string());
         }
-        // `open` does not raise a window on its own; the model's activate handler does.
+        // `open` does not raise a window on its own; relm4's activate handler does.
         app.activate();
     });
     // One SDL context for the whole process, started while single-threaded.

@@ -26,6 +26,7 @@ class ConnectRequestVectorTest {
         width = getInt("width"),
         height = getInt("height"),
         refreshHz = getInt("refreshHz"),
+        refreshMilliHz = getInt("refreshMilliHz"),
         certPem = getString("certPem"),
         keyPem = getString("keyPem"),
         pinHex = getString("pinHex"),
@@ -58,6 +59,14 @@ class ConnectRequestVectorTest {
         viewWidth = getInt("viewWidth"),
         viewHeight = getInt("viewHeight"),
         hostScreen = getString("hostScreen"),
+        displayWidthMm = getInt("displayWidthMm"),
+        displayHeightMm = getInt("displayHeightMm"),
+        monitorWidthMm = getInt("monitorWidthMm"),
+        monitorHeightMm = getInt("monitorHeightMm"),
+        pqCertPem = getString("pqCertPem"),
+        pqKeyPem = getString("pqKeyPem"),
+        pqPinHex = getString("pqPinHex"),
+        pqPinConfirmed = getBoolean("pqPinConfirmed"),
     )
 
     /** One JSON value, whatever the key order or number spelling. */

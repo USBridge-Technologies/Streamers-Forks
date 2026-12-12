@@ -39,6 +39,10 @@ struct Decoder::Impl final : public WaveletBuffers
 	VkDeviceSize in_place_size = 0;
 	VkDeviceSize in_place_reserve = 0;
 	bool pushing_in_place = false;
+	// PUNKTFUNK (patch 0019): the most words one sequence's copied packets hold. Twice the
+	// client's ring slot for this geometry (au_capacity in pf-client-video's payload.rs) plus
+	// 1 MiB: an honest sequence is one frame's packets, well below it.
+	uint64_t max_copied_words = 0;
 	ImageViewHandle linear_views[3];
 	int decoded_blocks = 0;
 	int total_blocks_in_sequence = 0;
@@ -57,7 +61,7 @@ struct Decoder::Impl final : public WaveletBuffers
 	bool dequant(CommandBuffer &cmd);
 	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
 	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
-	void init_block_meta() override;
+	bool init_block_meta() override;
 	void clear();
 
 	bool upload_payload(CommandBuffer &cmd);
@@ -76,12 +80,17 @@ Decoder::~Decoder()
 {
 }
 
+// PUNKTFUNK (patch 0015): the dequant reads at most this far past a packet's start, whatever
+// its ballot, control words and q bits claim: 2360 bytes of header, codes and bit planes, then
+// sign words to byte 2492.
+static constexpr VkDeviceSize max_packet_read = 4096;
+
+// PUNKTFUNK (patch 0015): every packet start lies max_packet_read inside the buffer the dequant
+// reads, so the GPU stays in bounds without robustBufferAccess.
 bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
 {
 	VkDeviceSize required_size = payload_data_cpu.size() * sizeof(uint32_t);
-
-	// Avoid edge case OOB access without robustness on the payload buffer during dequant.
-	VkDeviceSize required_size_padded = required_size + 16;
+	VkDeviceSize required_size_padded = required_size + max_packet_read;
 
 	// PUNKTFUNK (patch 0011): the caller's memory is never reallocated. In-place packets are
 	// already in it; copies land in its reserved head and must fit.
@@ -96,6 +105,16 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
 	}
 	else if (!payload_data || required_size_padded > payload_data->get_create_info().size)
 	{
+		// This shouldn't happen to demote to texel buffers if we need to deal with massive gigantic payloads.
+		payload_r8_image.reset();
+		payload_r16_image.reset();
+		payload_r32_image.reset();
+		// PUNKTFUNK (patch 0016): no handle outlives the old buffer. A null buffer or view fails
+		// this decode with no payload buffer, so the next decode builds both again.
+		payload_u8_view.reset();
+		payload_u16_view.reset();
+		payload_u32_view.reset();
+
 		BufferCreateInfo bufinfo;
 		bufinfo.size = std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2);
 		bufinfo.usage =
@@ -104,6 +123,8 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
 			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 		bufinfo.domain = BufferDomain::Device;
 		payload_data = device->create_buffer(bufinfo);
+		if (!payload_data)
+			return false;
 		device->set_name(*payload_data, "payload-data");
 
 		if (use_readonly_texel_buffer)
@@ -118,12 +139,12 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
 			payload_u16_view = device->create_buffer_view(view_info);
 			view_info.format = VK_FORMAT_R32_UINT;
 			payload_u32_view = device->create_buffer_view(view_info);
+			if (!payload_u8_view || !payload_u16_view || !payload_u32_view)
+			{
+				payload_data.reset();
+				return false;
+			}
 		}
-
-		// This shouldn't happen to demote to texel buffers if we need to deal with massive gigantic payloads.
-		payload_r8_image.reset();
-		payload_r16_image.reset();
-		payload_r32_image.reset();
 	}
 
 	if (need_image_transition)
@@ -139,11 +160,18 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
 			}
 		}
 		cmd.end_barrier_batch();
-		need_image_transition = false;
+		// PUNKTFUNK (patch 0016): decode() clears need_image_transition on success. A failed
+		// decode discards this command buffer, barrier included.
 	}
 
+	// PUNKTFUNK (patch 0016): a null staging allocation fails the decode.
 	if (!payload_data_cpu.empty())
-		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
+	{
+		void *staging = cmd.update_buffer(*payload_data, 0, required_size);
+		if (!staging)
+			return false;
+		memcpy(staging, payload_data_cpu.data(), required_size);
+	}
 	return true;
 }
 
@@ -286,6 +314,16 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 			return false;
 		}
 
+		// PUNKTFUNK (patch 0019): a copied block that is new to this sequence must fit under
+		// max_copied_words. A block already queued adds nothing; an in-place one copies nothing.
+		if (!pushing_in_place && dequant_offset_buffer_cpu[header->block_index] == UINT32_MAX &&
+		    uint64_t(payload_data_cpu.size()) + header->payload_words > max_copied_words)
+		{
+			LOGE("Copied payload passes %llu words in one sequence.\n",
+			     static_cast<unsigned long long>(max_copied_words));
+			return false;
+		}
+
 		if (!decode_packet(header))
 			return false;
 
@@ -302,7 +340,8 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 	return true;
 }
 
-void Decoder::Impl::init_block_meta()
+// PUNKTFUNK (patch 0016): false on a null buffer.
+bool Decoder::Impl::init_block_meta()
 {
 	WaveletBuffers::init_block_meta();
 
@@ -312,10 +351,16 @@ void Decoder::Impl::init_block_meta()
 
 	info.size = block_count_32x32 * sizeof(uint32_t);
 	dequant_offset_buffer = device->create_buffer(info);
+	if (!dequant_offset_buffer)
+		return false;
 	device->set_name(*dequant_offset_buffer, "meta-buffer");
 	dequant_offset_buffer_cpu.resize(block_count_32x32);
 
 	payload_data_cpu.reserve(1024 * 1024);
+	// PUNKTFUNK (patch 0019): a ring slot is 6 bits a pixel at 4:2:0, 9 at 4:4:4.
+	uint64_t slot = uint64_t(width) * uint64_t(height) * (chroma == ChromaSubsampling::Chroma444 ? 9 : 6) / 8;
+	max_copied_words = (2 * slot + 1024 * 1024) / sizeof(uint32_t);
+	return true;
 }
 
 bool Decoder::Impl::dequant(CommandBuffer &cmd)
@@ -765,12 +810,14 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 		push.inv_resolution.x = 1.0f / float(push.resolution.x);
 		push.inv_resolution.y = 1.0f / float(push.resolution.y);
 		cmd.push_constants(&push, 0, sizeof(push));
-		cmd.set_specialization_constant_mask(1);
+		cmd.set_specialization_constant_mask(3);
 		cmd.set_specialization_constant(0, false);
+		cmd.set_specialization_constant(1, 1.0f);
 
 		if (input_level == 0)
 		{
 			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, views.range_scale);
 			if (chroma == ChromaSubsampling::Chroma444)
 			{
 				for (int c = 0; c < NumComponents; c++)
@@ -803,6 +850,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 				{
 					cmd.set_storage_texture(0, 1, *views.planes[c]);
 					cmd.set_specialization_constant(0, true);
+					cmd.set_specialization_constant(1, views.range_scale);
 				}
 				else
 					cmd.set_storage_texture(0, 1, *component_ll_views[c][input_level - 1]);
@@ -919,9 +967,15 @@ bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
 			return false;
 		}
 
-		memcpy(cmd.update_buffer(*dequant_offset_buffer, 0,
-		                         dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front())),
-		       dequant_offset_buffer_cpu.data(), dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front()));
+		// PUNKTFUNK (patch 0016): a null staging allocation fails the decode.
+		VkDeviceSize offsets_size = dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front());
+		void *offsets = cmd.update_buffer(*dequant_offset_buffer, 0, offsets_size);
+		if (!offsets)
+		{
+			cmd.end_region();
+			return false;
+		}
+		memcpy(offsets, dequant_offset_buffer_cpu.data(), offsets_size);
 
 		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -946,6 +1000,7 @@ bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
 	}
 
 	decoded_frame_for_current_sequence = true;
+	need_image_transition = false;
 	return true;
 }
 
@@ -1010,6 +1065,9 @@ void Decoder::Impl::check_linear_texture_support()
 	bufinfo.allocation_requirements.size = 4 * 1024 * 1024;
 	bufinfo.allocation_requirements.memoryTypeBits = UINT32_MAX;
 	payload_data = device->create_buffer(bufinfo);
+	// PUNKTFUNK (patch 0016): with no buffer, upload_payload builds one and its texel views.
+	if (!payload_data)
+		return;
 	device->set_name(*payload_data, "payload-data");
 
 	const auto *alias = &payload_data->get_allocation();
@@ -1037,11 +1095,23 @@ void Decoder::Impl::check_linear_texture_support()
 	}
 
 	if (payload_r8_image && payload_r16_image && payload_r32_image)
+	{
 		LOGI("Using linear textures instead of texel buffers.\n");
+	}
+	else
+	{
+		// PUNKTFUNK (patch 0016): this buffer has no texel views, so an incomplete set drops it
+		// and upload_payload builds the texel buffer path.
+		payload_r8_image.reset();
+		payload_r16_image.reset();
+		payload_r32_image.reset();
+		payload_data.reset();
+	}
 }
 
 // PUNKTFUNK (patch 0011): see Decoder::set_payload_memory. On failure the decoder keeps no
-// caller handle and rebuilds its own payload on the next decode.
+// caller handle and rebuilds its own payload on the next decode. Patch 0014: each handle
+// goes from uint64_t straight to its type, so a 32-bit target keeps all 64 bits.
 bool Decoder::Impl::set_payload_memory(uint64_t buffer, uint64_t size, uint64_t copy_reserve, void *host,
                                        const uint64_t linear[3], uint32_t rows)
 {
@@ -1066,7 +1136,7 @@ bool Decoder::Impl::set_payload_memory(uint64_t buffer, uint64_t size, uint64_t 
 	             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 	             VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 	info.domain = BufferDomain::Device;
-	payload_data = device->wrap_buffer(info, (VkBuffer)(uintptr_t)buffer, false);
+	payload_data = device->wrap_buffer(info, (VkBuffer)buffer, false);
 	if (!payload_data)
 		return false;
 
@@ -1089,7 +1159,7 @@ bool Decoder::Impl::set_payload_memory(uint64_t buffer, uint64_t size, uint64_t 
 			image_info.domain = ImageDomain::LinearHost;
 			image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
 			image_info.layout = ImageLayout::General;
-			*reqs[i].out = device->wrap_image(image_info, (VkImage)(uintptr_t)linear[i]);
+			*reqs[i].out = device->wrap_image(image_info, (VkImage)linear[i]);
 			if (!*reqs[i].out)
 				break;
 
@@ -1126,6 +1196,15 @@ bool Decoder::Impl::set_payload_memory(uint64_t buffer, uint64_t size, uint64_t 
 		payload_u16_view = device->create_buffer_view(view_info);
 		view_info.format = VK_FORMAT_R32_UINT;
 		payload_u32_view = device->create_buffer_view(view_info);
+		// PUNKTFUNK (patch 0016): a null view fails the call like any other.
+		if (!payload_u8_view || !payload_u16_view || !payload_u32_view)
+		{
+			payload_u8_view.reset();
+			payload_u16_view.reset();
+			payload_u32_view.reset();
+			payload_data.reset();
+			return false;
+		}
 	}
 
 	in_place_base = static_cast<uint8_t *>(host);
@@ -1196,18 +1275,26 @@ bool Decoder::set_payload_memory(uint64_t buffer, uint64_t size, uint64_t copy_r
 
 bool Decoder::push_packet_in_place(const void *data, size_t size)
 {
+	// PUNKTFUNK (patch 0015): the packets, and max_packet_read past their end, lie inside the
+	// payload memory past the copy reserve, 4-byte aligned.
 	auto *p = static_cast<const uint8_t *>(data);
 	auto *base = impl->in_place_base;
-	if (!base || p < base + impl->in_place_reserve || size > impl->in_place_size ||
-	    VkDeviceSize(p - base) > impl->in_place_size - size || ((p - base) & 3) != 0)
+	if (!base || p < base + impl->in_place_reserve || impl->in_place_size < max_packet_read ||
+	    size > impl->in_place_size - max_packet_read ||
+	    VkDeviceSize(p - base) > impl->in_place_size - max_packet_read - size || ((p - base) & 3) != 0)
 	{
 		LOGE("In-place packet lies outside the payload memory.\n");
 		return false;
 	}
+	// PUNKTFUNK (patch 0018): the flag drops however the push leaves, a throw included, so a
+	// later copying push is never addressed as in place.
+	struct InPlace
+	{
+		bool &flag;
+		~InPlace() { flag = false; }
+	} in_place{ impl->pushing_in_place };
 	impl->pushing_in_place = true;
-	bool ret = impl->push_packet(data, size);
-	impl->pushing_in_place = false;
-	return ret;
+	return impl->push_packet(data, size);
 }
 
 bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)

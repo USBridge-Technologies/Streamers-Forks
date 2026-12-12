@@ -1,6 +1,6 @@
 //! The fake kit: a far side the tests play behind a [`Transport`] — the encoder of the driver
 //! or of a capture worker, publishing access units through the driver's own `HeapRing`
-//! (01's `Producer`) into a leaked `Vec` section — on a virtual clock.
+//! (`au_reader::producer::Producer`) into a leaked `Vec` section — on a virtual clock.
 //!
 //! [`FarSide`] records what the source asked (`SET_ENCODE`, every `ENCODE_CTL`, every reaped
 //! value) and scripts what it answers (a refusal, the news `poll` hands out, the secure
@@ -154,6 +154,13 @@ impl FarSide {
     pub(crate) fn frame(&mut self, keyframe: bool) {
         self.compose();
         self.encode(keyframe);
+    }
+
+    /// The open encoder starts reading the header's floor and confirmations cells.
+    pub(crate) fn read_ack_cells(&self) {
+        if let Some(drv) = self.encoder.as_ref() {
+            drv.stamp32(offset_of!(au::AuHeader, reads_ack_cells), 1);
+        }
     }
 
     /// Whether an encoder is open, and of which generation.
@@ -446,6 +453,29 @@ pub(crate) mod sessions {
 
     fn au(name: &str, keyframe: bool) -> (String, bool) {
         (name.to_owned(), keyframe)
+    }
+
+    /// A far side that has not stamped `reads_ack_cells` takes the floor as a ctl. Once it
+    /// stamps the flag, the floor goes into the header cell and no ctl is sent.
+    #[test]
+    fn the_floor_rides_a_ctl_until_the_far_side_reads_the_cells() {
+        let hd = geometry(1920, 1080, PixelFormat::Nv12);
+        let mut s = Loop::new(EncoderSite::Driver, Supervision::Ladder, hd);
+        s.idd(hd);
+        s.open(hd);
+        let floor = |last| Some(pf_encode_core::Acked { last, mask: 1 });
+        let floor_ctls = |s: &Loop| {
+            let far = s.far();
+            far.ctls
+                .iter()
+                .filter(|c| c.op == encode::ENCODE_CTL_SET_REFERENCE_FLOOR)
+                .count()
+        };
+        s.enc.as_mut().unwrap().set_reference_floor(floor(5));
+        assert_eq!(floor_ctls(&s), 1, "an old far side takes the ctl");
+        s.far().read_ack_cells();
+        s.enc.as_mut().unwrap().set_reference_floor(floor(6));
+        assert_eq!(floor_ctls(&s), 1, "the cell carries the floor");
     }
 
     /// The driver's session under the recovery ladder, through the IDD wrapper's phases.

@@ -82,6 +82,8 @@ pub struct WindowSample {
     /// `None` = no frame opened this window.
     pub delay: Option<DelayTrend>,
     pub decode_mean_us: Option<i64>,
+    /// Pictures `decode_mean_us` is the mean of, repeats included.
+    pub decoded: u32,
     pub encode_mean_us: Option<i64>,
     pub actual_kbps: u32,
     pub flushed: bool,
@@ -91,7 +93,7 @@ pub struct WindowSample {
     pub activity: WindowActivity,
     /// Shards that never arrived, by their place in the frame: the first twelve data
     /// shards, the middle, and the last twelve with all parity
-    /// ([`Stats::loss_head`](crate::stats::Stats::loss_head)).
+    /// ([`LossPositions`](crate::packet::LossPositions)).
     pub head: u32,
     pub mid: u32,
     pub tail: u32,
@@ -112,6 +114,7 @@ impl WindowSample {
             owd_mean_us: None,
             delay: None,
             decode_mean_us: None,
+            decoded: 0,
             encode_mean_us: None,
             actual_kbps: 0,
             flushed: false,

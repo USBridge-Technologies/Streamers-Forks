@@ -8,7 +8,8 @@
 
 use super::shared::*;
 use crate::events::{emit, EventKind};
-use crate::plugins::access::{AskedPath, Decision, Mutation, PluginAccessSnapshot};
+use crate::plugins::access::{with_listeners, AskedPath, Decision, Mutation, PluginAccessSnapshot};
+use crate::plugins::netpath::NetRefusal;
 use axum::Extension;
 
 /// How long a decision waits for a folder's ACL before it answers. A large Windows tree takes
@@ -57,16 +58,28 @@ pub(crate) struct AccessRequest {
     /// answer names the folder the grant lands on.
     #[serde(default)]
     pub saves: bool,
+    /// TCP ports on this computer the plugin wants to connect to, for a server that runs
+    /// beside the host. Each answers as `127.0.0.1:<port>`, where the plugin connects once the
+    /// operator says yes: a network plugin reaches nothing else on this computer. Refused for
+    /// a plugin without `network`, for a port of the host's own, and on Windows.
+    #[serde(default)]
+    pub ports: Vec<u16>,
     /// Why the plugin wants it, in the plugin's words. Optional, sanitized, ≤120 chars.
     #[serde(default)]
     pub reason: Option<String>,
 }
 
-/// One path's answer: `granted`, `pending`, `denied`, or `refused:<rule>`.
+/// One path's answer: `granted`, `pending`, `denied`, `refused:<rule>`, or `unreachable`: a
+/// drive letter nobody is signed in on the host to resolve.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct AccessPathOutcome {
     pub path: String,
     pub outcome: String,
+    /// A network folder: the host reaches it as the person signed in on the host, and the
+    /// plugin only through the host.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(required = false)]
+    pub network: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -79,7 +92,8 @@ pub(crate) enum DecisionInput {
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct DecideRequest {
-    /// The path as it appears in the request or grant list.
+    /// The path as it appears in the request or grant list. A port on this computer is spelled
+    /// `127.0.0.1:<port>`; `allow` grants one with or without a pending request.
     pub path: String,
     pub decision: DecisionInput,
     /// With `allow`: grant the path directly, pending request or not, read-write when true.
@@ -108,14 +122,29 @@ fn valid_form(form: &str) -> bool {
 const FORM_INVALID: &str =
     "the form name must be 1 to 300 characters, none of them control characters";
 
-/// A sentence for the person: the code of its host message `apierr_<code>`, and its English.
-type Said = (&'static str, &'static str);
+/// The sentence for a network folder the operator's yes, or a plugin's call, couldn't reach.
+pub(super) fn net_said(refusal: NetRefusal) -> (StatusCode, Code) {
+    match refusal {
+        NetRefusal::SignedOut => (StatusCode::SERVICE_UNAVAILABLE, Code("net_signed_out")),
+        NetRefusal::Offline => (StatusCode::SERVICE_UNAVAILABLE, Code("net_unreachable")),
+        NetRefusal::NotFolder => (StatusCode::BAD_REQUEST, Code("net_not_folder")),
+    }
+}
 
 /// [`store_err`] on the console's lane: one sentence for the person, the cause to the log.
-fn console_store_err(e: std::io::Error, (code, text): Said) -> Response {
+fn console_store_err(e: std::io::Error, said: Code) -> Response {
+    let refusal = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<NetRefusal>());
+    if let Some(&refusal) = refusal {
+        let (status, said) = net_said(refusal);
+        return api_error_coded(status, said.0);
+    }
     match e.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput => store_err(e, text),
-        _ => api_error_logged(StatusCode::INTERNAL_SERVER_ERROR, code, text, &e),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput => {
+            store_err(e, "record the decision")
+        }
+        _ => api_error_logged(StatusCode::INTERNAL_SERVER_ERROR, said.0, &e),
     }
 }
 
@@ -126,19 +155,18 @@ fn store_err(e: std::io::Error, what: &str) -> Response {
             "there is no pending request for that path",
         ),
         std::io::ErrorKind::InvalidInput => api_error(StatusCode::BAD_REQUEST, &e.to_string()),
-        _ => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Couldn't {what} — {e}"),
-        ),
+        _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{what}: {e}")),
     }
 }
 
 /// The caller's plugin id; `None` is the shared runner token, which carries no identity.
-fn caller_id(who: Option<Extension<crate::mgmt::auth::PluginIdentity>>) -> Option<String> {
+pub(super) fn caller_id(
+    who: Option<Extension<crate::mgmt::auth::PluginIdentity>>,
+) -> Option<String> {
     who.map(|Extension(w)| w.0)
 }
 
-fn no_identity() -> Response {
+pub(super) fn no_identity() -> Response {
     api_error(
         StatusCode::FORBIDDEN,
         "folder access requests need a plugin's own token — the shared runner token carries no identity",
@@ -193,6 +221,7 @@ pub(crate) async fn request_plugin_access(
         let refused = |rule: &str| crate::plugins::access::RequestOutcome {
             path: emulator.clone(),
             outcome: format!("refused:{rule}"),
+            network: false,
         };
         let outcome = match crate::emulators::offered(emulator) {
             Ok(true) => match st
@@ -216,6 +245,7 @@ pub(crate) async fn request_plugin_access(
             let refused = |rule: &str| crate::plugins::access::RequestOutcome {
                 path: core.clone(),
                 outcome: format!("refused:{rule}"),
+                network: false,
             };
             let outcome = if !crate::emulators::valid_core(core) {
                 refused("bad_core")
@@ -263,6 +293,30 @@ pub(crate) async fn request_plugin_access(
             Err(e) => return store_err(e, "record the saves request"),
         }
     }
+    if !req.ports.is_empty() {
+        let networked =
+            crate::plugins::manifest::for_provider(&id).is_some_and(|manifest| manifest.network);
+        for &port in &req.ports {
+            if !crate::plugins::access::FORWARDS_PORTS {
+                outcomes.push(crate::plugins::access::RequestOutcome {
+                    path: crate::plugins::access::port_path(port),
+                    outcome: "refused:unsupported".into(),
+                    network: false,
+                });
+                continue;
+            }
+            let asked = st
+                .access
+                .request_port(&id, port, networked, st.port, reason.clone());
+            match asked {
+                Ok(m) => {
+                    changed |= m.changed;
+                    outcomes.push(m.value);
+                }
+                Err(e) => return store_err(e, "record the port request"),
+            }
+        }
+    }
     if changed {
         // A link the plugin asked through is a new root: the runner's ACE for it lands now, not
         // at the next minute's converge.
@@ -275,6 +329,7 @@ pub(crate) async fn request_plugin_access(
             .map(|o| AccessPathOutcome {
                 path: o.path,
                 outcome: o.outcome,
+                network: o.network,
             })
             .collect::<Vec<_>>(),
     )
@@ -324,8 +379,15 @@ pub(crate) async fn get_plugin_access_requests(
 )]
 pub(crate) async fn get_plugin_access(State(st): State<Arc<MgmtState>>) -> Response {
     match st.access.snapshot() {
-        Ok(snaps) => Json(snaps).into_response(),
-        Err(e) => console_store_err(e, ("plugin_access_not_read", "Couldn't read plugin access")),
+        Ok(snaps) => {
+            let listed = move || snaps.into_iter().map(with_listeners).collect::<Vec<_>>();
+            match blocking("plugin_access", move || Ok::<_, std::io::Error>(listed())).await {
+                Ok(Ok(snaps)) => Json(snaps).into_response(),
+                Ok(Err(e)) => store_err(e, "read the access requests"),
+                Err(resp) => resp,
+            }
+        }
+        Err(e) => console_store_err(e, Code("plugin_access_not_read")),
     }
 }
 
@@ -337,7 +399,9 @@ pub(crate) async fn get_plugin_access(State(st): State<Arc<MgmtState>>) -> Respo
 /// A folder that takes longer answers 202 and lists its walk until the record lands. On a seat
 /// host the grant is for its own runner: a folder the seat's account can't list is refused, and
 /// on Windows that account places the folder's access. On a person's own account only that person
-/// decides, and an emulator or core install is refused, as it is to a Windows seat's person.
+/// decides, and an emulator or core install is refused, as it is to a Windows seat's person. A
+/// network folder is checked as the person signed in on the host, and a share that stays silent
+/// past the wait answers 503, never 202.
 #[utoipa::path(
     post,
     path = "/plugin-access/{plugin}/decide",
@@ -353,6 +417,7 @@ pub(crate) async fn get_plugin_access(State(st): State<Arc<MgmtState>>) -> Respo
         (status = UNAUTHORIZED, description = "Missing or invalid bearer token", body = ApiError),
         (status = FORBIDDEN, description = "Not reachable on the plugin or device lane, or an install on a person's own account", body = ApiError),
         (status = INTERNAL_SERVER_ERROR, description = "The decision could not be recorded", body = ApiError),
+        (status = SERVICE_UNAVAILABLE, description = "A network folder couldn't be checked: nobody is signed in on the host, or the share didn't answer", body = ApiError),
     )
 )]
 pub(crate) async fn decide_plugin_access(
@@ -374,13 +439,23 @@ pub(crate) async fn decide_plugin_access(
         let st = Arc::clone(&st);
         blocking("plugin_access", move || f(&st))
     };
+    let said = Code("plugin_access_decision_not_recorded");
+    if let Some(port) = crate::plugins::access::port_of(&req.path) {
+        let id = plugin.clone();
+        let work = store(Box::new(move |st| {
+            st.access.decide_port(&id, port, decision, st.port)
+        }));
+        return settle(&st, plugin, said, work).await;
+    }
     let work = match (decision, req.write) {
         (Decision::Allow, Some(write)) => {
             let (plugin, path, form) = (plugin.clone(), req.path.clone(), req.form.clone());
             store(Box::new(move |st| {
                 let path = std::path::Path::new(&path);
+                // A network path is never stat'ed as this host; the grant probes it.
+                let network = st.access.names_network(&plugin, &path.to_string_lossy());
                 let dir = match path.parent() {
-                    Some(parent) if path.is_file() => parent,
+                    Some(parent) if !network && path.is_file() => parent,
                     _ => path,
                 };
                 match &form {
@@ -403,53 +478,18 @@ pub(crate) async fn decide_plugin_access(
                 && pf_paths::seat::role().is_seat_host()
                 && lane == super::auth::AuthLane::Person;
             if installs && (pf_paths::seat::own_account() || windows_person) {
-                let (code, why) = super::own_account::EMULATORS_YET;
-                return api_error_coded(StatusCode::FORBIDDEN, code, why);
+                return api_error_coded(StatusCode::FORBIDDEN, super::own_account::EMULATORS_YET.0);
             }
-            // An emulator request: the install lands first, so the grant has a folder and a
-            // failed download leaves the row for another try.
-            if let Some(emulator) = st.access.pending_emulator(&plugin, &req.path) {
-                let target = emulator.clone();
-                match blocking("emulator_manager", move || {
-                    crate::emulators::install(&target)
-                })
-                .await
-                {
-                    Ok(Ok(_)) => emit(EventKind::EmulatorsChanged { id: emulator }),
-                    Ok(Err(e)) => {
-                        return super::emulators::hermir_err(
-                            &e,
-                            ("emulator_not_installed", "The emulator didn't install"),
-                        );
-                    }
-                    Err(resp) => return resp,
-                }
+            let (id, path) = (plugin.clone(), req.path.clone());
+            let grant = store(Box::new(move |st| {
+                st.access.decide(&id, &path, Decision::Allow, "console")
+            }));
+            if !installs {
+                grant
+            } else {
+                let work = install_then(&st, &plugin, &req.path, grant);
+                return settle(&st, plugin, said, work).await;
             }
-            // Core rows share RetroArch's folder: one yes installs every core asked for there.
-            let cores = st.access.pending_cores(&plugin, &req.path);
-            if !cores.is_empty() {
-                let batch = cores.clone();
-                let done = blocking("emulator_manager", move || {
-                    batch
-                        .iter()
-                        .map(|c| crate::emulators::install_core(c).map(|_| ()))
-                        .collect::<Result<Vec<()>, _>>()
-                })
-                .await;
-                match done {
-                    Ok(Ok(_)) => emit(EventKind::EmulatorsChanged {
-                        id: "retroarch".into(),
-                    }),
-                    Ok(Err(e)) => {
-                        return super::emulators::hermir_plain(&e, "The core didn't install");
-                    }
-                    Err(resp) => return resp,
-                }
-            }
-            let (plugin, path) = (plugin.clone(), req.path.clone());
-            store(Box::new(move |st| {
-                st.access.decide(&plugin, &path, Decision::Allow, "console")
-            }))
         }
         (decision, _) => {
             let (plugin, path) = (plugin.clone(), req.path.clone());
@@ -458,16 +498,70 @@ pub(crate) async fn decide_plugin_access(
             }))
         }
     };
-    let said = (
-        "plugin_access_decision_not_recorded",
-        "Couldn't record the decision",
-    );
     settle(&st, plugin, said, work).await
+}
+
+/// The install `plugin`'s row on `path` asks for, then `grant`: the folder exists by then, and a
+/// failed download leaves the row for another try with its failure beside it. Listed as a walk
+/// with its download until the grant is in, so a console that got the 202 can follow it.
+/// Installs allowed together run one at a time.
+fn install_then<G>(
+    st: &MgmtState,
+    plugin: &str,
+    path: &str,
+    grant: G,
+) -> impl std::future::Future<Output = G::Output> + Send + 'static
+where
+    G: std::future::Future<
+            Output = Result<std::io::Result<Mutation<PluginAccessSnapshot>>, Response>,
+        > + Send
+        + 'static,
+{
+    let emulator = st.access.pending_emulator(plugin, path);
+    // Core rows share RetroArch's folder: one yes installs every core asked for there.
+    let cores = st.access.pending_cores(plugin, path);
+    let walk = crate::plugins::walks::install(plugin, path);
+    let (plugin, path) = (plugin.to_string(), path.to_string());
+    async move {
+        let meter = walk.meter();
+        let done = blocking("emulator_manager", move || {
+            // hermir refuses a second install at once, so the next row waits for its turn here.
+            static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = &emulator {
+                crate::emulators::install(id, &meter)?;
+            }
+            for core in &cores {
+                crate::emulators::install_core(core, &meter)?;
+            }
+            Ok::<_, hermir::Error>((emulator, !cores.is_empty()))
+        })
+        .await?;
+        match done {
+            Ok((emulator, cores)) => {
+                if let Some(id) = emulator {
+                    emit(EventKind::EmulatorsChanged { id });
+                }
+                if cores {
+                    let id = "retroarch".into();
+                    emit(EventKind::EmulatorsChanged { id });
+                }
+            }
+            Err(e) => {
+                crate::plugins::walks::failed(&plugin, &path, e.to_string());
+                let said = Code("emulator_not_installed");
+                return Err(super::emulators::hermir_err(&e, said));
+            }
+        }
+        let granted = grant.await;
+        drop(walk);
+        granted
+    }
 }
 
 /// Answer with `work`'s outcome, or with a 202 listing the walk once [`DECISION_WAIT`] is up.
 /// `work` runs to its end either way, and what it changed reaches the runner and the console.
-async fn settle<F>(st: &Arc<MgmtState>, plugin: String, said: Said, work: F) -> Response
+async fn settle<F>(st: &Arc<MgmtState>, plugin: String, said: Code, work: F) -> Response
 where
     F: std::future::Future<
             Output = Result<std::io::Result<Mutation<PluginAccessSnapshot>>, Response>,
@@ -494,7 +588,7 @@ where
         };
     };
     match outcome {
-        Ok(Ok(Ok(m))) => Json(m.value).into_response(),
+        Ok(Ok(Ok(m))) => Json(with_listeners(m.value)).into_response(),
         Ok(Ok(Err(e))) => console_store_err(e, said),
         Ok(Err(resp)) => resp,
         Err(_) => worker_stopped("plugin_access"),
@@ -538,9 +632,6 @@ pub(crate) async fn release_plugin_access(
             Ok(Mutation { value, changed })
         })
     };
-    let said = (
-        "plugin_access_release_not_recorded",
-        "Couldn't record the release",
-    );
+    let said = Code("plugin_access_release_not_recorded");
     settle(&st, plugin, said, work).await
 }

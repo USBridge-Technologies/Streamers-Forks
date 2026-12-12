@@ -51,6 +51,12 @@ pub(super) fn argv_u32(argv: &[String], names: &[&str]) -> Option<u32> {
     flag_value(argv, names)?.parse().ok()
 }
 
+/// A refresh flag's value in whole hertz. It may be a decimal: `59.940` reads 60.
+fn argv_hz(argv: &[String], names: &[&str]) -> Option<u32> {
+    let hz: f64 = flag_value(argv, names)?.parse().ok()?;
+    (hz.is_finite() && hz >= 0.0).then(|| hz.round() as u32)
+}
+
 /// `-W`/`-H` of one argv. `None` if either is missing — also the compositor vs helper filter.
 pub(super) fn gamescope_output_size(argv: &[String]) -> Option<(u32, u32)> {
     match (
@@ -132,11 +138,11 @@ pub(super) fn warn_if_mode_lost(mode: Mode, want_hz: u32, scope: Scope<'_>) {
     tracing::warn!(
         lost = %lost.join(", "),
         "gamescope: the session did not start at the mode we asked for — the session script \
-         dropped GAMESCOPE_BIN / SCREEN_WIDTH / SCREEN_HEIGHT. A headless gamescope reports \
-         `--nested-refresh` as its ONE refresh rate (60 Hz when the flag never arrives), so games \
-         and Steam will believe the display runs at that rate however fast the stream is. Install \
-         punktfunk-gamescope, or check /etc/gamescope-session-plus/sessions.d/ for a file that \
-         overrides GAMESCOPE_BIN or sets GAMESCOPECMD"
+         dropped GAMESCOPE_BIN / SCREEN_WIDTH / SCREEN_HEIGHT. A headless gamescope takes \
+         `--nested-refresh` as its only refresh rate (60 Hz without the flag), so games and Steam \
+         see that rate however fast the stream is. Install punktfunk-gamescope, or check \
+         /etc/gamescope-session-plus/sessions.d/ for a file that overrides GAMESCOPE_BIN or sets \
+         GAMESCOPECMD"
     );
 }
 
@@ -168,7 +174,7 @@ fn mode_mismatch(want_w: u32, want_h: u32, want_hz: u32, argvs: &[Vec<String>]) 
     }
     let rates: Vec<u32> = argvs
         .iter()
-        .filter_map(|a| argv_u32(a, &["-r", "--nested-refresh"]))
+        .filter_map(|a| argv_hz(a, &["-r", "--nested-refresh"]))
         .collect();
     if !rates.contains(&want_hz) {
         lost.push(match rates.as_slice() {
@@ -191,8 +197,8 @@ fn mode_mismatch(want_w: u32, want_h: u32, want_hz: u32, argvs: &[Vec<String>]) 
 /// carrying the flags is enough — demanding every one would reject a good session beside a nested.
 pub(super) fn verify_managed_spawn_flags(hdr: bool, scope: Scope<'_>) -> Result<()> {
     // The rate is a placeholder: only flag NAMES are kept, and `--adaptive-sync` is what proves
-    // the VRR half of the plan reached the compositor.
-    let expected: Vec<String> = our_flags(hdr, 1)
+    // the VRR half of the plan reached the compositor. No screen size: no plan rests on it.
+    let expected: Vec<String> = our_flags(hdr, 1, None)
         .into_iter()
         .filter(|a| a.starts_with("--")) // flag names only — their values are bare words
         .collect();
@@ -293,7 +299,7 @@ mod tests {
             (1920, 1080)
         ));
         assert!(!any_output_size_is(&[], (1920, 1080)));
-        // Unanimity would have blocked it — the regression this predicate replaces.
+        // Unanimity would block it: the same pair classifies as Ambiguous.
         assert_eq!(
             classify_output_size(&[stray, session]),
             BoxOutputSize::Ambiguous
@@ -312,7 +318,7 @@ mod tests {
             gamescope_output_size(&argv("gamescope --output-width 800 --output-height 600")),
             Some((800, 600))
         );
-        // getopt_long also takes `--flag=value`, the spelling `heads` already reads.
+        // getopt_long also takes `--flag=value`, which `flag_value` reads for every caller.
         assert_eq!(
             gamescope_output_size(&argv("gamescope --output-width=800 --output-height=600")),
             Some((800, 600))

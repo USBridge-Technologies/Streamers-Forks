@@ -57,8 +57,8 @@ pub fn note(mut line: String) {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` from the system clock. Wall time so a bundle
-/// correlates with the host log beside it. Shared by every feeder (`ring_layer`,
-/// Android logcat tee).
+/// correlates with the host log beside it. Shared by every feeder ([`RingLayer`], Android
+/// logcat tee).
 pub fn wallclock() -> String {
     let ms = punktfunk_core::quic::wall_clock_ns() / 1_000_000;
     punktfunk_core::time::utc_rfc3339(ms, true)
@@ -87,7 +87,7 @@ pub fn render(header: &str) -> String {
 /// POST the ring to the paired host; returns the stored bundle id. Same lanes,
 /// client auth and pin as the library fetch ([`crate::library::HostApi`]). Errors reuse
 /// that classification (`NotPaired`, `PinMismatch`) so existing shell strings apply.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn send_to_host(
     addr: &str,
     mgmt_port: u16,
@@ -113,7 +113,7 @@ pub fn send_to_host(
 /// [`send_to_host`] on (mgmt port, stream port) with the bundle header and outcome every
 /// shell uses. `app` names the binary in the header; `Ok` or `Err` holds the sentence the
 /// shell shows the user.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn send_bundle(
     app: &str,
     host_name: &str,

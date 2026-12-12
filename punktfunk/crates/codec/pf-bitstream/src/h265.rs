@@ -20,8 +20,7 @@
 //!
 //! [`PlanError::RaslSkipped`] is the spec skip (8.1.3 NOTE: decode nothing,
 //! show nothing, stream healthy). The H.265 backend must treat it as an
-//! Ok-skip of the AU, never as a recovery trigger: the H.264 session maps
-//! every planner `Err` to release-unshown plus reanchor, which is wrong here.
+//! Ok-skip of the AU, never as a recovery trigger.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -46,7 +45,7 @@ pub use cros_codecs::codec::h265::parser::Level;
 pub use cros_codecs::codec::h265::parser::NaluType;
 pub use cros_codecs::codec::h265::parser::SliceHeader;
 
-// Owned by `h264`: pf-vkdecode already imports these from there. Re-export
+// Owned by `h264`: the decode backends import these from there. Re-export
 // rather than lift to a third module.
 pub use crate::h264::ColourDescription;
 pub use crate::h264::DisplayCrop;
@@ -79,10 +78,10 @@ pub struct AuPlan {
     /// A SUPERSET of [`Self::rps`]: 8.3.2's *Foll* sets stay marked for later
     /// pictures while this AU names none of them.
     ///
-    /// Both rungs bind them: DXVA as `RefPicList`, Vulkan in `pReferenceSlots`
-    /// after the current sets. A driver may treat absence as "no longer a
-    /// reference": AMD's Vulkan driver then decodes an RFI anchor on a *Foll*
-    /// picture wrong.
+    /// DXVA binds them as `RefPicList`, VA-API as `ReferenceFrames`, Vulkan in
+    /// `pReferenceSlots` after the current sets. A driver may treat absence as
+    /// "no longer a reference": AMD's Windows Vulkan driver then decodes an RFI anchor on
+    /// a *Foll* picture wrong.
     ///
     /// Captured after 8.3.2 marking and C.5.2.2's pre-decode update, before the
     /// current picture is stored — never contains it, never a picture the RPS
@@ -186,9 +185,16 @@ pub struct SlicePlan {
 /// Concealment signals: planning continues, the session layer requests recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanWarning {
-    /// An RPS (or list) entry named a picture the DPB does not hold. Matching
+    /// A reference list reaches a picture the DPB does not hold. Matching
     /// reference-list positions carry an in-place substitute.
     MissingReference {
+        context: &'static str,
+        detail: String,
+    },
+    /// A current RPS entry names a picture the DPB does not hold, and no slice's reference
+    /// list reaches it: the picture decodes whole. NVENC lists every long-term picture it
+    /// holds as current, so its anchor after a lost long-term picture carries one.
+    UnusedReferenceMissing {
         context: &'static str,
         detail: String,
     },
@@ -209,13 +215,17 @@ impl PlanWarning {
     /// `NonZeroReorder` is not damage: it fires on the AU that activates an SPS
     /// (opening IRAP, ABR resolution change). Treating it as concealment would
     /// release that IRAP unshown and poison [`crate::clean::CleanLedger`] on the
-    /// picture that is clean by construction.
+    /// picture that is clean by construction. `UnusedReferenceMissing` is not damage
+    /// either: no sample of the picture predicts from the absent one, and dropping it
+    /// drops the host's recovery anchor.
     ///
     /// Exhaustive, no wildcard — a new variant must pick a side.
     pub fn is_integrity(&self) -> bool {
         match self {
             PlanWarning::MissingReference { .. } | PlanWarning::TruncatedAu { .. } => true,
-            PlanWarning::NonZeroReorder { .. } => false,
+            PlanWarning::NonZeroReorder { .. } | PlanWarning::UnusedReferenceMissing { .. } => {
+                false
+            }
         }
     }
 }
@@ -312,12 +322,12 @@ impl From<&Sps> for NegotiationInfo {
 /// number.
 ///
 /// Reading A-2 as a requirement over-allocates: A-2 branches on picture size
-/// vs the LEVEL's `MaxLumaPs`, so a six-picture L5.1 stream reported 16 at
-/// 1080p (branch 1) and 6 at 4K. Backends added the current picture and asked
-/// for 17 slots; Vulkan Video caps `maxDpbSlots` at 16.
+/// vs the LEVEL's `MaxLumaPs`, so a six-picture L5.1 stream reads 16 at 1080p
+/// (branch 1) and 6 at 4K. A backend adds the current picture and would ask
+/// for 17 slots; ANV offers 16 `maxDpbSlots` for H.265.
 ///
 /// `Dpb::needs_bumping` already keys on signalled buffering, not `max_num_pics`,
-/// so widening the limit only over-allocated hardware surfaces.
+/// so a wider limit only over-allocates hardware surfaces.
 ///
 /// Cap stays: `check_envelope` rejects `buffering > 16`, but this also runs
 /// from `NegotiationInfo::from` on SPSes that have not reached the gate yet.
@@ -327,10 +337,6 @@ fn dpb_limit(sps: &Sps) -> usize {
     buffering.min(16)
 }
 
-/// 8.3.2 RefPicSet, derived once per picture.
-///
-/// Upstream uses `[_; 16]` plus counts. `Vec`s here avoid the OOB panic a
-/// hostile header can reach (a slice may name more RPS entries than the DPB).
 /// Stand in for every `None` of a current RPS set: the nearest present entry of
 /// the set, else the DPB reference closest in POC to the named picture.
 fn fill_missing(dpb: &Dpb<PicId>, set: &mut [Option<DpbEntry<PicId>>], pocs: &[i32]) {
@@ -353,6 +359,10 @@ fn fill_missing(dpb: &Dpb<PicId>, set: &mut [Option<DpbEntry<PicId>>], pocs: &[i
     }
 }
 
+/// 8.3.2 RefPicSet, derived once per picture.
+///
+/// Upstream uses `[_; 16]` plus counts. `Vec`s here avoid the OOB panic a
+/// hostile header can reach (a slice may name more RPS entries than the DPB).
 #[derive(Default)]
 struct RefPicSet {
     /// `PocStCurrBefore` / `PocStCurrAfter` / `PocStFoll` (equation 8-5).
@@ -370,6 +380,42 @@ struct RefPicSet {
     ref_pic_set_lt_curr: Vec<Option<DpbEntry<PicId>>>,
     ref_pic_set_st_foll: Vec<Option<DpbEntry<PicId>>>,
     ref_pic_set_lt_foll: Vec<Option<DpbEntry<PicId>>>,
+
+    /// Current entries the DPB lacked, before `fill_missing` stood a picture in.
+    absent: Vec<Absent>,
+}
+
+/// One of the three current sets, by the name its warning carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurrSet {
+    StBefore,
+    StAfter,
+    Lt,
+}
+
+/// A current RPS entry the DPB does not hold: damage only if a slice's list reaches it.
+struct Absent {
+    set: CurrSet,
+    index: usize,
+    poc: i32,
+}
+
+impl Absent {
+    fn context(&self) -> &'static str {
+        match self.set {
+            CurrSet::StBefore => "short-term RPS entry (RefPicSetStCurrBefore)",
+            CurrSet::StAfter => "short-term RPS entry (RefPicSetStCurrAfter)",
+            CurrSet::Lt => "long-term RPS entry (RefPicSetLtCurr)",
+        }
+    }
+
+    /// The warning for a slice whose list reaches this entry.
+    fn reached(&self) -> PlanWarning {
+        PlanWarning::MissingReference {
+            context: self.context(),
+            detail: format!("poc {}", self.poc),
+        }
+    }
 }
 
 impl RefPicSet {
@@ -494,10 +540,10 @@ impl H265Planner {
             let nalu = match Nalu::next(&mut cursor) {
                 Ok(nalu) => nalu,
                 Err(_) => {
-                    // End of the AU, or a NALU shorter than its two header bytes
-                    // (every 6-bit HEVC type is a valid header, unlike H.264).
-                    // Non-zero bytes after the last consumed NALU are cut-off
-                    // data, not B.2.2 trailing_zero_8bits padding.
+                    // End of the AU, or a NALU whose two header bytes do not parse
+                    // (too short, or an unspecified type 48..=63). Non-zero bytes
+                    // after the last consumed NALU are cut-off data, not B.2.2
+                    // trailing_zero_8bits padding.
                     let tail = &au[consumed_end.min(au.len())..];
                     if tail.iter().any(|&b| b != 0) {
                         warnings.push(PlanWarning::TruncatedAu {
@@ -590,9 +636,7 @@ impl H265Planner {
                         Ok(slice) => slice,
                         Err(err) => {
                             // Continuation that fails to parse is a mid-AU cut:
-                            // keep already-planned slices. HEVC's 2-byte header
-                            // accepts every type, so the failure surfaces here
-                            // (H.264's equivalent fires at the NALU header).
+                            // keep already-planned slices.
                             if current.is_some() {
                                 warnings.push(PlanWarning::TruncatedAu {
                                     offset: range.start,
@@ -662,6 +706,17 @@ impl H265Planner {
         }
         let cur = current
             .ok_or_else(|| PlanError::Parse("access unit contains no coded picture".into()))?;
+
+        // A current entry the DPB lacks and no slice reached is no damage; a decoder
+        // that reads the RPS itself still has to be told ([`conceal`]).
+        for absent in &self.rps.absent {
+            if !warnings.contains(&absent.reached()) {
+                warnings.push(PlanWarning::UnusedReferenceMissing {
+                    context: absent.context(),
+                    detail: format!("poc {}", absent.poc),
+                });
+            }
+        }
 
         // 8.3.2 retains pictures this AU does not use (`used_by_curr_pic`
         // clear), so the slice lists decide. An IRAP's lists are empty, so this
@@ -982,7 +1037,8 @@ impl H265Planner {
     }
 
     // 8.3.2 second half (8-6/8-7 plus marking). `None` stays positional for
-    // list construction; a miss the current picture needs is MissingReference.
+    // list construction. A current miss goes to `absent`: the lists decide whether
+    // the picture needs it.
     fn derive_and_mark_rps(&mut self, warnings: &mut Vec<PlanWarning>) {
         let mask = self.max_pic_order_cnt_lsb.wrapping_sub(1);
 
@@ -1008,9 +1064,10 @@ impl H265Planner {
                 self.dpb.find_ref_by_poc_masked(poc, mask)
             };
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "long-term RPS entry (RefPicSetLtCurr)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::Lt,
+                    index: self.rps.ref_pic_set_lt_curr.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_lt_curr.push(reference);
@@ -1039,9 +1096,10 @@ impl H265Planner {
         for &poc in &self.rps.poc_st_curr_before {
             let reference = self.dpb.find_short_term_ref_by_poc(poc);
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "short-term RPS entry (RefPicSetStCurrBefore)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::StBefore,
+                    index: self.rps.ref_pic_set_st_curr_before.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_st_curr_before.push(reference);
@@ -1049,9 +1107,10 @@ impl H265Planner {
         for &poc in &self.rps.poc_st_curr_after {
             let reference = self.dpb.find_short_term_ref_by_poc(poc);
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "short-term RPS entry (RefPicSetStCurrAfter)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::StAfter,
+                    index: self.rps.ref_pic_set_st_curr_after.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_st_curr_after.push(reference);
@@ -1066,8 +1125,8 @@ impl H265Planner {
 
         // A named picture the DPB lacks takes a stand-in at its position, so the
         // decode binds a real picture wherever the slice can point: the nearest
-        // present entry of its set, else the DPB reference closest in POC. The
-        // MissingReference above still conceals the AU. Hardware fed an inter
+        // present entry of its set, else the DPB reference closest in POC. A slice
+        // whose list reaches the stand-in conceals the AU. Hardware fed an inter
         // slice with an empty list corrupts its DPB for the rest of the GOP.
         fill_missing(
             &self.dpb,
@@ -1316,9 +1375,9 @@ impl H265Planner {
             &hdr.ref_pic_list_modification.list_entry_l0,
             // Equation 8-8: list 0 leads with the past (StCurrBefore).
             [
-                &self.rps.ref_pic_set_st_curr_before,
-                &self.rps.ref_pic_set_st_curr_after,
-                &self.rps.ref_pic_set_lt_curr,
+                (&self.rps.ref_pic_set_st_curr_before, CurrSet::StBefore),
+                (&self.rps.ref_pic_set_st_curr_after, CurrSet::StAfter),
+                (&self.rps.ref_pic_set_lt_curr, CurrSet::Lt),
             ],
             warnings,
         );
@@ -1332,9 +1391,9 @@ impl H265Planner {
                 &hdr.ref_pic_list_modification.list_entry_l1,
                 // Equation 8-10: list 1 leads with the future (StCurrAfter).
                 [
-                    &self.rps.ref_pic_set_st_curr_after,
-                    &self.rps.ref_pic_set_st_curr_before,
-                    &self.rps.ref_pic_set_lt_curr,
+                    (&self.rps.ref_pic_set_st_curr_after, CurrSet::StAfter),
+                    (&self.rps.ref_pic_set_st_curr_before, CurrSet::StBefore),
+                    (&self.rps.ref_pic_set_lt_curr, CurrSet::Lt),
                 ],
                 warnings,
             )
@@ -1352,27 +1411,31 @@ impl H265Planner {
         num_active: usize,
         modification_flag: bool,
         list_entries: &[u32],
-        set_order: [&Vec<Option<DpbEntry<PicId>>>; 3],
+        set_order: [(&Vec<Option<DpbEntry<PicId>>>, CurrSet); 3],
         warnings: &mut Vec<PlanWarning>,
     ) -> Vec<RefPic> {
-        // Equations 8-8/8-10: RefPicListTempX cycles until NumRpsCurrTempListX.
+        // Equations 8-8/8-10: RefPicListTempX cycles until NumRpsCurrTempListX. Each
+        // entry keeps the absence its stand-in covers.
         let temp_len = num_active.max(hdr.num_pic_total_curr as usize);
-        let mut temp: Vec<Option<RefPic>> = Vec::with_capacity(temp_len);
+        let mut temp: Vec<(Option<RefPic>, Option<&Absent>)> = Vec::with_capacity(temp_len);
         'fill: while temp.len() < temp_len {
-            for set in set_order {
-                for entry in set {
+            for (set, kind) in set_order {
+                for (index, entry) in set.iter().enumerate() {
                     if temp.len() == temp_len {
                         break 'fill;
                     }
-                    temp.push(entry.as_ref().map(Self::to_ref_pic));
+                    let mut absent = self.rps.absent.iter();
+                    let absent = absent.find(|a| a.set == kind && a.index == index);
+                    temp.push((entry.as_ref().map(Self::to_ref_pic), absent));
                 }
             }
         }
 
-        // Equations 8-9/8-11: temporal list, reordered via list_entry_lX.
+        // Equations 8-9/8-11: temporal list, reordered via list_entry_lX. An active
+        // position on an absent picture is the damage.
         let mut list: Vec<Option<RefPic>> = Vec::with_capacity(num_active);
         for r_idx in 0..num_active {
-            let entry = if modification_flag {
+            let (entry, absent) = if modification_flag {
                 match list_entries
                     .get(r_idx)
                     .and_then(|&idx| temp.get(idx as usize))
@@ -1385,12 +1448,17 @@ impl H265Planner {
                             context: "ref_pic_list_modification entry out of range",
                             detail: format!("ref_idx {r_idx}"),
                         });
-                        None
+                        (None, None)
                     }
                 }
             } else {
-                temp.get(r_idx).copied().flatten()
+                temp.get(r_idx).copied().unwrap_or((None, None))
             };
+            if let Some(reached) = absent.map(Absent::reached) {
+                if !warnings.contains(&reached) {
+                    warnings.push(reached);
+                }
+            }
             list.push(entry);
         }
 
@@ -1695,7 +1763,7 @@ mod tests {
     }
 
     /// Minimal bit writer for the syntax the planner reads. Vendored crate has
-    /// no H.265 builder (encoder is H.264-only). Headers only; no slice data
+    /// no H.265 synthesizer (H.264 and AV1 only). Headers only; no slice data
     /// after the alignment bit.
     struct BitSink {
         bytes: Vec<u8>,
@@ -1812,7 +1880,7 @@ mod tests {
         /// `(negatives, inter_sets)`: `st_ref_pic_set(0)` is explicit with that many
         /// negative pictures, then each of `inter_sets` sets predicts from the one
         /// before it and keeps every entry, so each holds one picture more.
-        chained_inter_rps: Option<(u32, u32)>,
+        pub(super) chained_inter_rps: Option<(u32, u32)>,
     }
 
     impl Default for SpsOpts {
@@ -1978,6 +2046,10 @@ mod tests {
     }
 
     fn synth_pps(dependent_slice_segments: bool) -> Vec<u8> {
+        synth_pps_with(dependent_slice_segments, false)
+    }
+
+    fn synth_pps_with(dependent_slice_segments: bool, lists_modification: bool) -> Vec<u8> {
         let mut s = BitSink::new();
         s.ue(0); // pps_pic_parameter_set_id
         s.ue(0); // pps_seq_parameter_set_id
@@ -2003,7 +2075,7 @@ mod tests {
         s.bit(0); // pps_loop_filter_across_slices_enabled_flag
         s.bit(0); // deblocking_filter_control_present_flag
         s.bit(0); // pps_scaling_list_data_present_flag
-        s.bit(0); // lists_modification_present_flag
+        s.bit(u32::from(lists_modification)); // lists_modification_present_flag
         s.ue(0); // log2_parallel_merge_level_minus2
         s.bit(0); // slice_segment_header_extension_present_flag
         s.bit(0); // pps_extension_present_flag
@@ -2028,13 +2100,24 @@ mod tests {
         /// Short-term RPS: (delta_poc_sX_minus1, used_by_curr_pic) pairs.
         pub(super) neg: Vec<(u32, bool)>,
         pub(super) pos: Vec<(u32, bool)>,
+        /// The set predicted from the SPS's last one, one picture earlier, instead of
+        /// `neg` and `pos`: (used_by_curr_pic_flag, use_delta_flag) per entry of that set,
+        /// then one for the delta itself. Needs an SPS with a set.
+        pub(super) inter_rps: Option<Vec<(bool, bool)>>,
         /// When the SPS set long_term_ref_pics_present_flag:
         /// (poc_lsb_lt, used_by_curr_pic_lt, delta_poc_msb_cycle_lt).
         pub(super) lt: Vec<(u32, bool, Option<u32>)>,
         pub(super) sps_long_term: bool,
         pub(super) num_ref_idx_l0: u32,
         pub(super) num_ref_idx_l1: u32,
+        /// The PPS sets lists_modification_present_flag: a P slice with more than one current
+        /// picture then codes the flag, and `list_entry_l0[0]` when this is `Some`.
+        pub(super) pps_lists_modification: bool,
+        pub(super) list_entry_l0: Option<u32>,
         pub(super) no_output_of_prior_pics: bool,
+        /// `entry_point_offset_minus1`, 16 bits each, for a PPS with WPP or tiles on
+        /// ([`wpp_idr_au`]). `None` codes no entry-point block.
+        pub(super) entry_points: Option<Vec<u32>>,
     }
 
     impl Default for SliceOpts {
@@ -2048,11 +2131,15 @@ mod tests {
                 poc_lsb: 0,
                 neg: Vec::new(),
                 pos: Vec::new(),
+                inter_rps: None,
                 lt: Vec::new(),
                 sps_long_term: false,
                 num_ref_idx_l0: 1,
                 num_ref_idx_l1: 1,
+                pps_lists_modification: false,
+                list_entry_l0: None,
                 no_output_of_prior_pics: false,
+                entry_points: None,
             }
         }
     }
@@ -2079,16 +2166,29 @@ mod tests {
             if !is_idr {
                 s.bits(4, o.poc_lsb);
                 s.bit(0); // short_term_ref_pic_set_sps_flag
-                          // st_ref_pic_set(stRpsIdx = 0): no inter-RPS prediction flag.
-                s.ue(o.neg.len() as u32);
-                s.ue(o.pos.len() as u32);
-                for &(delta_minus1, used) in &o.neg {
-                    s.ue(delta_minus1);
-                    s.bit(u32::from(used));
-                }
-                for &(delta_minus1, used) in &o.pos {
-                    s.ue(delta_minus1);
-                    s.bit(u32::from(used));
+                if let Some(flags) = &o.inter_rps {
+                    s.bit(1); // inter_ref_pic_set_prediction_flag
+                    s.ue(0); // delta_idx_minus1
+                    s.bit(1); // delta_rps_sign
+                    s.ue(0); // abs_delta_rps_minus1
+                    for &(used, use_delta) in flags {
+                        s.bit(u32::from(used));
+                        if !used {
+                            s.bit(u32::from(use_delta));
+                        }
+                    }
+                } else {
+                    // st_ref_pic_set(stRpsIdx = 0): no inter-RPS prediction flag.
+                    s.ue(o.neg.len() as u32);
+                    s.ue(o.pos.len() as u32);
+                    for &(delta_minus1, used) in &o.neg {
+                        s.ue(delta_minus1);
+                        s.bit(u32::from(used));
+                    }
+                    for &(delta_minus1, used) in &o.pos {
+                        s.ue(delta_minus1);
+                        s.bit(u32::from(used));
+                    }
                 }
                 if o.sps_long_term {
                     s.ue(o.lt.len() as u32); // num_long_term_pics
@@ -2108,6 +2208,14 @@ mod tests {
             if o.slice_type != 2 {
                 s.bit(1); // num_ref_idx_active_override_flag
                 s.ue(o.num_ref_idx_l0 - 1);
+                let current = (o.neg.iter().chain(&o.pos).filter(|e| e.1).count()
+                    + o.lt.iter().filter(|e| e.1).count()) as u32;
+                if o.pps_lists_modification && o.slice_type == 1 && current > 1 {
+                    s.bit(u32::from(o.list_entry_l0.is_some())); // ref_pic_list_modification_flag_l0
+                    if let Some(entry) = o.list_entry_l0 {
+                        s.bits(super::conceal::ceil_log2(current) as usize, entry);
+                    }
+                }
                 if o.slice_type == 0 {
                     s.ue(o.num_ref_idx_l1 - 1);
                     s.bit(0); // mvd_l1_zero_flag
@@ -2115,6 +2223,15 @@ mod tests {
                 s.ue(0); // five_minus_max_num_merge_cand
             }
             s.se(0); // slice_qp_delta
+        }
+        if let Some(offsets) = &o.entry_points {
+            s.ue(offsets.len() as u32); // num_entry_point_offsets
+            if !offsets.is_empty() {
+                s.ue(15); // offset_len_minus1
+                for &offset in offsets {
+                    s.bits(16, offset);
+                }
+            }
         }
         h265_nalu_with_layer(o.nalu_type, o.layer_id, &s.finish())
     }
@@ -2142,10 +2259,47 @@ mod tests {
         au
     }
 
+    /// [`param_sets`] with a PPS that lets a slice modify its reference list.
+    pub(super) fn param_sets_lists(sps: &SpsOpts) -> Vec<u8> {
+        let mut au = synth_sps(sps);
+        au.extend(synth_pps_with(false, true));
+        au
+    }
+
     pub(super) fn opening_idr_au(sps: &SpsOpts) -> Vec<u8> {
         let mut au = param_sets(sps);
         au.extend(idr_slice());
         au
+    }
+
+    /// A 64×2880 SPS (45 rows of 64-sample CTBs), a PPS with WPP on, and an IDR slice with
+    /// the 44 entry points that allows. VideoToolbox's 32-sample CTBs code 44 at 1440 rows.
+    pub(super) fn wpp_idr_au() -> Vec<u8> {
+        wpp_idr_au_carrying(wpp_offsets())
+    }
+
+    /// A [`wpp_idr_au`] whose slice carries `offsets` as its entry points.
+    fn wpp_idr_au_carrying(offsets: Vec<u32>) -> Vec<u8> {
+        let mut au = synth_sps(&SpsOpts {
+            height: 2880,
+            ..Default::default()
+        });
+        let mut s = pps_prefix();
+        s.bit(0); // tiles_enabled_flag
+        s.bit(1); // entropy_coding_sync_enabled_flag
+        au.extend(h265_nalu(PPS_NUT, &pps_tail(s)));
+        au.extend(synth_slice(&SliceOpts {
+            nalu_type: IDR_W_RADL,
+            slice_type: 2,
+            entry_points: Some(offsets),
+            ..Default::default()
+        }));
+        au
+    }
+
+    /// The entry points every slice of a [`wpp_idr_au`] stream carries, each distinct.
+    pub(super) fn wpp_offsets() -> Vec<u32> {
+        (1..=44).map(|i| i * 1021).collect()
     }
 
     #[test]
@@ -3077,7 +3231,7 @@ mod tests {
         ));
     }
 
-    /// Parser indexed 16-deep long-term arrays with a count it read up to 32.
+    /// The parser's long-term arrays are 16 deep while the count reads up to 32.
     /// A hostile header must be a parse error, not a panic.
     #[test]
     fn a_hostile_long_term_count_is_a_parse_error_not_a_panic() {
@@ -3208,8 +3362,8 @@ mod tests {
 
     /// Reported DPB is the stream's declared depth, not A-2's level ceiling.
     /// A-2 branches on picture size vs `MaxLumaPs`, so a six-picture L5.1 stream
-    /// reported 16 at 1080p and 6 at 4K; backends then asked for 17 slots.
-    /// Host side: `pf-encode::rfi_dpb_fits_a_mainstream_vulkan_decoder`.
+    /// reads 16 at 1080p and 6 at 4K; a backend would then ask for 17 slots.
+    /// Host side: `pf-encode-core::rfi_dpb_fits_a_mainstream_vulkan_decoder`.
     #[test]
     fn the_reported_dpb_is_the_streams_own_depth_and_fits_a_16_slot_decoder() {
         /// Lowest `VkVideoCapabilitiesKHR::maxDpbSlots` among target devices.
@@ -3271,8 +3425,8 @@ mod tests {
             assert!(slots_for(&plan) <= VULKAN_MAX_DPB_SLOTS);
         }
 
-        // A.4 allows a 16-picture DPB; 16 + in-flight is 17 slots. Refuse it:
-        // decoding with fewer slots would silently corrupt references.
+        // A.4 allows a 16-picture DPB: it plans, and needs 17 slots with the picture
+        // in flight. A 17-picture DPB is past the cap and the planner refuses it.
         let mut planner = H265Planner::new();
         let deepest = planner
             .plan_au(&opening_idr_au(&SpsOpts {
@@ -3426,6 +3580,59 @@ mod tests {
             "{:?}",
             plan.warnings
         );
+    }
+
+    /// NVENC's anchor after a lost long-term picture: every long-term picture it holds is
+    /// current, the lost one included, and the list modification points the one active
+    /// reference at a picture the decoder holds. That anchor is whole. The same slice
+    /// pointed at the lost picture is damage.
+    #[test]
+    fn a_lost_long_term_picture_no_slice_reaches_is_no_damage() {
+        let sps = SpsOpts {
+            long_term: true,
+            ..Default::default()
+        };
+        let p = |poc_lsb, neg: &[(u32, bool)], lt: &[(u32, bool, Option<u32>)], entry| {
+            synth_slice(&SliceOpts {
+                poc_lsb,
+                neg: neg.to_vec(),
+                lt: lt.to_vec(),
+                sps_long_term: true,
+                num_ref_idx_l0: 1,
+                pps_lists_modification: true,
+                list_entry_l0: entry,
+                ..Default::default()
+            })
+        };
+        // POC 2 never arrives. POC 3 names POC 1 short-term, POC 0 and POC 2 long-term:
+        // RefPicListTemp0 is [POC 1, POC 0, POC 2].
+        let anchor = |entry| {
+            let mut planner = H265Planner::new();
+            let mut opening = param_sets_lists(&sps);
+            opening.extend(idr_slice());
+            planner.plan_au(&opening).unwrap();
+            planner.plan_au(&p(1, &[(0, true)], &[], None)).unwrap();
+            let lt = [(0, true, None), (2, true, None)];
+            planner
+                .plan_au(&p(3, &[(1, true)], &lt, Some(entry)))
+                .unwrap()
+        };
+        let whole = anchor(1);
+        let told = PlanWarning::UnusedReferenceMissing {
+            context: "long-term RPS entry (RefPicSetLtCurr)",
+            detail: "poc 2".into(),
+        };
+        assert_eq!(whole.warnings, vec![told], "reported, and no damage");
+        assert!(whole.picture.references_clean);
+        assert_eq!(whole.slices[0].ref_list0[0].pic_order_cnt, 0);
+
+        let damaged = anchor(2);
+        assert!(
+            damaged.warnings.iter().any(PlanWarning::is_integrity),
+            "{:?}",
+            damaged.warnings
+        );
+        assert!(!damaged.picture.references_clean);
     }
 
     /// Two references sharing a poc_lsb make the MSB-less long-term lookup
@@ -3598,8 +3805,8 @@ mod tests {
         ));
     }
 
-    /// Tile counts bounded by CTB size only ran past the width/height arrays on
-    /// a wide SPS. Table A.8 caps them at 20 columns and 22 rows for every level.
+    /// Tile counts bounded only by the picture's CTB count run past the width/height
+    /// arrays on a wide SPS. Table A.8 peaks at 20 columns and 22 rows.
     #[test]
     fn a_pps_with_more_tiles_than_any_level_allows_is_a_parse_error_not_a_panic() {
         // 2048×2048 luma, 64×64 CTBs: 32 CTBs each way. Picture bound admits 31.
@@ -3653,10 +3860,10 @@ mod tests {
         }
     }
 
-    /// Entry-point maximum multiplied tile counts in u8 (20 × 22 overflows);
-    /// `entry_point_offset_minus1` is 32 deep however large that maximum is.
+    /// The entry-point maximum must not multiply tile counts in u8 (20 × 22 overflows),
+    /// and a count past that maximum is refused before any offset is read.
     #[test]
-    fn a_slice_claiming_more_entry_points_than_the_header_holds_is_a_parse_error_not_a_panic() {
+    fn a_slice_claiming_more_entry_points_than_its_tiles_allow_is_a_parse_error_not_a_panic() {
         let sps = SpsOpts {
             width: 2048,
             height: 2048,
@@ -3678,9 +3885,33 @@ mod tests {
         s.ue(0); // slice_pic_parameter_set_id
         s.ue(2); // slice_type: I
         s.se(0); // slice_qp_delta
-        s.ue(35); // num_entry_point_offsets — 440 tiles would allow it, 32 slots do not
+        s.ue(440); // num_entry_point_offsets — 440 tiles allow 439
         au.extend(h265_nalu(IDR_W_RADL, &padded(s)));
 
+        assert!(matches!(
+            H265Planner::new().plan_au(&au),
+            Err(PlanError::Parse(_))
+        ));
+    }
+
+    /// 7.4.7.1 bounds a WPP slice's entry points by the picture's CTB rows alone: a slice
+    /// with one per row past the first plans, every offset kept.
+    #[test]
+    fn a_wpp_slice_with_more_than_32_entry_points_plans() {
+        let plan = H265Planner::new()
+            .plan_au(&wpp_idr_au())
+            .expect("a WPP slice plans");
+        assert_eq!(
+            plan.slices[0].header.entry_point_offset_minus1[..],
+            wpp_offsets()[..]
+        );
+    }
+
+    /// A WPP slice with one entry point per CTB row, the first row included, is one past
+    /// 7.4.7.1's maximum and is refused.
+    #[test]
+    fn a_wpp_slice_with_an_entry_point_per_ctb_row_is_a_parse_error() {
+        let au = wpp_idr_au_carrying((1..=45).map(|i| i * 1021).collect());
         assert!(matches!(
             H265Planner::new().plan_au(&au),
             Err(PlanError::Parse(_))
@@ -3793,7 +4024,7 @@ mod tests {
     }
 
     /// 7.4.8: a short-term RPS holds at most `sps_max_dec_pic_buffering_minus1` pictures.
-    /// Each chained inter-predicted set adds one, so unbounded the 50th ran off the 64
+    /// Each chained inter-predicted set adds one, so unbounded the 50th runs off the 64
     /// `used_by_curr_pic_flag` entries.
     #[test]
     fn chained_inter_rps_sets_stop_at_the_dpb_size_not_at_the_arrays() {

@@ -73,6 +73,11 @@ pub fn paired_may_access(method: &str, path: &str) -> bool {
     if method == "POST" && path == "/api/v1/game/end" {
         return true;
     }
+    // A game on the host's own screen: the handler demands `GRANT_LAUNCH` and a call from the
+    // host's own machine.
+    if method == "POST" && path == "/api/v1/game/launch" {
+        return true;
+    }
     // Installing is what launching a missing title does anyway; the handler demands
     // `GRANT_LAUNCH`. Pause and remove demand `GRANT_MANAGE_GAMES`; cancel stays the operator's.
     if (method == "POST" || method == "DELETE") && path_matches("/api/v1/library/install/{}", path)
@@ -83,7 +88,8 @@ pub fn paired_may_access(method: &str, path: &str) -> bool {
         return true;
     }
     // A device picks its own screen. The handler refuses another device's row, any field but
-    // `screen`, and a device without `GRANT_DISPLAY`; reading and clearing a row stay the console's.
+    // `screen` and `topology`, and a device without `GRANT_DISPLAY`; reading and clearing a row
+    // stay the console's.
     if method == "PUT" && path_matches("/api/v1/display/clients/{}", path) {
         return true;
     }
@@ -115,6 +121,8 @@ pub fn paired_may_access(method: &str, path: &str) -> bool {
                 // GET is; POST/PUT/DELETE stay token-only via this exact-path match.
                 | "/api/v1/library"
                 | "/api/v1/library/page"
+                // When the library changes; the handler sends a device nothing else.
+                | "/api/v1/library/changes"
         ) || path.starts_with("/api/v1/library/art/"))
 }
 
@@ -157,6 +165,34 @@ mod tests {
             ("GET", "/api/v1/session/settings"),
         ] {
             assert!(!person_route(method, path), "{method} {path}");
+            assert!(!paired_may_access(method, path), "{method} {path}");
+        }
+    }
+
+    /// A device asks its own host to start a game by posting the id; nothing beside or under
+    /// the route is reachable.
+    #[test]
+    fn a_device_reaches_the_launch_route_alone() {
+        assert!(paired_may_access("POST", "/api/v1/game/launch"));
+        for (method, path) in [
+            ("GET", "/api/v1/game/launch"),
+            ("POST", "/api/v1/game/launch/x"),
+        ] {
+            assert!(!paired_may_access(method, path), "{method} {path}");
+        }
+    }
+
+    /// A device hears when the library changes, and never the host's own bus, which names
+    /// every other device.
+    #[test]
+    fn a_device_reads_library_changes_and_not_the_bus() {
+        assert!(paired_may_access("GET", "/api/v1/library/changes"));
+        for (method, path) in [
+            ("POST", "/api/v1/library/changes"),
+            ("GET", "/api/v1/library/changes/x"),
+            ("GET", "/api/v1/events"),
+            ("POST", "/api/v1/events/relay"),
+        ] {
             assert!(!paired_may_access(method, path), "{method} {path}");
         }
     }

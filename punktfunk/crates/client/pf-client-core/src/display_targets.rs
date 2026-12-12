@@ -297,9 +297,9 @@ impl Targets {
     /// Why nothing in [`Self::rows`] can be picked: the settings file, else the missing grant.
     pub fn note(&self) -> Option<&'static str> {
         if self.locked {
-            Some(pf_l10n::client::screen_locked_hint())
+            Some(pf_l10n::host::apierr_display_next_fixed_by_settings())
         } else if !self.may_choose {
-            Some(pf_l10n::client::screen_host_decides())
+            Some(pf_l10n::host::apierr_screen_choice_not_granted())
         } else {
             None
         }
@@ -502,7 +502,7 @@ pub fn host_screen_choices(
 
 /// `GET /api/v1/display/targets`. `None` on any miss, never an error — same contract as
 /// [`crate::host_actions::fetch_actions`]: a host without the route has no Screen section.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn fetch_targets(
     addr: &str,
     mgmt_port: u16,
@@ -518,7 +518,7 @@ pub fn fetch_targets(
 /// host's rows read back into [`cached`] before this returns, so a shell redraws from them at
 /// once. `fp_hex` is the host's fingerprint: the pin and the cache key. `Err` is a phrase each
 /// shell frames, like [`crate::library::LibraryError`]'s.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn set_pick(
     addr: &str,
     mgmt_port: u16,
@@ -556,23 +556,23 @@ pub fn set_pick(
 
 /// 20 s. `in_use_by` moves as other devices start and end streams; each refresh is a TLS
 /// handshake, so this is the rate limit, not the display cadence.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub const TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// One answer per host fingerprint, so the console, GTK and Windows cards agree.
-#[cfg(desktop)]
+#[cfg(fetch)]
 static TARGETS: crate::library::FpCache<Targets> =
     crate::library::FpCache::new(TTL, "punktfunk-screens");
 
 /// What this host last answered. `None` until [`refresh`] lands, and for a host without the route.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn cached(fp_hex: &str) -> Option<Targets> {
     TARGETS.get(fp_hex).into_iter().next()
 }
 
 /// Ask the host for its rows unless [`TTL`] says the last answer still stands. Idempotent;
 /// call it on any shell tick.
-#[cfg(desktop)]
+#[cfg(fetch)]
 pub fn refresh(addr: &str, mgmt_port: u16, stream_port: u16, fp_hex: &str) {
     TARGETS.refresh(
         addr,

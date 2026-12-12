@@ -44,7 +44,7 @@ const VHCI_RELOGIN = check({
 	id: "virtual_deck_vhci",
 	status: "fail",
 	severity: "warning",
-	summary: "The group “punktfunk” was granted but this session predates it",
+	summary: "The “punktfunk” group was granted after Punktfunk started",
 	impact:
 		"The virtual Steam Deck controller cannot attach, so Steam Input never sees it — in Game Mode that means nothing can be navigated with a pad.",
 	remedy: {
@@ -56,7 +56,7 @@ const VHCI_RELOGIN = check({
 
 const UINPUT_OK = check({
 	id: "uinput_access",
-	summary: "The input device nodes are reachable.",
+	summary: "The host can create virtual controllers.",
 });
 
 const CONFLICT_OK = check({
@@ -68,7 +68,7 @@ const TAKEOVER_NA = check({
 	id: "takeover_privilege",
 	status: "inapplicable",
 	summary:
-		"No display manager drives this machine's logins, so a takeover has nothing to stop.",
+		"No display manager handles sign-in on this host, so there's nothing to stop.",
 });
 
 /** A host newer than this console: the id is unknown, so only the wire text can be shown. */
@@ -99,7 +99,7 @@ export const Healthy: Story = {
 	args: { checks: [UINPUT_OK, CONFLICT_OK] },
 };
 
-/** The `.181` defect this whole feature exists for. */
+/** One critical check: a takeover that degrades to mirroring, black with the panel off. */
 export const OneCritical: Story = {
 	args: { checks: [TAKEOVER_FAIL, UINPUT_OK, CONFLICT_OK] },
 };

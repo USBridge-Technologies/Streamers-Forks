@@ -1,19 +1,20 @@
-//! `punktfunk-host plugins …` — install plugins and opt in the runner.
+//! `punktfunk-host plugins …` — install plugins and turn the runner on or off.
 //!
 //! Package ops (`add`/`remove`/`list`) go to the bun runner (`sdk/src/plugins.ts`):
 //! this binary locates it; it owns the vendored bun, `@punktfunk` scope, and plugins dir.
-//! Service ops (`enable`/`disable`/`status`) run here — `systemctl --user` or the
-//! `PunktfunkScripting` scheduled task — so they work without the runner package.
+//! Service ops (`enable`/`disable`/`status`) run here — `systemctl --user`, the
+//! `PunktfunkScripting` scheduled task, or the macOS host's own child — so they work without
+//! the runner package.
 //!
-//! Windows: both halves need elevation (`%ProgramData%\punktfunk` is ACL'd;
-//! the task is admin-owned). Refuse unelevated rather than a bare EACCES from `bun add`.
+//! Windows: `add`, `remove`, `enable` and `disable` need elevation (`%ProgramData%\punktfunk`
+//! is ACL'd; the task is admin-owned). Refuse unelevated rather than a bare EACCES from `bun add`.
 //!
 //! The task runs as `NT AUTHORITY\LocalService`, not SYSTEM. `enable` converges the
 //! principal and grants LocalService read on `plugin-token` plus the TLS-pin cert
 //! (`native-cert.pem` or legacy `cert.pem`) — never `mgmt-token`. A Windows seat's runner is no
 //! task: its host starts it as the seat's account ([`seat_runner`]).
 //!
-//! Runner discovery is pinned in this module's tests.
+//! POSIX runner discovery is pinned by `posix::tests::runner_resolution_table`.
 
 use anyhow::{bail, Context, Result};
 use std::process::Command;
@@ -26,6 +27,8 @@ pub mod access;
 #[cfg(any(test, target_os = "windows"))]
 mod ace_plan;
 pub mod manifest;
+pub(crate) mod netfs;
+pub(crate) mod netpath;
 #[cfg(any(test, target_os = "windows"))]
 mod registry_keys;
 pub(crate) mod walks;
@@ -225,6 +228,23 @@ fn grant(plugin: Option<&str>, dir: Option<&str>, flags: &[String]) -> Result<()
     ) else {
         bail!("usage: punktfunk-host plugins grant <plugin> <dir> [--write]");
     };
+    // A port on this computer, spelled as its request spells it. The operator's own hand: only
+    // Punktfunk's own range is refused, whatever port the API was moved to.
+    if let Some(port) = access::port_of(dir) {
+        if !access::FORWARDS_PORTS {
+            bail!("a port on this computer is granted on a Linux or macOS host only");
+        }
+        let store = access::AccessStore::open(pf_paths::config_dir());
+        let allowed = store
+            .decide_port(plugin, port, access::Decision::Allow, 0)
+            .with_context(|| format!("record the port for '{plugin}'"))?;
+        println!("{plugin} may now connect to these ports on this computer:");
+        for port in allowed.value.ports {
+            println!("  {}", access::port_path(port));
+        }
+        println!("The plugin restarts with it within a few seconds.");
+        return Ok(());
+    }
     let path = std::path::Path::new(dir);
     // A typo must not report success: the grant would name a directory nothing ever reads.
     if !path.is_dir() {
@@ -304,6 +324,7 @@ fn access_list(flags: &[String]) -> Result<()> {
     if snapshots
         .iter()
         .all(|s| s.grants.is_empty() && s.pending.is_empty() && s.denied.is_empty())
+        && (snapshots.iter()).all(|s| s.ports.is_empty() && s.denied_ports.is_empty())
     {
         println!("No plugin folder access is recorded.");
         return Ok(());
@@ -318,7 +339,17 @@ fn access_list(flags: &[String]) -> Result<()> {
                 g.by
             );
         }
+        for port in &s.ports {
+            println!(
+                "  granted  {} (port on this computer)",
+                access::port_path(*port)
+            );
+        }
         for p in &s.pending {
+            if p.port.is_some() {
+                println!("  pending  {} (port on this computer)", p.path);
+                continue;
+            }
             let via = p
                 .spelled
                 .as_deref()
@@ -328,6 +359,9 @@ fn access_list(flags: &[String]) -> Result<()> {
         }
         for d in &s.denied {
             println!("  denied   {d}");
+        }
+        for port in &s.denied_ports {
+            println!("  denied   {}", access::port_path(*port));
         }
     }
     Ok(())
@@ -376,6 +410,13 @@ fn revoke(plugin: Option<&str>, dir: Option<&str>, flags: &[String]) -> Result<(
         bail!("usage: punktfunk-host plugins revoke <plugin> <dir>");
     };
     let store = access::AccessStore::open(pf_paths::config_dir());
+    if let Some(port) = access::port_of(dir) {
+        store
+            .decide_port(plugin, port, access::Decision::Forget, 0)
+            .with_context(|| format!("take the port back from '{plugin}'"))?;
+        println!("{plugin} no longer reaches {dir}.");
+        return Ok(());
+    }
     let roots = show_walk(&format!("Taking {dir} back from {plugin}."), || {
         store.revoke(plugin, std::path::Path::new(dir))
     })
@@ -396,13 +437,15 @@ USAGE:
     punktfunk-host plugins add <name…>       install a plugin (playnite, rom-manager, …)
     punktfunk-host plugins remove <name…>    uninstall a plugin
     punktfunk-host plugins list              list installed plugins
-    punktfunk-host plugins enable            enable + start the plugin runner (opt-in)
+    punktfunk-host plugins enable            enable + start the plugin runner
     punktfunk-host plugins disable           stop + disable the plugin runner
     punktfunk-host plugins status            is the runner enabled/running?
     punktfunk-host plugins grant <plugin> <dir> [--write]
                                              let one plugin reach a directory of yours (a ROM
                                              library, a game install dir) — nothing else on
                                              this box changes; read-only unless --write
+    punktfunk-host plugins grant <plugin> 127.0.0.1:<port>
+                                             let one plugin connect to a server on this box
     punktfunk-host plugins access            list every plugin's granted, pending and denied folders
     punktfunk-host plugins revoke <plugin> <dir>
                                              take one granted directory back
@@ -411,13 +454,13 @@ NAMES:
     A bare first-party name resolves into the @punktfunk scope: `playnite` installs
     @punktfunk/plugin-playnite, `rom-manager` installs @punktfunk/plugin-rom-manager —
     always from Punktfunk's own package registry. Any other name (`punktfunk-plugin-*`,
-    a foreign @scope) installs from the PUBLIC npm registry and is refused unless you
+    a foreign @scope) installs from the public npm registry and is refused unless you
     pass --allow-public-registry.
 
 NOTES:
-    Plugins run under the runner, which is OPT-IN — `plugins add` installs, `plugins enable`
-    turns the runner on. Plugins are operator-installed code that runs with operator
-    privileges; install only plugins you trust.
+    Plugins run under the runner. The install turns it on; `plugins disable` turns it off
+    and `plugins enable` turns it back on. Plugins are operator-installed code that runs
+    with operator privileges; install only plugins you trust.
 "
     );
     plat::usage_note();
@@ -530,6 +573,22 @@ pub(crate) fn as_seat_account<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
     Ok(f())
 }
 
+/// `f` as the desk user, the person signed in on this host's own session. A SYSTEM host
+/// impersonates them on this thread for `f` alone; any other host already is that person.
+/// Nothing in `f` may await: the impersonation belongs to the thread.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows has network paths")
+)]
+pub(crate) fn as_desk_user<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
+    #[cfg(windows)]
+    if crate::hooks::running_as_system() {
+        return crate::windows::interactive::as_session_user(f)
+            .map_err(|e| std::io::Error::other(format!("nobody is signed in: {e:#}")));
+    }
+    Ok(f())
+}
+
 #[cfg(test)]
 thread_local! {
     /// How often this thread asked [`as_seat_account`].
@@ -567,7 +626,7 @@ pub(crate) fn runtime_status_as(person: bool) -> RuntimeStatus {
 }
 
 /// Has the operator turned the per-plugin sandbox off for the runner?
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn runner_sandbox_off() -> bool {
     plat::runner_sandbox_off()
 }
@@ -575,13 +634,13 @@ pub(crate) fn runner_sandbox_off() -> bool {
 /// Why the runner stopped at its last start instead of running a plugin unsandboxed, in its own
 /// words. It leaves `plugin-state/runner.refused` then and removes it at the next start that
 /// gets past its probe. The host can't repeat that probe: it runs outside the runner's unit.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn sandbox_refusal() -> Option<String> {
     sandbox_refusal_in(&pf_paths::config_dir())
 }
 
 /// One line, no control characters, 300 at most: the runner's text ends up in the console.
-#[cfg(any(test, target_os = "linux", windows))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn sandbox_refusal_in(config_dir: &std::path::Path) -> Option<String> {
     let file = config_dir.join("plugin-state").join("runner.refused");
     let text = std::fs::read_to_string(file).ok()?;
@@ -619,12 +678,17 @@ pub(crate) fn grant_acl(
 /// the release's manifests by path, keeps no Users grant. Best-effort; POSIX needs none.
 ///
 /// A player can turn `app` into a link at any time. The grant lands only once the folder around
-/// it is closed and `app` is a plain folder, and `/L` keeps a link made after that check to the
-/// link itself. An entry a player made in the folder while it was open stays its owner's.
+/// it is closed and `app`, held open with neither write nor delete shared, is a plain folder on
+/// that handle; `/L` keeps the grant on `app` itself. Another handle that may write or delete
+/// `app` fails the open, and `app` stays closed. An entry a player made in the folder while it
+/// was open stays its owner's.
 #[cfg(windows)]
 pub(crate) fn open_for_players(app: &std::path::Path) {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    use ::windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let icacls = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new(windows::icacls_path())
             .arg(dir)
@@ -639,16 +703,32 @@ pub(crate) fn open_for_players(app: &std::path::Path) {
         tracing::warn!(dir = %own.display(), "emulator folder not closed to players");
         return;
     }
-    let Ok(md) = std::fs::symlink_metadata(app) else {
-        return;
+    // Listing rights put the handle in the share check; without them it blocks no one.
+    let held = std::fs::OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(app);
+    let held = match held {
+        Ok(held) => held,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(dir = %app.display(), %error, "emulator folder left closed: in use");
+            return;
+        }
     };
-    if !md.is_dir() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let (folder, link) = (FILE_ATTRIBUTE_DIRECTORY.0, FILE_ATTRIBUTE_REPARSE_POINT.0);
+    if !held
+        .metadata()
+        .is_ok_and(|md| md.file_attributes() & (folder | link) == folder)
+    {
         tracing::warn!(dir = %app.display(), "emulator folder left closed: not a plain folder");
         return;
     }
     if !icacls(app, &["/grant", "*S-1-5-32-545:(OI)(CI)M", "/L"]) {
         tracing::warn!(dir = %app.display(), "emulator folder not opened to players");
     }
+    drop(held);
 }
 
 #[cfg(not(windows))]
@@ -767,6 +847,29 @@ pub(crate) fn heal_runner_roots() {
     converge_runner_roots();
 }
 
+/// The minute's check that the runner reaches every folder its unit binds: one made after the
+/// runner started stays outside its view until the runner restarts. Sits out a store job, whose
+/// install restarts the runner itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn heal_runner_roots() {
+    if crate::store::jobs::busy() {
+        return;
+    }
+    let Some(home) = manifest::home_dir() else {
+        return;
+    };
+    let manifests = manifest::runner_plugins();
+    let roots = access::AccessStore::open(pf_paths::config_dir()).runner_roots(&manifests);
+    match plat::restart_for_late_roots(&roots, &home) {
+        Ok(Some(path)) => tracing::info!(
+            path = %path.display(),
+            "plugin runner restarted onto a folder made after it started"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "plugin runner not restarted"),
+    }
+}
+
 /// Tell the runner whether `host.env` turned the sandbox off. The serving host calls this
 /// before it converges roots, because the grantee depends on the answer.
 #[cfg(windows)]
@@ -777,11 +880,13 @@ pub(crate) fn publish_sandbox_override() {
 /// Give the runner every root a plugin declared or was granted: on Linux the unit's drop-in,
 /// which bwrap binds from and whose empty home hides the rest, restarting the runner when the
 /// set changed; on Windows an ACE per root for the runner's account, stripped when its plugin
-/// goes. On Linux a declared write outside `/tmp` first files the request the operator answers.
+/// goes. The macOS runner needs neither: it is unconfined, each plugin's profile names its roots,
+/// and it reads `plugin-grants.json` itself.
+/// Off Windows a declared write outside `/tmp` first files the request the operator answers.
 /// `true` when a root or ACE changed.
 pub(crate) fn converge_runner_roots() -> bool {
-    // Tests never touch the operator's systemd config or a folder's ACL; macOS has no runner.
-    if cfg!(test) || !(cfg!(target_os = "linux") || cfg!(windows)) || !runtime_status().installed {
+    // Tests never touch the operator's systemd config or a folder's ACL.
+    if cfg!(test) || !runtime_status().installed {
         return false;
     }
     // Two quick decisions must not race: the later one reads the grants the earlier wrote.
@@ -792,7 +897,7 @@ pub(crate) fn converge_runner_roots() -> bool {
     };
     let manifests = manifest::runner_plugins();
     let store = access::AccessStore::open(pf_paths::config_dir());
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Err(e) = store.request_declared_writes(&manifests) {
         tracing::warn!(error = %e, "declared plugin writes not filed as requests");
     }
@@ -1027,5 +1132,64 @@ mod tests {
     #[test]
     fn spawn_is_the_windows_runners_entry() {
         assert!(refusal(&["spawn", "--package", "x"]).contains("Windows runner"));
+    }
+
+    /// The Users grant on `app` reaches no folder a junction in `app`, or `app` itself as a
+    /// junction, points at, even one made after the handle's check. `elsewhere` inherits its ACL,
+    /// so a grant passed into it would show. Needs Windows and `mklink`.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_or_as_app_leaves_its_target_s_acl_alone() {
+        use ::windows::Win32::Security::Authorization::SE_FILE_OBJECT;
+        let base = tempfile::tempdir().unwrap();
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let junction = |link: &std::path::Path, target: &std::path::Path| {
+            let made = std::process::Command::new(pf_paths::system32("cmd.exe"))
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status();
+            assert!(made.is_ok_and(|s| s.success()), "mklink {}", link.display());
+        };
+        let acl = |dir: &std::path::Path| {
+            let out = std::process::Command::new(pf_paths::system32("icacls.exe"))
+                .arg(dir)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let before = acl(&elsewhere);
+
+        let app = base.path().join("inside").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        junction(&app.join("j"), &elsewhere);
+        open_for_players(&app);
+        let users =
+            crate::windows::registry_ace::rights(&text(&app), SE_FILE_OBJECT, "S-1-5-32-545");
+        assert_eq!(
+            users.unwrap() & 0x0013_01BF,
+            0x0013_01BF,
+            "`app` itself opened"
+        );
+
+        let as_link = base.path().join("as-link").join("app");
+        std::fs::create_dir(as_link.parent().unwrap()).unwrap();
+        junction(&as_link, &elsewhere);
+        open_for_players(&as_link);
+
+        // A player can empty `app` and make it a junction after the handle's check: the grant
+        // itself, with `/L`, stays on the junction.
+        let raced = base.path().join("raced").join("app");
+        std::fs::create_dir(raced.parent().unwrap()).unwrap();
+        junction(&raced, &elsewhere);
+        let granted = std::process::Command::new(super::windows::icacls_path())
+            .arg(&raced)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/L"])
+            .status();
+        assert!(granted.is_ok_and(|s| s.success()), "icacls on the junction");
+
+        assert_eq!(acl(&elsewhere), before);
     }
 }

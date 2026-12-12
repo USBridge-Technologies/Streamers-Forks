@@ -1,4 +1,4 @@
-//! The D9 step frame over the engine's `WinScreen` (WP2.1): Welcome → Configure → Network →
+//! The D9 step frame over the engine's `WinScreen`: Welcome → Configure → Network →
 //! Install → Done. Every rule lives in `punktfunk_setup::platform::windows::screen`; this
 //! module only renders it.
 //!
@@ -124,6 +124,8 @@ pub enum Msg {
     Continue(WizStep),
     Back(WizStep),
     Uninstall,
+    /// Welcome's "Delete all data" box, read by the uninstall alone.
+    DeleteData(bool),
     Reconfigure,
     Toggle(Field, bool),
     TriState(Field, Option<usize>),
@@ -267,6 +269,7 @@ impl Component for Wizard {
                 self.uninstall = true;
                 self.advance(WizStep::Welcome, cx);
             }
+            Msg::DeleteData(on) => self.screen.set_delete_data(on),
             Msg::Reconfigure => {
                 self.custom = true;
                 self.advance(WizStep::Welcome, cx);
@@ -336,11 +339,11 @@ impl Component for Wizard {
         }
     }
 
-    fn view(&self, _input: &WizardInput, cx: &mut ViewContext<'_, Self>) -> View {
+    fn view(&self, _input: &WizardInput, cx: &mut ViewContext<Self>) -> View {
         cx.window_title(tools::wizard_window_title());
         // One size: every page is laid out for 980×700, so min = max pins the frame.
         let mut visuals = WindowVisuals::new()
-            .backdrop(WindowBackdrop::Mica)
+            .backdrop(SystemBackdrop::Mica)
             .constraints(WindowConstraints {
                 min_width: Some(WINDOW_W),
                 min_height: Some(WINDOW_H),
@@ -555,7 +558,7 @@ fn step_title(step: WizStep, uninstall: bool) -> &'static str {
     }
 }
 
-/// The D9 stepper: dots joined by a line, filled through the current step in brand violet,
+/// The D9 stepper: dots joined by a line, filled through the current step in the accent,
 /// hollow ahead. Each step owns one equal column: a half-segment either side of its dot,
 /// stopping at the dot's edge, so the line meets every dot and the first/last halves are
 /// simply invisible.
@@ -621,8 +624,8 @@ pub fn slide_offset(forward: bool, progress: f64) -> f64 {
     }
 }
 
-/// Stepper · (title · content · button bar). The stepper stays put; the rest is the page that
-/// slides in.
+/// Header (step title · stepper) over the page (content · button bar). The header stays put;
+/// the page slides in.
 fn frame(w: &Wizard, step: WizStep, content: impl Into<View>, buttons: Vec<View>) -> View {
     let steps = w.run_steps();
     let pos = steps.iter().position(|s| *s == step).unwrap_or(0);
@@ -674,7 +677,7 @@ fn frame(w: &Wizard, step: WizStep, content: impl Into<View>, buttons: Vec<View>
         .into()
 }
 
-fn continue_button(cx: &ViewContext<'_, Wizard>, cur: WizStep, label: &str) -> View {
+fn continue_button(cx: &ViewContext<Wizard>, cur: WizStep, label: &str) -> View {
     Button::new()
         .content(label)
         .style(ButtonStyle::Accent)
@@ -683,7 +686,7 @@ fn continue_button(cx: &ViewContext<'_, Wizard>, cur: WizStep, label: &str) -> V
         .into()
 }
 
-fn back_button(cx: &ViewContext<'_, Wizard>, cur: WizStep) -> View {
+fn back_button(cx: &ViewContext<Wizard>, cur: WizStep) -> View {
     Button::new()
         .content(common::common_back())
         .min_width(92.0)

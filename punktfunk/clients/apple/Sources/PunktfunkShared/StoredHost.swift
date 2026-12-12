@@ -1,22 +1,38 @@
 // The saved-host model and its JSON, shared with the widget, so both live in the dependency-free
 // module; `HostStore` and the discovery-join helpers stay in the app. The JSON is a contract the
-// `PunktfunkSharedTests` round trip pins: rename a `CodingKeys` case only while still reading
+// `SharedFoundationTests` round trip pins: rename a `CodingKeys` case only while still reading
 // its old key; never make a stored `Optional` non-optional, or older saved JSON stops decoding.
 
 import Foundation
 
 /// The management-API port default (distinct from the data-plane `port`). Lives here (not in
-/// PunktfunkKit's LibraryClient, which re-exports it) so `StoredHost.effectiveMgmtPort` can resolve
+/// PunktfunkKit, which re-exports this module) so `StoredHost.effectiveMgmtPort` can resolve
 /// it without the shared module taking a dependency on the kit.
 public let punktfunkDefaultMgmtPort: UInt16 = 47990
+
+/// A host's ML-DSA-87 pin: the SHA-256 of its ML-DSA-87 certificate. `confirmed` once a connect
+/// ran on it, and from then the host is dialed on nothing else.
+public struct PQPin: Codable, Hashable, Sendable {
+    public var sha256: Data
+    public var confirmed: Bool
+
+    public init(sha256: Data, confirmed: Bool) {
+        self.sha256 = sha256
+        self.confirmed = confirmed
+    }
+}
 
 public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     public var id = UUID()
     public var name: String
     public var address: String
     public var port: UInt16 = 9777
-    /// SHA-256 of the host's certificate, set after the user explicitly trusted it.
+    /// SHA-256 of the host's certificate, set after the user explicitly trusted it. It is the
+    /// host's name: the record is keyed by it for good, also once the host's pin moves to `pqPin`.
     public var pinnedSHA256: Data?
+    /// The host's ML-DSA-87 pin, learned by a connect on this paired record. nil until then, and
+    /// again after pairing anew. Optional for the same forward-compat reason as `mgmtPort`.
+    public var pqPin: PQPin?
     /// Last time a streaming session actually started (nil until the first one).
     public var lastConnected: Date?
     /// Management-API port for the library browser (distinct from the data-plane `port`). Optional
@@ -29,14 +45,14 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     /// client can send a magic packet to wake the host later (when it's asleep and no longer
     /// advertising). Optional (same forward-compat reason as `mgmtPort`); nil until first learned.
     public var macAddresses: [String]?
-    /// Share the clipboard with this host (macOS and iOS sessions; tvOS has no pasteboard — see
-    /// design/clipboard-and-file-transfer.md §5.3). Opt-in per host: nil/false = off (nil also
-    /// keeps older saved JSON decoding — same forward-compat reason as `mgmtPort`). Honored only
-    /// when the host advertises `HOST_CAP_CLIPBOARD`.
+    /// Share the clipboard with this host (not on tvOS, where `UIPasteboard` is unavailable in the
+    /// tvOS 27.0 SDK — see design/clipboard-and-file-transfer.md §5.3). Opt-in per host: nil/false
+    /// = off (nil also keeps older saved JSON decoding — same forward-compat reason as
+    /// `mgmtPort`). Honored only when the host advertises `HOST_CAP_CLIPBOARD`.
     public var clipboardSync: Bool?
     /// This host's default settings preset (`StreamPreset.id`) — what a plain click/tap uses.
-    /// nil, or an id whose preset was deleted, resolves as "Default settings", i.e. exactly
-    /// today's behaviour: a dangling binding is never an error and never blocks a connect
+    /// nil, or an id whose preset was deleted, resolves as "Default settings": a dangling
+    /// binding is never an error and never blocks a connect
     /// (design/client-settings-profiles.md §4.4). Optional and appended last for the same
     /// widget-contract reason as `mgmtPort`.
     public var presetID: String?
@@ -44,7 +60,7 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     /// default — that is `presetID`; a pin is presentation only, and duplicates and dangling ids
     /// are dropped when the cards are built. Optional for the same forward-compat reason.
     public var pinnedPresetIDs: [String]?
-    /// When this host was saved — what the grid's "Date Added" sort orders by. Optional and
+    /// When this host was saved — what the grid's "Date added" sort orders by. Optional and
     /// appended last for the same widget-contract reason as the rest; hosts saved before it
     /// existed have none, and keep their stored order, which IS the order they were added in.
     public var addedAt: Date?
@@ -66,6 +82,12 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     public var gamePresets: [String: String]?
     /// The name the host last advertised; nil until learned. See `followAdvertName`.
     public var advertName: String?
+    /// Reach this host at `address` only: presence asks no other address, and nothing re-points
+    /// the record. nil = off, which keeps the key out of the JSON.
+    public var keepAddress: Bool?
+    /// Addresses the player gave this host, oldest first, each with its own port. The sweep
+    /// asks them beside `previousAddresses`, and only the player removes one. nil when none.
+    public var addedAddresses: [HostEndpoint]?
 
     /// How many left-behind addresses a host keeps.
     public static let maxPreviousAddresses = 3
@@ -76,7 +98,8 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         macAddresses: [String]? = nil, clipboardSync: Bool? = nil,
         presetID: String? = nil, pinnedPresetIDs: [String]? = nil, addedAt: Date? = nil,
         osChain: String? = nil, previousAddresses: [String]? = nil,
-        gamePresets: [String: String]? = nil
+        gamePresets: [String: String]? = nil, keepAddress: Bool? = nil, pqPin: PQPin? = nil,
+        addedAddresses: [HostEndpoint]? = nil
     ) {
         self.id = id
         self.name = name
@@ -93,6 +116,9 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         self.osChain = osChain
         self.previousAddresses = previousAddresses
         self.gamePresets = gamePresets
+        self.keepAddress = keepAddress
+        self.pqPin = pqPin
+        self.addedAddresses = addedAddresses
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -101,6 +127,9 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         case pickedProfile
         case gamePresets
         case advertName
+        case keepAddress
+        case pqPin
+        case addedAddresses
         /// Pre-rename keys (design/preset-rename.md): read when the new key is absent, and
         /// written beside it so an older build keeps the bindings.
         case profileID, pinnedProfileIDs
@@ -127,6 +156,9 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         pickedProfile = try c.decodeIfPresent(ProfilePick.self, forKey: .pickedProfile)
         gamePresets = try c.decodeIfPresent([String: String].self, forKey: .gamePresets)
         advertName = try c.decodeIfPresent(String.self, forKey: .advertName)
+        keepAddress = try c.decodeIfPresent(Bool.self, forKey: .keepAddress)
+        pqPin = try c.decodeIfPresent(PQPin.self, forKey: .pqPin)
+        addedAddresses = try c.decodeIfPresent([HostEndpoint].self, forKey: .addedAddresses)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -150,12 +182,24 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         try c.encodeIfPresent(pickedProfile, forKey: .pickedProfile)
         try c.encodeIfPresent(gamePresets, forKey: .gamePresets)
         try c.encodeIfPresent(advertName, forKey: .advertName)
+        try c.encodeIfPresent(keepAddress, forKey: .keepAddress)
+        try c.encodeIfPresent(pqPin, forKey: .pqPin)
+        try c.encodeIfPresent(addedAddresses, forKey: .addedAddresses)
     }
 
     public var displayName: String { name.isEmpty ? address : name }
     public var effectiveMgmtPort: UInt16 { mgmtPort ?? punktfunkDefaultMgmtPort }
     /// Wake-capable, in a form the wake helper accepts (empty when none learned yet).
     public var wakeMacs: [String] { macAddresses ?? [] }
+
+    /// Take an advert's wake MACs when none are saved. `true` if anything changed. An advert never
+    /// replaces a saved MAC: the fingerprint it matched on is broadcast in clear, and a sleeping
+    /// host sends no advert to correct a wrong one. Mirrors the Rust `apply_advert`.
+    public mutating func learnMacs(_ advertised: [String]) -> Bool {
+        guard !advertised.isEmpty, wakeMacs.isEmpty else { return false }
+        macAddresses = advertised
+        return true
+    }
 
     /// Take `advertised` as the host's own name. `name` moves with it only while it is still the
     /// name the host last advertised, so a name the player typed stays. `true` if anything
@@ -167,11 +211,13 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         return true
     }
 
-    /// Re-point at `address`:`port`, remembering the address it leaves.
+    /// Re-point at `address`:`port`, remembering the address it leaves. One the player gave
+    /// stays in `addedAddresses` with its own port, so it is not kept a second time.
     public mutating func move(to address: String, port: UInt16) {
         let old = self.address
+        let leftAdded = isAdded(old, port: self.port)
         var previous = (previousAddresses ?? []).filter { $0 != address && $0 != old }
-        if old != address { previous.insert(old, at: 0) }
+        if old != address, !old.isEmpty, !leftAdded { previous.insert(old, at: 0) }
         previousAddresses = previous.isEmpty ? nil : Array(previous.prefix(Self.maxPreviousAddresses))
         self.address = address
         self.port = port
@@ -181,9 +227,8 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
 public extension StoredHost {
     /// Every saved host from the shared suite.
     ///
-    /// One decoder for the app, its intents and both widgets: the same four lines existed in four
-    /// places. `recentFirst` is explicit at every call site because two of those copies sorted and
-    /// two did not — the STORE must keep its own order, which is card order, while a widget picking
+    /// One decoder for the app, its intents and the widgets. `recentFirst` is explicit at every
+    /// call site: the STORE must keep its own order, which is card order, while a widget picking
     /// "the last host you used" wants recency.
     ///
     /// Decoded PER ELEMENT: one unreadable record would otherwise lose the whole array, and the

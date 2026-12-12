@@ -16,6 +16,7 @@ import {
 	setResponseStatus,
 	useSession,
 } from "h3";
+import { consoleCsp } from "../../src/lib/csp";
 import {
 	authConfigured,
 	csrfRequestOrigin,
@@ -27,7 +28,12 @@ import {
 	sessionEpoch,
 } from "../util/auth";
 import { isPublicPath, safeNextPath } from "../util/paths";
-import { forgetSession, isLoopbackPeer, personCookie } from "../util/person";
+import {
+	forgetSession,
+	isLoopbackPeer,
+	operatorSignedIn,
+	personCookie,
+} from "../util/person";
 import { ended, personApi } from "../util/personApi";
 import { personPluginPage } from "../util/personPlugins";
 import {
@@ -50,7 +56,7 @@ export default defineEventHandler(async (event) => {
 	const listener = listenerOf(event);
 	const isPluginPath = isPluginUiPath(pathname);
 
-	// ── the origin split (2026-08-05 review H-3) ────────────────────────────────────────────────
+	// ── the origin split ────────────────────────────────────────────────
 	//
 	// Plugin UIs live on their own origin (see nitro-entry/bun-https.mjs). Enforcing that is two
 	// refusals, and BOTH are load-bearing:
@@ -73,15 +79,9 @@ export default defineEventHandler(async (event) => {
 		return { error: "this origin serves plugin UIs only" };
 	}
 
-	// Baseline response headers for everything this server emits. Deliberately modest: a plugin's
-	// own UI is third-party code we don't control, so a script-src policy tight enough to be worth
-	// having would break the pages it serves. What is safe to assert unconditionally still closes
-	// the cheap holes:
-	//   nosniff        — a plugin serving text/plain that "looks like" HTML can't be sniffed into it
-	//   frame-ancestors— who may frame this; see below, it differs per origin
-	//   object-src     — no Flash/applet embedding anywhere
-	//   base-uri       — a stray <base> can't repoint every relative URL on the page
-	//   Referrer-Policy— never leak a console path (which can carry ids) to an external homepage link
+	// No answer is sniffed into HTML or sends a console path as its referrer. The console origin
+	// runs only its own script files; a rendered page swaps in the same policy with its nonce
+	// (src/lib/csp.ts).
 	setResponseHeader(event, "X-Content-Type-Options", "nosniff");
 	setResponseHeader(event, "Referrer-Policy", "no-referrer");
 	// The plugin origin names the console as its only framer, where 'self' would name itself, and
@@ -91,7 +91,7 @@ export default defineEventHandler(async (event) => {
 		"Content-Security-Policy",
 		listener === "plugin"
 			? `${PLUGIN_PAGE_SANDBOX}; frame-ancestors ${consoleFrameAncestor(event)}; object-src 'none'; base-uri 'self'`
-			: "frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
+			: consoleCsp(),
 	);
 
 	const method = event.method?.toUpperCase?.() ?? "GET";
@@ -121,8 +121,8 @@ export default defineEventHandler(async (event) => {
 	if (person !== undefined) return person === PASS ? undefined : person;
 
 	// A signed-in visitor on the login page is sent on to `next`. This is also what makes a login
-	// land when the browser lost the client's redirect: Firefox aborts in-flight chunk imports on
-	// navigation, and the stale-chunk recovery then reloads /login over the target.
+	// land when the browser lost the client's redirect: in Firefox a navigation can abort in-flight
+	// chunk imports, and the stale-chunk recovery then reloads /login over the target.
 	//
 	// Gated on the cookie EXISTING, not just on the path: `useSession` issues a sealed one when it
 	// finds none, and the login page is the one place a visitor with no session is expected.
@@ -202,15 +202,6 @@ async function personGate(
 	});
 }
 
-/** A live operator session, read only when its cookie exists: `useSession` would mint one. */
-async function operatorSignedIn(event: H3Event): Promise<boolean> {
-	if (!authConfigured() || !getCookie(event, SESSION_NAME)) return false;
-	const session = await useSession<SessionData>(event, sessionConfig());
-	return (
-		session.data.authenticated === true && session.data.epoch === sessionEpoch()
-	);
-}
-
 /**
  * The plugin listener's gate: a page path minted for that plugin, by the operator's session or a
  * person's live one, and never a cookie, which a sandboxed page sends to some requests and not
@@ -248,12 +239,11 @@ function pluginGate(event: H3Event, pathname: string, method: string) {
  * hostname — so the policy matches their address bar), plus the console's port and scheme.
  *
  * ⚠ The scheme must NOT come from the request. `getRequestURL` reports `http:` on an HTTPS listener
- * here — Nitro hands the app a synthetic request with no TLS socket — so this named
- * `http://host:47992` as the only permitted ancestor of a console the operator was reading over
- * HTTPS, and every plugin UI came up as an empty panel with `ERR_BLOCKED_BY_RESPONSE`. It is taken
- * from the listener's own TLS state instead (`consoleOriginScheme`), with `x-forwarded-proto`
- * winning when something in front terminated TLS for us — that is the one case where the browser's
- * scheme differs from this process's.
+ * here — Nitro hands the app a synthetic request with no TLS socket — and a source with the wrong
+ * scheme leaves every plugin UI an empty panel (`ERR_BLOCKED_BY_RESPONSE`). It is taken from the
+ * listener's own TLS state instead (`consoleOriginScheme`), with `x-forwarded-proto` winning when
+ * something in front terminated TLS for us — that is the one case where the browser's scheme
+ * differs from this process's.
  *
  * Falls back to `'none'` rather than `'self'` or `*` when the console port is unknown: an unframable
  * plugin page is a visible, harmless failure, and the alternatives are a policy that either does

@@ -1,13 +1,14 @@
 //! A person on their own seat host, proven by being the account it runs as. `ctl console-url`
 //! inside the seat signs a ticket with the person token only that account reads
-//! (`crate::person_token`). This host redeems it once for a session token it keeps in memory,
-//! and a call bearing that token from loopback is on the person lane ([`may_reach`]).
+//! (`crate::person_token`). The console hands it to this host through the box's seat proxy,
+//! with this host's admin token, and this host redeems it once for a session token it keeps in
+//! memory. A call bearing that token from loopback is on the person lane ([`may_reach`]).
 //!
 //! The box takes a person session's word for a profile only after that profile's seat host says
 //! the token is live and its own ([`vouched_by_seat`]). Then the session reaches `PERSON` and
 //! the reads the person's pages need ([`box_may_reach`]), as that profile, never as the owner.
 
-use super::owner::{Answer, Forwarded, Seats, Target};
+use super::owner::{call_seat, Answer, Forwarded, Seats, Target};
 use super::scope::{scope_of, Scope};
 use super::shared::*;
 use axum::http::{HeaderMap, Method};
@@ -29,7 +30,8 @@ const MAX_SESSIONS: usize = 16;
 /// Refused redemptions in [`FAILURE_WINDOW`] after which every redemption waits it out.
 const MAX_FAILURES: usize = 10;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// How long a redeemed ticket is remembered: a ticket is fresh 60 s either side of its stamp.
+/// How long a redeemed ticket is remembered: a ticket is fresh `TICKET_TTL_SECS` either side of
+/// its stamp.
 const SPENT_FOR: Duration = Duration::from_secs(2 * crate::person_token::TICKET_TTL_SECS);
 
 /// What a person's pages read on their seat host beside their profile's routes: the host's name
@@ -313,11 +315,7 @@ fn no_person_profile() -> Response {
 
 /// The refusal of a ticket, one for every reason.
 fn ticket_refused() -> Response {
-    api_error_coded(
-        StatusCode::UNAUTHORIZED,
-        "person_ticket_refused",
-        "Your Punktfunk didn't open. Open it again from your desktop.",
-    )
+    api_error_coded(StatusCode::UNAUTHORIZED, "person_ticket_refused")
 }
 
 /// `body` as a `T`, else nothing: a body that does not parse is never echoed.
@@ -327,20 +325,20 @@ fn parsed<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
 
 /// Open a person session
 ///
-/// On a seat host, from loopback: trade the one-time ticket `ctl console-url` wrote into the
-/// page it opened for a session token. The ticket is signed with this host's person token, at
-/// most 60 s old, used once, and for this host's own profile. Every other host refuses it. After
-/// ten refused tickets in a minute a refused one answers 429; a good one still opens.
+/// On a seat host, from loopback, with its admin token: trade the one-time ticket
+/// `ctl console-url` wrote into the page it opened for a session token. The console sends it
+/// through the box's seat proxy. The ticket is signed with this host's person token, at most
+/// 60 s old, used once, and for this host's own profile. Every other host refuses it. After ten
+/// refused tickets in a minute a refused one answers 429; a good one still opens.
 #[utoipa::path(
     post,
     path = "/auth/person/session",
     tag = "host",
     operation_id = "openPersonSession",
-    security(()),
     request_body = PersonTicket,
     responses(
         (status = OK, description = "A session for the person lane of this seat host", body = PersonGrant),
-        (status = UNAUTHORIZED, description = "Not a ticket this host takes, or not from loopback", body = ApiError),
+        (status = UNAUTHORIZED, description = "Not a ticket this host takes, no admin token, or not from loopback", body = ApiError),
         (status = TOO_MANY_REQUESTS, description = "Too many refused tickets in the last minute", body = ApiError),
     )
 )]
@@ -492,21 +490,12 @@ pub(crate) async fn get_person_avatar(
 
 /// The 429 a refused ticket gets on a seat host after too many refused ones.
 pub(crate) fn wait_a_minute() -> Response {
-    api_error_coded(
-        StatusCode::TOO_MANY_REQUESTS,
-        "person_ticket_wait",
-        "Your Punktfunk didn't open after too many tries. Wait a minute, then open it again \
-         from your desktop.",
-    )
+    api_error_coded(StatusCode::TOO_MANY_REQUESTS, "person_ticket_wait")
 }
 
 /// The answer to a person session the box can't take: no live session for that profile.
 pub(crate) fn session_ended() -> Response {
-    api_error_coded(
-        StatusCode::UNAUTHORIZED,
-        "person_session_ended",
-        "Your Punktfunk session ended. Open it again from your desktop.",
-    )
+    api_error_coded(StatusCode::UNAUTHORIZED, "person_session_ended")
 }
 
 /// The session token and profile a call to the box carries, when it carries both.
@@ -517,8 +506,10 @@ pub(crate) fn presented(headers: &HeaderMap) -> Option<(&str, &str)> {
 
 /// `profile`, once its seat host answered that `token` is a live session there for it, asked
 /// through the door's seats or, on a Windows box, the supervisor's. Never the owner, and never a
-/// profile with no seat of its own. Wakes no seat. Refusals are not counted: a count any local
-/// caller can run up would close the profile to its own person.
+/// profile with no seat of its own. Wakes no seat. A check waits for one of the profile's own
+/// check turns on its seat host ([`crate::seats::Caller::SessionCheck`]), so a burst of checks
+/// holds a few blocking threads and never delays another caller's. Refusals are not counted: a
+/// count any local caller can run up would close the profile to its own person.
 pub(crate) async fn vouched_by_seat(st: &MgmtState, profile: &str, token: &str) -> Option<String> {
     let seats = st.door.clone().or_else(box_seats)?;
     let profiles = st.app.profiles.get()?;
@@ -537,11 +528,13 @@ pub(crate) async fn vouched_by_seat(st: &MgmtState, profile: &str, token: &str) 
         body: serde_json::to_vec(&serde_json::json!({ "token": token })).ok()?,
         device: None,
         person: None,
+        local: false,
         stream: false,
         start: false,
     };
-    let asked = tokio::task::spawn_blocking(move || seats.call(&Target::Seat(seat), call));
-    let Ok(Answer::Reply(status, _, answer)) = asked.await else {
+    let check = crate::seats::Caller::SessionCheck(profile.to_owned());
+    let Answer::Reply(status, _, answer) = call_seat(seats, Target::Seat(seat), check, call).await
+    else {
         return None;
     };
     (status == 200)

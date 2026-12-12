@@ -13,13 +13,12 @@ use pf_fluent::Token;
 use pf_l10n::{client, common, desktop};
 use windows_reactor::*;
 
+use pf_client_core::settings::{CODECS, REFRESH};
+/// Render-scale multipliers. `1.0` = Native; applied at connect and each match-window resize.
+use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
 /// Sizes by family; the Resolution combo lists one family at a time behind the Aspect combo.
 /// `(0, 0)` = the native size of the display the window is on, resolved at connect.
 use punktfunk_core::resolutions::{aspect_of, nearest, ASPECTS};
-/// `0` = the display's native refresh, resolved at connect.
-const REFRESH: &[u32] = &[0, 30, 60, 90, 120, 144, 165, 240];
-/// Render-scale multipliers. `1.0` = Native; applied at connect and each match-window resize.
-use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
 
 /// A compact label for a render-scale multiplier: "Native" / "1.5×" / "2× (supersample)".
 fn render_scale_label(scale: f64) -> String {
@@ -33,26 +32,14 @@ fn render_scale_label(scale: f64) -> String {
 }
 /// Decode backend presets: `(stored value, label)`. A label is a message, read when the page
 /// renders; a format or product name is a literal.
-// A stored legacy value that matches no preset (the D3D11VA-era "hardware", and since M10
-// the bare "vulkan"/"d3d11va" that named libavcodec's rungs) shows as Automatic — which is
-// how the session's ladder reads "hardware", and near enough for the other two, which
-// `pf_client_core::video::migrate_decoder_pref` maps onto the entries below anyway.
+// A stored value that matches no preset (the legacy "hardware") shows as Automatic, which is
+// how the session's ladder reads it. "vulkan" and "d3d11va" are mapped onto the entries below
+// by `migrate_decoder_pref` before the lookup.
 const DECODERS: &[(&str, Label)] = &[
     ("auto", client::player_decoder_auto),
     ("native-vulkan", || "Vulkan Video"),
     ("native-d3d11va", || "Direct3D 11"),
     ("software", client::player_decoder_software),
-];
-/// Preferred-codec presets: `(stored value, display label)`. Soft — the host falls back if it
-/// can't encode the chosen codec.
-const CODECS: &[(&str, Label)] = &[
-    ("auto", client::player_codec_auto),
-    ("hevc", || "HEVC"),
-    ("h264", || "H.264"),
-    ("av1", || "AV1"),
-    // Preference-only by design: `resolve_codec` never auto-picks PyroWave, and asking for
-    // it on a host or device that can't do it simply falls back down the ladder to HEVC.
-    ("pyrowave", client::player_codec_pyrowave),
 ];
 /// `video_fit`: `(stored value, display label)`. Unknown values show as Fit.
 const VIDEO_FITS: &[(&str, Label)] = &[
@@ -93,6 +80,7 @@ const COMPOSITORS: &[(&str, Label)] = &[
     ("hyprland", || "Hyprland"),
     ("niri", || "niri"),
     ("umbriel", || "Umbriel"),
+    ("mango", || "mango"),
     ("wlroots", || "wlroots (Sway, River)"),
     ("gamescope", || "gamescope"),
 ];
@@ -240,14 +228,14 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
         res_combo.into()
     };
     let (hz_names, hz_i) = {
+        // Named with its rate once the display probe has answered.
+        let native = ctx.probes.lock().unwrap().native;
         let names: Vec<String> = REFRESH
             .iter()
-            .map(|&r| {
-                if r == 0 {
-                    client::player_refresh_hz_native().into()
-                } else {
-                    common::common_hz(r)
-                }
+            .map(|&r| match (r, native) {
+                (0, Some(native)) => pf_client_core::settings::native_refresh_label(native),
+                (0, None) => client::player_refresh_hz_native().into(),
+                (r, _) => common::common_hz(r),
             })
             .collect();
         let i = REFRESH.iter().position(|&r| r == s.refresh_hz).unwrap_or(0);
@@ -326,9 +314,9 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
     let comp_combo = setting_combo(cx, scope, "compositor", comp_names, comp_i, |s, i| {
         s.compositor = COMPOSITORS[i].0.to_string();
     });
-    // Migrated for the LOOKUP only (the store is left alone): a pre-M10 settings file
-    // holds `vulkan`/`d3d11va`, which match no preset — the combo would show Automatic and
-    // a save would silently rewrite the user's hardware preference to `auto`.
+    // Migrated for the LOOKUP only (the store is left alone): an older settings file may hold
+    // `vulkan`/`d3d11va`, which match no preset — the combo would show Automatic and a save
+    // would silently rewrite the user's hardware preference to `auto`.
     let stored_decoder = pf_client_core::video::migrate_decoder_pref(&s.decoder);
     let (dec_names, dec_i) = presets(&labeled(DECODERS), |v| *v == stored_decoder);
     let decoder_combo = setting_combo(cx, scope, "decoder", dec_names, dec_i, |s, i| {
@@ -393,6 +381,7 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         });
         s.pyrowave_quality_lines(native, probes.link)
     };
@@ -594,8 +583,7 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
             scale_control,
             client::player_render_scale_hint(),
         ),
-        // First sentence shared with the GTK client (its chroma_row); the constraint
-        // sentence names the real gate (host: PyroWave || NVENC).
+        // The hint is the message the GTK client's `CHROMA` row shares; it names the gate.
         described_overridable(
             cx,
             &rows::CHROMA,

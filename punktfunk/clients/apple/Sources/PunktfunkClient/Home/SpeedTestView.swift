@@ -1,6 +1,6 @@
-// The network speed test as a page (roadmap §9): the host bursts probe filler over the real data
-// plane, the page charts the goodput as it lands and recommends ~70% of it as the bitrate. It runs
-// only while idle, since the host serves one session at a time. An unpinned host is probed
+// The network speed test as a page: the host bursts probe filler over the real data plane, the
+// page charts the goodput as it lands and recommends ~70% of it as the bitrate. The home grid
+// opens it only while no session is running. An unpinned host is probed
 // trust-on-first-use without persisting anything: a bandwidth number is no trust decision.
 
 import Charts
@@ -13,6 +13,7 @@ import SwiftUI
 private let pollInterval: Duration = .milliseconds(20)
 
 struct SpeedTestView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let host: StoredHost
     /// Start on appear, when a tap opened the page to test. A sidebar row waits for Start.
     var startsOnAppear = true
@@ -36,9 +37,11 @@ struct SpeedTestView: View {
 
     #if os(tvOS)
     private let chartHeight: CGFloat = 360
+    private let headlineSize: CGFloat = 76
     #else
     private let pagePadding: CGFloat = 20
     private let chartHeight: CGFloat = 240
+    private let headlineSize: CGFloat = 34
     #endif
 
     var body: some View {
@@ -56,6 +59,8 @@ struct SpeedTestView: View {
                     .font(.geist(12, relativeTo: .caption))
                     .foregroundStyle(.secondary)
             }
+            // The tiles and findings ease in when the answer lands.
+            .animation(reduceMotion ? nil : .snappy, value: isDone)
             #if os(tvOS)
             // The host page's pane, or a pushed page, already keeps it off the screen's edges.
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -65,6 +70,8 @@ struct SpeedTestView: View {
             .frame(maxWidth: .infinity)
             #endif
         }
+        // A rate written to the settings is felt; clearing the line for a new run is not.
+        .sensoryFeedback(.success, trigger: applied) { _, new in new != nil }
         .onAppear {
             #if DEBUG
             if let shotRun {
@@ -83,6 +90,10 @@ struct SpeedTestView: View {
 
     private var phase: SpeedTestPhase { state.phase }
     private var report: PunktfunkConnection.HealthReport? { state.report }
+    private var isDone: Bool {
+        if case .done = phase { return true }
+        return false
+    }
 
     // MARK: - Pieces
 
@@ -90,7 +101,7 @@ struct SpeedTestView: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(headline)
-                .font(.system(.largeTitle, design: .rounded).weight(.semibold))
+                .font(.geist(headlineSize, .semibold, relativeTo: .largeTitle))
                 .monospacedDigit()
                 .contentTransition(.numericText(value: headlineValue))
                 .animation(.snappy(duration: 0.3), value: headline)
@@ -133,10 +144,11 @@ struct SpeedTestView: View {
         return false
     }
 
-    /// The check's test traffic as it lands, on a time axis that lays its rounds end to end:
-    /// each ends on a whole second, so the grid marks them. Once there is an answer: what the link carries, the recommendation
-    /// and this host's current bitrate, drawn across it. The rounds run below what the link
-    /// carries on purpose, so the curve sits under that line.
+    /// The check's test traffic as it lands, on a time axis that lays its rounds end to end.
+    /// Rounds last whole seconds, so the one-second grid marks the joins. Rules across it: this
+    /// host's current bitrate, and once there is an answer, what the link carries and the
+    /// recommendation. Toward a host with a ramp the clean round and the legs run at half the
+    /// ceiling on purpose, so the curve sits under that line.
     private var chart: some View {
         Chart {
             ForEach(trace.points, id: \.seconds) { point in
@@ -309,31 +321,38 @@ struct SpeedTestView: View {
         .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 12))
     }
 
+    /// The buttons in a row, or stacked when the row does not fit (a large text size, a narrow
+    /// pane), then what the last Apply changed.
     @ViewBuilder private var controls: some View {
-        HStack(spacing: 12) {
-            switch phase {
-            case .idle:
-                Button(L10n.appleSpeedtestStart, systemImage: "gauge.with.needle") { run() }
-                    .glassProminentButtonStyle()
-                    .disabled(!state.canStart)
-            case .connecting, .probing:
-                Button(L10n.appleSpeedtestStop, role: .cancel) { stop() }
-            case .done(let result):
-                if let recommended = Self.recommendedKbps(result) {
-                    applyButtons(recommended)
-                }
-                Button(L10n.appleSpeedtestRunAgain) { run() }
-                    .disabled(!state.canStart)
-            case .failed:
-                Button(L10n.appleSpeedtestTryAgain) { run() }
-                    .glassProminentButtonStyle()
-                    .disabled(!state.canStart)
-            }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { buttons }
+            VStack(alignment: .leading, spacing: 12) { buttons }
         }
         if let applied {
             Label(applied, systemImage: "checkmark.circle.fill")
                 .font(.geist(13, relativeTo: .footnote))
                 .foregroundStyle(.green)
+        }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        switch phase {
+        case .idle:
+            Button(L10n.appleSpeedtestStart, systemImage: "gauge.with.needle") { run() }
+                .glassProminentButtonStyle()
+                .disabled(!state.canStart)
+        case .connecting, .probing:
+            Button(L10n.appleSpeedtestStop, role: .cancel) { stop() }
+        case .done(let result):
+            if let recommended = Self.recommendedKbps(result) {
+                applyButtons(recommended)
+            }
+            Button(L10n.appleSpeedtestRunAgain) { run() }
+                .disabled(!state.canStart)
+        case .failed:
+            Button(L10n.appleSpeedtestTryAgain) { run() }
+                .glassProminentButtonStyle()
+                .disabled(!state.canStart)
         }
     }
 
@@ -369,9 +388,8 @@ struct SpeedTestView: View {
         EffectiveSettings.resolve(host: host, catalog: presets.catalog).bitrateKbps
     }
 
-    /// ~70% of the measured goodput, whole Mbps, clamped to the host's session bitrate ceiling
-    /// (2 Gbps — it clamps any session request above that, so recommending more is pointless).
-    /// nil when the measurement carried too little signal to recommend anything.
+    /// ~70% of the measured goodput, whole Mbps, at most 2 Gbps. nil when the measurement
+    /// carried too little signal to recommend anything.
     static func recommendedKbps(_ result: PunktfunkConnection.ProbeResult) -> Int? {
         guard result.throughputKbps >= 2_000 else { return nil }
         let raw = Int(result.throughputKbps) * 7 / 10
@@ -423,17 +441,21 @@ struct SpeedTestView: View {
         let probe = Task.detached(priority: .userInitiated) { () -> SpeedTestRun.Event in
             // Same identity and trust as a session, but a TOFU result is not persisted from here.
             let identity = (try? ClientIdentityStore.shared.load())?.identity
+            let pq = ClientIdentityStore.pqTrust(for: host)
             let conn: PunktfunkConnection
             do {
                 // A diagnostic session: probes only.
                 conn = try PunktfunkConnection(
                     host: address, port: port, width: w, height: h, refreshHz: fps,
-                    pinSHA256: pin, identity: identity,
+                    pinSHA256: pin, identity: identity, pq: pq,
                     deliveryFlags: PunktfunkConnection.deliveryProbeOnly)
             } catch {
                 return .unreachable(L10n.appleSpeedtestUnreachableBody(address: address))
             }
             defer { conn.close() }
+            // This connect may have moved the host's ML-DSA-87 pin: keep it.
+            let learned = conn.pqPin
+            await MainActor.run { HostStore.shared.keepPQPin(host.id, learned) }
 
             await MainActor.run { send(.connected) }
             // The check answers once, at its end. Its rounds' counters are read meanwhile, so

@@ -43,8 +43,8 @@ async fn the_cert_lane_reads_profiles_but_never_edits_them() {
     assert_eq!(send_cert(&app, create, fp).await, StatusCode::UNAUTHORIZED);
 }
 
-/// A plugin reads each profile's id, name and picture, and nothing of seats, devices or
-/// defaults the console's list carries.
+/// A plugin reads each profile's id, name and picture, and whose session it plays in, and
+/// nothing of seats, devices or defaults the console's list carries.
 #[tokio::test]
 async fn a_plugin_reads_who_is_on_the_box_and_nothing_more() {
     let app = test_app(state_with_profiles("plugin"), None);
@@ -59,7 +59,11 @@ async fn a_plugin_reads_who_is_on_the_box_and_nothing_more() {
         .keys()
         .map(|k| k.as_str())
         .collect();
-    assert_eq!(keys, ["display_name", "id"], "{list}");
+    assert_eq!(keys, ["display_name", "id", "owner", "shared"], "{list}");
+    assert_eq!(
+        (rows[0]["owner"].as_bool(), rows[0]["shared"].as_bool()),
+        (Some(true), Some(false))
+    );
 }
 
 /// `?profile=` points the save routes at that profile's seat: one with none here, the owner's
@@ -721,7 +725,7 @@ async fn the_console_locks_a_profile_for_the_devices_it_chooses() {
     let (status, body) = call(Method::PUT, "/lock/pin", serde_json::json!({"pin": "2468"})).await;
     assert_eq!((status, body), (StatusCode::OK, lock(true, true)));
     assert_eq!(profiles.opens(&owner, Some(&tv)), Opens::Pin);
-    let file = dir.join(pf_seats::locks::FILE);
+    let file = dir.join(pf_seats::profile_locks::FILE);
     let text = std::fs::read_to_string(&file).unwrap();
     // The PIN as a value of its own: the salt and hash are hex and may hold these digits.
     assert!(
@@ -790,7 +794,7 @@ async fn the_console_locks_a_profile_for_the_devices_it_chooses() {
 #[tokio::test]
 async fn an_unreadable_lock_file_refuses_every_change() {
     let dir = crate::test_support::scratch();
-    std::fs::write(dir.join(pf_seats::locks::FILE), "not a lock file").unwrap();
+    std::fs::write(dir.join(pf_seats::profile_locks::FILE), "not a lock file").unwrap();
     let state = test_state();
     let profiles = crate::profiles::Profiles::load_with(Some(dir.join("profiles.json")), None);
     profiles.ensure_owner("box").unwrap();
@@ -867,7 +871,9 @@ async fn the_picker_lists_what_the_device_may_open() {
     for (id, pin) in [(owner, true), (kid, false), (teen, true)] {
         let edited = profiles.locks().edit(id, |lock, now| {
             lock.locked = true;
-            lock.pin = pin.then(|| pf_seats::locks::PinHash::new("2468")).flatten();
+            lock.pin = pin
+                .then(|| pf_seats::profile_locks::PinHash::new("2468"))
+                .flatten();
             if id != teen {
                 assert!(lock.admit(&device, now, true));
             }
@@ -974,7 +980,7 @@ async fn a_device_with_a_key_gets_its_profile_s_challenge() {
     };
     let enrolled = profiles.locks().edit(FAMILY_OWNER, |lock, now| {
         lock.locked = true;
-        lock.pin = pf_seats::locks::PinHash::new("2468");
+        lock.pin = pf_seats::profile_locks::PinHash::new("2468");
         assert!(lock.enrol(&device, now - 700, (FAMILY_GUEST, key)));
         lock.list.left(&keyed, now - 700);
     });
@@ -1051,7 +1057,7 @@ async fn a_profile_sharing_the_owner_s_desktop_takes_no_lock() {
         assert_eq!(body["code"], "profile_lock_shared", "{method} {tail}");
         assert_eq!(body["params"]["owner"], "Enrico");
     }
-    assert!(profiles.locks().get(FAMILY_GUEST) == pf_seats::locks::Lock::default());
+    assert!(profiles.locks().get(FAMILY_GUEST) == pf_seats::profile_locks::Lock::default());
 }
 
 /// Enumerate marks the profile the asking device's old seat became, and only for that device.
@@ -1122,7 +1128,7 @@ mod person {
         let mut person = fake::person(PERSON_SEAT, 9780);
         person.runtime = pf_seats::RuntimeStatus::stopped();
         let mut windows = fake::person(WINDOWS_SEAT, 9781);
-        (windows.adopted_uid, windows.adopted_sid) = (None, Some("S-1-5-21-1-2-3-1001".into()));
+        windows.kind = pf_seats::model::RowKind::windows_person("S-1-5-21-1-2-3-1001".into());
         windows.runtime = pf_seats::RuntimeStatus::stopped();
         vec![person, windows]
     }
@@ -1167,6 +1173,9 @@ mod person {
     }
 
     /// [`send_cert`] with the answer's body.
+    /// A device's End game from the LAN: from this machine it would go to the owner's host.
+    const LAN_PEER: &str = "192.168.1.50:40000";
+
     async fn as_device(
         app: &Router,
         mut req: axum::http::Request<Body>,
@@ -1381,7 +1390,7 @@ mod person {
     /// No route of the door starts a person's own account or sends a device there: a wake from
     /// a device or the console and the console's start are refused, and a device's own play,
     /// with that profile its default, stays on the door. The supervisor and every seat host go
-    /// unasked, while a Windows seat on an existing account still wakes as before.
+    /// unasked, while a Windows seat on an existing account still wakes.
     #[tokio::test]
     async fn no_route_starts_or_reaches_a_person_s_own_account() {
         let fp = "ab".repeat(32);
@@ -1398,7 +1407,10 @@ mod person {
             assert_eq!(status, StatusCode::CONFLICT, "{what}");
             assert_eq!(body["error"], password, "{what}");
         }
-        let end_game = json_req(Method::POST, "/api/v1/game/end", serde_json::json!({}));
+        let mut end_game = json_req(Method::POST, "/api/v1/game/end", serde_json::json!({}));
+        end_game
+            .extensions_mut()
+            .insert(PeerAddr(LAN_PEER.parse().unwrap()));
         let (status, _) = as_device(&app, end_game, &fp).await;
         assert_ne!(status, StatusCode::BAD_GATEWAY, "answered on the door");
         let windows = format!("/api/v1/profiles/{WINDOWS}/wake");
@@ -1430,7 +1442,12 @@ mod person {
         let (listed, other) = ("ab".repeat(32), "cd".repeat(32));
         let sup = Arc::new(Fake::new(ledger(), |_| Err(refused("x", "y"))));
         let (app, profiles) = door_with("own-play-lock", sup.clone(), &[&listed, &other], WINDOWS);
-        let end_game = || json_req(Method::POST, "/api/v1/game/end", serde_json::json!({}));
+        let end_game = || {
+            let mut req = json_req(Method::POST, "/api/v1/game/end", serde_json::json!({}));
+            req.extensions_mut()
+                .insert(PeerAddr(LAN_PEER.parse().unwrap()));
+            req
+        };
         let (status, _) = as_device(&app, end_game(), &other).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "open: sent to its seat");
         let device = pf_seats::ipc::Device {
@@ -1562,7 +1579,7 @@ mod seat_profiles {
         let store = Arc::new(Profiles::load_with(Some(path), None));
         let mut owner = made("jane");
         owner.id = pf_seats::SeatId::parse("0e".repeat(16)).unwrap();
-        owner.owner = true;
+        owner.kind = pf_seats::model::RowKind::owner();
         let sup = Arc::new(Fake::new(vec![made("Kid"), owner], |c| match c {
             Command::Create(seat) => Ok(CommandResult::Created {
                 seat: made(&seat.name),
@@ -1621,4 +1638,32 @@ mod seat_profiles {
         assert!(store.get(KID).is_none());
         assert_eq!(*listed_at_stop.lock().unwrap(), [false, false]);
     }
+}
+
+/// A host with no seat supervisor lists no controllers, and says it can't give one away or name
+/// one. A key that isn't one is refused first.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_host_without_a_supervisor_gives_no_controller_away() {
+    let app = test_app(state_with_profiles("pads"), None);
+    let (status, body) = send(&app, get_req("/api/v1/profiles/pads")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!({ "supported": false, "pads": [] }));
+
+    let put = |key: &str, body: serde_json::Value| {
+        json_req(Method::PUT, &format!("/api/v1/profiles/pads/{key}"), body)
+    };
+    let back = serde_json::json!({ "profile": null });
+    let (status, answer) = send(&app, put("usb-28de-1304-s-A1", back.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["code"], "pads_unsupported");
+    let (status, _) = send(&app, put("a%20b", back)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let name = serde_json::json!({ "label": "Couch" });
+    let (status, answer) = send(&app, put("usb-28de-1304-s-A1/label", name.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["code"], "pads_unsupported");
+    let (status, _) = send(&app, put("a%20b/label", name)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

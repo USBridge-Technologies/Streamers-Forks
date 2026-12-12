@@ -6,16 +6,22 @@ use crate::quic::{ClipControl, ClipOffer, ProbeRequest, Welcome};
 /// One outbound enum so the worker's `select!` has a single writer — two `&mut ctrl_send`
 /// borrows across branches do not compile.
 pub(crate) enum CtrlRequest {
-    /// A mode and the view the picture is shown at, `None` for the mode itself.
-    Mode(Mode, Option<(u32, u32)>),
+    /// A mode, the view the picture is shown at (`None` for the mode itself), and what became
+    /// of the picture's size on the glass and of its monitor's.
+    Mode(
+        Mode,
+        Option<(u32, u32)>,
+        crate::quic::DisplaySize,
+        crate::quic::DisplaySize,
+    ),
     /// A codec ask: these `CODEC_*` bits can't be decoded here.
     Codec(u8),
     Probe(ProbeRequest),
     ProbeShaped(crate::quic::ProbeShaped),
     /// The pump's [`BitrateController`] sends this (kbps) when bitrate is Automatic.
     SetBitrate(u32),
-    /// Pump sends this after the first no-op clock flush; the control task also fires one every
-    /// [`CLOCK_RESYNC_INTERVAL`].
+    /// Pump sends this after the first no-op clock flush and when standing latency escalates to
+    /// a re-sync; the control task also fires one every [`CLOCK_RESYNC_INTERVAL`].
     ClockResync,
     /// Idempotent. File-permission flag is in the payload (`design/clipboard-and-file-transfer.md`).
     ClipControl(ClipControl),
@@ -41,6 +47,8 @@ pub(crate) struct Negotiated {
     pub(crate) welcome: Welcome,
     /// SHA-256 of the presented host cert; TOFU callers persist this.
     pub(crate) host_fingerprint: [u8; 32],
+    /// [`super::NativeClient::pq_pin`].
+    pub(crate) pq_pin: Option<super::PqPin>,
     /// Host clock minus client clock (ns). `0` = no skew handshake (old host or synced clocks).
     pub(crate) clock_offset_ns: i64,
     /// Connect-time min RTT (ns). `None` = host never answered, so mid-stream re-sync stays off.
@@ -54,6 +62,8 @@ pub(crate) struct Negotiated {
     pub(crate) role: Option<crate::quic::v2::hello::RoleEcho>,
     /// The host counts axis-unit scroll (`FEATURE_SCROLL_AXIS_UNITS`).
     pub(crate) scroll_axis_units: bool,
+    /// The native features in force (`ServerHello::features`).
+    pub(crate) features: crate::quic::v2::features::FeatureSet,
     /// The size the host encodes the Welcome's mode at; `None` encodes the mode.
     pub(crate) picture: Option<(u32, u32)>,
 }

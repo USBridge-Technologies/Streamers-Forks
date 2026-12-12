@@ -1,4 +1,5 @@
-// Siri / Shortcuts / Spotlight surface (design §M4, extended by client-deep-links.md §6).
+// Siri / Shortcuts / Spotlight surface (design/apple-live-activities-and-widgets.md §8, extended
+// by design/client-deep-links.md §6).
 // Deliberately thin: every action already has an internal entry point — the deep-link router
 // (connect / connect-and-launch / connect-with-a-preset, and the `browse` route into a host's
 // library), the in-process end-session hook, and the existing Wake-on-LAN path — so these
@@ -30,19 +31,19 @@ private func loadStoredHost(_ id: UUID) -> StoredHost? {
 struct ConnectToHostIntent: AppIntent {
     static let title: LocalizedStringResource = LocalizedStringResource("apple_intent_connect_title", defaultValue: "Connect to Host")
     static let description = IntentDescription(
-        LocalizedStringResource("apple_intent_connect_desc", defaultValue: "Start a Punktfunk streaming session with a host."))
+        LocalizedStringResource("apple_intent_connect_desc", defaultValue: "Start a Punktfunk stream from a host."))
     static let openAppWhenRun = true
 
     @Parameter(title: LocalizedStringResource("apple_intent_param_host", defaultValue: "Host")) var host: HostEntity
     @Parameter(
         title: LocalizedStringResource("apple_intent_param_game_id", defaultValue: "Game ID"),
-        description: LocalizedStringResource("apple_intent_param_game_id_desc", defaultValue: "Optional store id like steam:570"))
+        description: LocalizedStringResource("apple_intent_param_game_id_desc", defaultValue: "Optional store ID, like steam:570"))
     var launchID: String?
     @Parameter(
         title: LocalizedStringResource("apple_intent_param_preset", defaultValue: "Preset"),
         description: LocalizedStringResource(
             "apple_intent_param_preset_desc",
-            defaultValue: "Which settings preset to use — leave empty for the host's default"))
+            defaultValue: "The settings preset to use. Leave empty for the host's default."))
     var profile: ProfileEntity?
 
     func perform() async throws -> some IntentResult {
@@ -79,7 +80,7 @@ struct OpenLibraryIntent: AppIntent {
 struct WakeHostIntent: AppIntent {
     static let title: LocalizedStringResource = LocalizedStringResource("apple_intent_wake_title", defaultValue: "Wake Host")
     static let description = IntentDescription(
-        LocalizedStringResource("apple_intent_wake_desc", defaultValue: "Send a Wake-on-LAN magic packet to a host."))
+        LocalizedStringResource("apple_intent_wake_desc", defaultValue: "Wake a sleeping host."))
 
     @Parameter(title: LocalizedStringResource("apple_intent_param_host", defaultValue: "Host")) var host: HostEntity
 
@@ -108,7 +109,8 @@ enum IntentError: Error, CustomLocalizedStringResourceConvertible {
 #if os(iOS)
 /// Zero-setup Siri / Spotlight phrases. Parameterized phrases resolve a `HostEntity` by name; stays
 /// well under the 10-shortcut cap. Phrases stay host-parameterized — App Shortcut phrases can't
-/// embed a second arbitrary `AppEntity`, so the preset is picked in the Shortcuts editor.
+/// embed a second arbitrary `AppEntity`, so the preset is picked in the Shortcuts editor. Both
+/// limits checked on Xcode 27.1.
 ///
 /// A phrase must be a string literal. `AppShortcuts.xcstrings`, which `pf-l10n` writes from the
 /// `apple_shortcut_*_phrase` messages, is keyed by these exact English phrases.
@@ -120,7 +122,7 @@ struct PunktfunkShortcuts: AppShortcutsProvider {
                 "Connect to \(\.$host) in \(.applicationName)",
                 "Stream \(\.$host) with \(.applicationName)",
             ],
-            shortTitle: LocalizedStringResource("apple_shortcut_connect_short", defaultValue: "Connect"), systemImageName: "play.tv.fill")
+            shortTitle: LocalizedStringResource("common_connect", defaultValue: "Connect"), systemImageName: "play.tv.fill")
         AppShortcut(
             intent: OpenLibraryIntent(),
             phrases: [

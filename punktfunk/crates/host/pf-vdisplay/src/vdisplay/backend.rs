@@ -10,14 +10,29 @@
 
 use super::*;
 
+/// Who places a display's outputs on its desktop: a column of the compositor's row
+/// ([`Compositor::placing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placing {
+    /// The compositor, or nobody: one output, or a compositor that arranges its own.
+    #[default]
+    Compositor,
+    /// The registry. A new output comes up wherever the compositor puts it.
+    Registry,
+    /// The registry. The compositor brings a new output back where it last had it among the
+    /// same set of outputs (KWin).
+    RegistryRestored,
+}
+
 /// Who owns the session an output lives in, and so who may pool or tear it down. The registry
 /// keep-alives [`Self::Owned`] and [`Self::Spawned`]; [`Self::External`] and
 /// [`Self::SessionManaged`] pass through because their lifecycle lives elsewhere (gamescope
 /// attach / session-plus). See `design/gamemode-and-dedicated-sessions.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayOwnership {
-    /// An output on the desktop's compositor (KWin, Mutter, wlroots, Hyprland, Windows). Displays
-    /// of one backend share a group and its restore, and die with the desktop's session epoch.
+    /// An output on the desktop's compositor (KWin, Mutter, wlroots, Hyprland, niri, Umbriel,
+    /// Windows). Displays of one backend share a group and its restore, and die with the
+    /// desktop's session epoch.
     /// Default: a silent backend is owned.
     #[default]
     Owned,
@@ -95,12 +110,20 @@ pub struct VirtualOutput {
     /// `(width, height, refresh_hz)` for PipeWire format negotiation. KWin/gamescope already
     /// created at this size; Mutter sizes the virtual monitor FROM the negotiation.
     pub preferred_mode: Option<(u32, u32, u32)>,
+    /// The rate the display runs, in millihertz, where the backend knows it: read back off the
+    /// compositor, or a mirrored head's own. `None` leaves `preferred_mode`'s whole hertz and
+    /// the mode the display was asked for.
+    pub refresh_mhz: Option<u32>,
     /// DXGI adapter LUID + GDI output name; host `capture::capture_virtual_output` duplicates this.
     #[cfg(target_os = "windows")]
     pub win_capture: Option<pf_frame::dxgi::WinCaptureTarget>,
+    /// The `CGDirectDisplayID` host `capture::capture_virtual_output` opens on macOS.
+    #[cfg(target_os = "macos")]
+    pub cg_display: Option<u32>,
     /// Holds the compositor resource (and its connection/thread) until drop.
     pub keepalive: Box<dyn Send>,
-    /// Registry pools only [`DisplayOwnership::Owned`]; the rest pass through to the capturer.
+    /// Registry pools only [`DisplayOwnership::pooled`] outputs (`Owned`, `Spawned`); the rest
+    /// pass through to the capturer.
     pub ownership: DisplayOwnership,
     /// Generation when [`registry::acquire`](crate::registry::acquire) reused a kept display, so a
     /// first-frame failure can [`registry::mark_failed`](crate::registry::mark_failed) instead of
@@ -139,11 +162,27 @@ pub struct VirtualOutput {
     /// dies with it, so a kept one is reused only while it lives. `None` for every other backend.
     #[cfg(target_os = "linux")]
     pub pid: Option<u32>,
+    /// The cast the capture starts when it cannot read `output_name` directly. `None`
+    /// wherever the node is already live, or there is none to start.
+    #[cfg(target_os = "linux")]
+    pub deferred_cast: Option<DeferredCast>,
 }
 
 /// PipeWire node, optional remote fd, and the RAII that closes ScreenCast.
 #[cfg(target_os = "linux")]
 pub type SessionCastParts = (u32, Option<OwnedFd>, Box<dyn Send>);
+
+/// A ScreenCast that starts only when the capture asks for it. Hyprland's and sway's portals
+/// are steered through a key in the user's own config, which only this start writes.
+#[cfg(target_os = "linux")]
+pub type DeferredCast = Box<dyn FnOnce() -> Result<SessionCastParts> + Send>;
+
+/// The cast a session gets on an output: running now, or started on the capture's request.
+#[cfg(target_os = "linux")]
+pub enum SessionCast {
+    Live(SessionCastParts),
+    Deferred(DeferredCast),
+}
 
 /// Compositor name a `mode_conflict: join` session casts
 /// ([`VirtualDisplay::join_cast`]). Set once, possibly after `create` returns: Mutter
@@ -162,8 +201,11 @@ impl VirtualOutput {
             #[cfg(target_os = "linux")]
             remote_fd: None,
             preferred_mode,
+            refresh_mhz: None,
             #[cfg(target_os = "windows")]
             win_capture: None,
+            #[cfg(target_os = "macos")]
+            cg_display: None,
             keepalive,
             ownership: DisplayOwnership::Owned,
             #[cfg(target_os = "linux")]
@@ -179,6 +221,8 @@ impl VirtualOutput {
             seat: None,
             #[cfg(target_os = "linux")]
             pid: None,
+            #[cfg(target_os = "linux")]
+            deferred_cast: None,
         }
     }
 }
@@ -198,8 +242,16 @@ pub struct SessionParams {
     pub topology: Option<crate::policy::Topology>,
     /// [`VirtualDisplay::set_client_identity`]: per-device topology, KWin slot, Mutter scale.
     pub client_fp: Option<[u8; 32]>,
+    /// The device whose further screen this is, and the client's index for the screen, when
+    /// `client_fp` is a screen's derived identity. `None` for a device's first screen.
+    pub screen_of: Option<([u8; 32], u8)>,
     /// [`VirtualDisplay::set_client_hdr`].
     pub client_hdr: Option<pf_frame::HdrMeta>,
+    /// The size the picture has on the client's glass, in millimetres. The acquire hands it on
+    /// in the [`Screen`](crate::Screen) it builds ([`Self::glass`]).
+    pub display_mm: Option<(u16, u16)>,
+    /// The size of the whole monitor the picture is on, in millimetres ([`Self::glass`]).
+    pub monitor_mm: Option<(u16, u16)>,
     /// [`VirtualDisplay::set_hdr`]: the session's HDR verdict, not its depth.
     pub hdr: bool,
     /// [`VirtualDisplay::set_hw_cursor`].
@@ -217,8 +269,21 @@ pub struct SessionParams {
 }
 
 impl SessionParams {
-    /// Hand every field to `vd`'s setter. Call it before `vd`'s next `create`.
+    /// Hand every field but the glass to `vd`'s setter, and record whose further screen this is.
+    /// Call it before `vd`'s next acquire, which takes the glass. A join asked of a display that
+    /// can't be shared still goes to the setter: the session gets a display of its own, and the
+    /// log says so once.
     pub fn apply(&self, vd: &mut dyn VirtualDisplay) {
+        if let (Some(screen), Some((device, index))) = (self.client_fp, self.screen_of) {
+            crate::identity::remember_screen_of(screen, device, index);
+        }
+        if self.join_live && !vd.kind().shares() && first_time("join", vd.kind()) {
+            tracing::warn!(
+                backend = vd.name(),
+                cause = "the compositor can't share a live display",
+                "live display not joined"
+            );
+        }
         vd.set_client_identity(self.client_fp);
         vd.set_topology(self.topology);
         vd.set_join_live(self.join_live);
@@ -230,30 +295,64 @@ impl SessionParams {
         vd.set_gamescope_route(self.route.clone());
         vd.set_session_isolation(self.isolation.clone());
     }
+
+    /// The glass the client shows this session's picture on.
+    pub fn glass(&self) -> crate::Glass {
+        crate::Glass {
+            picture: self.display_mm,
+            monitor: self.monitor_mm,
+        }
+    }
+}
+
+/// Whether `line` is new for `kind` in this process. A "can't" is said once per backend: a
+/// rebuild hands the same params to `apply` again.
+pub(crate) fn first_time(line: &'static str, kind: DisplayKind) -> bool {
+    static SAID: std::sync::Mutex<Vec<(&'static str, DisplayKind)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let new = !said.contains(&(line, kind));
+    if new {
+        said.push((line, kind));
+    }
+    new
+}
+
+/// The interface a desk reports local input through, for [`VirtualDisplay::idle_watch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleWatch {
+    /// `ext-idle-notify-v1` on the compositor's Wayland socket.
+    Wayland,
+    /// `org.gnome.Mutter.IdleMonitor` on the session bus.
+    Mutter,
+    /// A test's own watch.
+    #[cfg(test)]
+    Test,
 }
 
 /// Per-compositor virtual-output backend. [`create`](Self::create) is RAII (drop the keepalive).
 /// Setters are instance-local, not process env, so concurrent sessions cannot stomp.
 pub trait VirtualDisplay: Send {
-    /// Backend pin name (`"kwin"`, `"wlroots"`, `"mutter"`).
-    fn name(&self) -> &'static str;
-    /// Compositor id of the PipeWire producer; the capture's per-producer contracts key on it.
-    /// Equal to [`name`](Self::name) except where a backend streams another compositor's head.
-    fn producer(&self) -> &'static str {
-        self.name()
+    /// What this display is: its compositor's own virtual display, or a mirror of one of its
+    /// heads. The capture's per-producer contracts key on the kind's compositor.
+    fn kind(&self) -> DisplayKind;
+    /// The name it goes by ([`DisplayKind::name`]): a registry key, a journal and a log field.
+    fn name(&self) -> &'static str {
+        self.kind().name()
     }
-    /// Create a virtual output of the given mode. Teardown is RAII: drop the returned
+    /// Create a virtual output for `screen`, at its mode. Teardown is RAII: drop the returned
     /// [`VirtualOutput`]'s `keepalive`.
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput>;
-    /// Let the registry take a successful create's session-scoped ScreenCast.
-    /// Hyprland then returns the named head without its portal fd; direct
-    /// callers retain both the fd and cast in their [`VirtualOutput`].
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput>;
+    /// Let the registry take a successful create's session-scoped cast. niri then returns
+    /// the named output without its cast; direct callers keep the cast on their
+    /// [`VirtualOutput`].
     #[cfg(target_os = "linux")]
     fn set_session_cast_handoff(&mut self, _enabled: bool) {}
-    /// Session-scoped ScreenCast for a named output the registry is lingering.
-    /// Hyprland and sway recast by name; default `None` (the pooled node is already live).
+    /// Session-scoped cast for a named output the registry is lingering. niri casts by
+    /// name; Hyprland and sway defer theirs to the capture. Default `None` (the pooled node
+    /// is already live).
     #[cfg(target_os = "linux")]
-    fn session_cast_for(&mut self, _name: &str) -> Result<Option<SessionCastParts>> {
+    fn session_cast_for(&mut self, _name: &str) -> Result<Option<SessionCast>> {
         let _ = _name;
         Ok(None)
     }
@@ -261,7 +360,7 @@ pub trait VirtualDisplay: Send {
     /// shares it (`mode_conflict: join`). It runs beside the owner's, so neither ends the other.
     /// Default `None`: this backend cannot share, and the registry creates instead.
     #[cfg(target_os = "linux")]
-    fn join_cast(&mut self, _name: &str, _node_id: u32) -> Result<Option<SessionCastParts>> {
+    fn join_cast(&mut self, _name: &str, _node_id: u32) -> Result<Option<SessionCast>> {
         let _ = (_name, _node_id);
         Ok(None)
     }
@@ -316,7 +415,8 @@ pub trait VirtualDisplay: Send {
     fn set_quit_flag(&mut self, _quit: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     /// Client panel HDR volume (`Hello::display_hdr`) for the virtual output's EDID (CTA-861.3).
     /// Host apps then tone-map to the panel the stream lands on. `None` = unknown/SDR → default
-    /// EDID. Default no-op: only Windows pf-vdisplay mints per-monitor EDIDs.
+    /// EDID. Default no-op: Windows pf-vdisplay mints per-monitor EDIDs from it and Hyprland
+    /// writes it into its HDR monitor rule.
     fn set_client_hdr(&mut self, _hdr: Option<pf_frame::HdrMeta>) {}
     /// Stream negotiated HDR (10-bit BT.2020/PQ, `bit_depth >= 10` in Welcome). Distinct from
     /// [`set_client_hdr`](Self::set_client_hdr) (panel volume for EDID). Default no-op; gamescope
@@ -337,18 +437,18 @@ pub trait VirtualDisplay: Send {
     fn hw_cursor(&self) -> bool {
         false
     }
-    /// Portal-negotiated ScreenCast cursor mode of the last [`create`](Self::create) — the answer
-    /// to [`set_hw_cursor`](Self::set_hw_cursor), which is only a request.
+    /// ScreenCast cursor mode this backend's capture gets — the answer to
+    /// [`set_hw_cursor`](Self::set_hw_cursor), which is only a request.
     ///
     /// wlr (xdph, xdpw) advertises `Hidden|Embedded`, so a metadata request is served `Embedded`:
     /// the pointer is painted into frames and `SPA_META_Cursor` never arrives. Reading "no overlay"
     /// as "pointer is off the recorded view" is noise there (true on Mutter). See
     /// [`PortalCursorMode::delivers_metadata`](crate::PortalCursorMode::delivers_metadata).
     ///
-    /// `None` (default, every non-portal backend, and before first `create`) means nothing was
-    /// negotiated through xdg ScreenCast: KWin/Mutter/gamescope/Windows use their own protocols.
-    /// wlr, Hyprland and [`mirror`](crate::open_mirror) report this. A pooled reuse or a join
-    /// casts again on this instance, which sets it again, so the answer is never stale.
+    /// `None` (default) means nothing goes through xdg ScreenCast: KWin/Mutter/gamescope/Windows
+    /// use their own protocols. sway, Hyprland, niri, Umbriel and mango report `Embedded` from
+    /// the start: direct capture paints the pointer, and no cast they fall back to carries
+    /// metadata. [`mirror`](crate::open_mirror) reports its stream's once `create` ran.
     fn last_portal_cursor_mode(&self) -> Option<crate::PortalCursorMode> {
         None
     }
@@ -360,11 +460,30 @@ pub trait VirtualDisplay: Send {
     fn last_identity_slot(&self) -> Option<u32> {
         None
     }
-    /// Place the last [`create`](Self::create) at `(x, y)` in desktop space. Registry owns the
-    /// group and calls this after `create` (auto-row or console arrangement). Never called for
-    /// origin `(0, 0)`. Default no-op (only KWin positions). Best-effort: failure keeps compositor
-    /// default. See `design/display-management.md`.
-    fn apply_position(&mut self, _x: i32, _y: i32) {}
+    /// The identity [`set_client_identity`](Self::set_client_identity) last set. The registry
+    /// keeps it on each display it hands out, to tell which client screen the display shows
+    /// under any identity policy. Default `None`: the arrangement pass places none of its own.
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Who places this display's outputs on its desktop: its kind's row. A test double answers
+    /// by its script.
+    fn placing(&self) -> Placing {
+        self.kind().placing()
+    }
+    /// Move each named head to its `(x, y)` in desktop units, in this order. The registry calls
+    /// it unless [`placing`](Self::placing) is [`Placing::Compositor`]. A name may be a monitor
+    /// of the player's, held where it is; a backend that cannot move one leaves it. Default:
+    /// refuses, naming the backend, so a pass no backend ran is not taken for one that did.
+    fn place_heads(&mut self, _moves: &[(String, i32, i32)]) -> Result<()> {
+        anyhow::bail!("{} places no heads", self.name())
+    }
+    /// Where each named head sits once a pass is done, moved or not, for a backend that
+    /// re-issues its heads' places later. Default: nothing to keep.
+    fn note_places(&mut self, _places: &[(String, i32, i32)]) {}
+    /// No session streams this backend's desktop group any more: its displays linger, are
+    /// pinned, or are gone. Default: nothing to end.
+    fn group_idle(&mut self) {}
     /// Topology restore this [`create`](Self::create) prepared, for the one backend that does not
     /// journal it (gamescope's darken hold). Registry lifts it into the group so it runs once,
     /// when the last display in the group tears down. Called after `create`; the backend must not
@@ -384,10 +503,36 @@ pub trait VirtualDisplay: Send {
     fn undo(&mut self, undo: &crate::topology_journal::Undo) -> Result<()> {
         anyhow::bail!("no undo in {} for {undo:?}", self.name())
     }
+    /// Power off the heads `names`, which were asleep before the stream and are enabled again.
+    /// Only a backend that records a head as asleep is asked. Default: nothing to do.
+    fn sleep_heads(&mut self, _names: &[String]) -> Result<()> {
+        Ok(())
+    }
+    /// Power on the heads `names` that [`sleep_heads`](Self::sleep_heads) powered off. Asked
+    /// only of a backend that names an [`idle_watch`](Self::idle_watch).
+    fn wake_heads(&mut self, _names: &[String]) -> Result<()> {
+        Ok(())
+    }
+    /// How the host learns of local input on a desk whose compositor leaves a head dark that
+    /// a client powered off: the host then wakes the head itself. `None`: the compositor wakes
+    /// it. Read when the heads go back to sleep, so it follows the compositor's live options.
+    fn idle_watch(&self) -> Option<IdleWatch> {
+        None
+    }
     /// Every head the compositor lists, disabled ones included: what the journal reads back
     /// after an undo. Default: this backend lists none.
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         anyhow::bail!("{} lists no heads", self.name())
+    }
+    /// Switch head `name` off, confirmed by read-back: a config reload lit a monitor that
+    /// `topology: exclusive` switched off. Default: this backend switches none off.
+    fn disable_head(&mut self, name: &str) -> Result<()> {
+        anyhow::bail!("{} switches no head off ({name})", self.name())
+    }
+    /// Set each named head's scale: a config reload put the default back. Default: refuses,
+    /// naming the backend.
+    fn scale_heads(&mut self, _scales: &[(String, f64)]) -> Result<()> {
+        anyhow::bail!("{} scales no heads", self.name())
     }
     /// Whether this [`create`](Self::create) is the first display in its group. Mutter exclusive
     /// `ApplyMonitorsConfig` applies only on first; a later sibling extends, because a fresh
@@ -416,17 +561,20 @@ pub trait VirtualDisplay: Send {
     fn sole_instance(&self) -> bool {
         false
     }
-    /// Is this kept `node_id` still live? Registry checks before reuse; `false` tears it down and
-    /// creates fresh. Default `true` — [`mark_failed`](crate::registry::mark_failed) is the backstop
-    /// if it dies between this check and first frame. Only gamescope overrides (nested session dies
-    /// with the game); KWin/Mutter nodes die with the compositor, already reaped by session-epoch.
-    fn kept_display_alive(&mut self, _node_id: u32) -> bool {
+    /// Is this kept display, `node_id` on the head `output_name`, still live? Registry checks
+    /// before reuse; `false` tears it down and creates fresh. Default `true` —
+    /// [`mark_failed`](crate::registry::mark_failed) is the backstop if it dies between this
+    /// check and first frame. gamescope checks its node (a nested session dies with the game);
+    /// Hyprland and sway check the compositor still lists the head. KWin/Mutter nodes die with
+    /// the compositor, already reaped by session-epoch.
+    fn kept_display_alive(&mut self, _node_id: u32, _output_name: Option<&str>) -> bool {
         true
     }
     /// May the registry hand this acquire a kept display that already matched every generic
     /// reuse key (backend, isolation, shape, epoch, and the mode unless
     /// [`can_resize_kept`](Self::can_resize_kept))? `identity_slot` and `output_name` are the
-    /// kept display's. Default `true`; Hyprland adds its own rule.
+    /// kept display's. Default `true`; KWin, Mutter, wlroots, Hyprland, niri and Umbriel answer
+    /// through `identity::may_reuse`, the last three also refusing a head with no name.
     fn accepts_kept(&self, _identity_slot: Option<u32>, _output_name: Option<&str>) -> bool {
         true
     }
@@ -436,11 +584,15 @@ pub trait VirtualDisplay: Send {
     fn can_resize_kept(&self) -> bool {
         false
     }
-    /// Move the kept display on `seat` to `mode`, blocking until the compositor reports it.
-    /// `false` (the default, and any refusal or timeout) leaves the caller its retire-and-spawn.
-    fn resize_kept(&mut self, _seat: Option<&str>, _mode: Mode) -> bool {
+    /// Move the kept display on `seat` to `screen`'s mode, blocking until the compositor
+    /// reports it. `false` (the default, and any refusal or timeout) leaves the caller its
+    /// retire-and-spawn.
+    fn resize_kept(&mut self, _seat: Option<&str>, _screen: &crate::Screen) -> bool {
         false
     }
+    /// The kept display on `seat` goes to this session as `screen`, at the mode it already
+    /// has. Default no-op; gamescope tells it the size of `screen`'s picture on the glass.
+    fn rejoin_kept(&mut self, _seat: Option<&str>, _screen: &crate::Screen) {}
 }
 
 /// Whether the session's `topology`, else `client_fp`'s ([`crate::create_topology`]), darkens
@@ -463,5 +615,99 @@ pub(crate) fn exclusive_wanted(
             false
         }
         Topology::Exclusive => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{in_child, logged, Call, FakeDisplay};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    fn joining() -> SessionParams {
+        SessionParams {
+            screen: None,
+            topology: None,
+            client_fp: None,
+            screen_of: None,
+            client_hdr: None,
+            display_mm: None,
+            monitor_mm: None,
+            hdr: false,
+            hw_cursor: false,
+            join_live: true,
+            quit: Arc::new(AtomicBool::new(false)),
+            launch: None,
+            route: None,
+            isolation: None,
+        }
+    }
+
+    /// A join asked of a compositor that can't share is said once per backend. The setter is
+    /// still handed it, so the session's outcome is what it was: a display of its own.
+    #[test]
+    fn a_join_a_compositor_cannot_share_is_said_once() {
+        in_child(
+            module_path!(),
+            "a_join_a_compositor_cannot_share_is_said_once",
+            &[],
+            || {
+                let params = joining();
+                let mango = FakeDisplay::new("mango");
+                let ((), said) = logged(|| {
+                    params.apply(&mut *mango.boxed());
+                    params.apply(&mut *mango.boxed());
+                });
+                assert_eq!(said.matches("live display not joined").count(), 1, "{said}");
+                assert!(said.contains("WARN"), "{said}");
+                assert!(said.contains(r#"backend="mango""#), "{said}");
+                assert!(said.contains("can't share a live display"), "{said}");
+                assert_eq!(
+                    mango
+                        .take_calls()
+                        .iter()
+                        .filter(|c| **c == Call::SetJoinLive(true))
+                        .count(),
+                    2,
+                    "the setter is handed the join each time"
+                );
+                assert!(!mango.boxed().join_live(), "it opens a display of its own");
+
+                let ((), said) = logged(|| params.apply(&mut *FakeDisplay::new("umbriel").boxed()));
+                assert_eq!(said.matches("live display not joined").count(), 1, "{said}");
+                assert!(said.contains(r#"backend="umbriel""#), "{said}");
+
+                let ((), said) = logged(|| params.apply(&mut *FakeDisplay::new("kwin").boxed()));
+                assert!(
+                    said.is_empty(),
+                    "a compositor that shares says nothing: {said}"
+                );
+                let alone = SessionParams {
+                    join_live: false,
+                    ..joining()
+                };
+                let ((), said) = logged(|| alone.apply(&mut *FakeDisplay::new("niri").boxed()));
+                assert!(said.is_empty(), "no join asked, nothing said: {said}");
+            },
+        );
+    }
+
+    /// A backend that leaves head placing and scaling to the trait refuses both by its name,
+    /// so the registry logs a pass that reaches it as not run.
+    #[test]
+    fn a_backend_that_places_no_heads_refuses_by_name() {
+        struct Bare;
+        impl VirtualDisplay for Bare {
+            fn kind(&self) -> DisplayKind {
+                DisplayKind::Own(crate::Compositor::Mango)
+            }
+            fn create(&mut self, _screen: &crate::Screen) -> Result<VirtualOutput> {
+                anyhow::bail!("not made")
+            }
+        }
+        let placed = Bare.place_heads(&[("PF-1".into(), 0, 0)]);
+        assert_eq!(placed.unwrap_err().to_string(), "mango places no heads");
+        let scaled = Bare.scale_heads(&[("PF-1".into(), 1.5)]);
+        assert_eq!(scaled.unwrap_err().to_string(), "mango scales no heads");
     }
 }

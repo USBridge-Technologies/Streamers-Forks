@@ -1,13 +1,13 @@
 //! Auth gate for `/api/v1`: a paired device (from anywhere) or a bearer token (loopback peers
 //! only).
 //!
-//! Three lanes:
+//! Four lanes:
 //! - **paired device** — [`cert_may_access`] (status reads, a few writes about its own play, and
 //!   a locked profile's own view as its person, `mgmt::person`). Proven either by a client
 //!   certificate over mTLS, or — for a browser, which has none — by a device token from
 //!   [`super::device_auth`]. Same authority either way, because it is the same pairing.
-//! - **plugin token** (bearer, loopback) — [`plugin_may_access`]: admin minus hooks, pairing
-//!   admin, host logs, store, and update.
+//! - **plugin token** (bearer, loopback) — [`plugin_may_access`]: an allowlist that never holds
+//!   hooks, pairing admin, host logs, store, or update.
 //! - **admin token** (bearer, loopback) — everything.
 //! - **person** — a session its seat host opened from a ticket only the account could sign
 //!   (`mgmt::person_session`): profile scope on that seat host, and that profile's own view on
@@ -16,8 +16,8 @@
 //! The tray's `tray-token` (bearer, loopback) is not a lane: it opens `/local/summary` alone.
 
 use super::shared::*;
-use crate::https::PeerCertFingerprint;
 use crate::https::{PeerAddr, PipePlugin};
+use crate::https::{PeerCertFingerprint, PeerCertKey};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::header;
 use axum::http::request::Parts;
@@ -27,13 +27,6 @@ use punktfunk_core::mgmt_routes::path_matches;
 use sha2::{Digest, Sha256};
 use std::marker::PhantomData;
 
-/// Which credential authorized this request. [`require_auth`] stamps it on every forwarded
-/// request; handlers extract `Extension<AuthLane>`. A missing extension is a 500, not a
-/// default — a router that forgot the middleware must fail closed.
-///
-/// [`plugin_may_access`] answers route reachability; this answers field authority. Some
-/// payloads carry operator-privileged fields (`prep`, `launch.kind == "command"`) on routes
-/// a plugin may otherwise call. See [`crate::library::reject_privileged_fields`].
 /// The paired device behind this request, stamped by [`require_auth`] on the `Cert` lane.
 ///
 /// One extension for both proofs, because everything downstream — grant masks, expiry, the
@@ -43,12 +36,18 @@ use std::marker::PhantomData;
 #[derive(Clone, Debug)]
 pub(crate) struct PairedDevice(pub String);
 
+/// Whether the paired device's call came from this machine: its transport's peer is loopback,
+/// and no page server relayed it. Stamped beside [`PairedDevice`]. For a device the door
+/// vouches for, it is the door's word on the call the door received ([`LOOPBACK_HEADER`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Loopback(pub bool);
+
 /// Which plugin a request came from, when it presented that plugin's own token rather than the
 /// runner's shared one. Stamped like [`PairedDevice`], for the same reason: the routes that care
 /// ask "whose is this", not "how did it prove it".
 ///
 /// Absent on the shared runner token — a loose script has no plugin identity — and the id-scoped
-/// routes then fall back to the older, unowned behaviour.
+/// routes then let it write any id ([`OwnedId`]).
 #[derive(Clone, Debug)]
 pub(crate) struct PluginIdentity(pub String);
 
@@ -116,6 +115,13 @@ impl<S: Send + Sync, R: IdRule> FromRequestParts<S> for OwnedId<R> {
     }
 }
 
+/// Which credential authorized this request. [`require_auth`] stamps it on every forwarded
+/// request; handlers extract `Extension<AuthLane>`. A missing extension is a 500, not a
+/// default — a router that forgot the middleware must fail closed.
+///
+/// [`plugin_may_access`] answers route reachability; this answers field authority. Some
+/// payloads carry operator-privileged fields (`prep`, `launch.kind == "command"`) on routes
+/// a plugin may otherwise call. See [`crate::library::privileged_field`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AuthLane {
     /// Operator admin bearer (loopback): everything, including privileged fields.
@@ -145,9 +151,9 @@ impl AuthLane {
 
     /// Operator's own lane (the console), as opposed to a paired client or a plugin.
     ///
-    /// Same arm as [`Self::may_set_privileged_fields`] today, deliberately a separate
-    /// question: command execution vs. "is this the person curating the library". A
-    /// read-only operator-only view (hidden titles) is not a privilege escalation;
+    /// Narrower than [`Self::may_set_privileged_fields`], which also admits a seat host's own
+    /// person, and a separate question: command execution vs. "is this the person curating the
+    /// library". A read-only operator-only view (hidden titles) is not a privilege escalation;
     /// collapsing the two would leave whichever changes first answering for the other.
     pub(crate) fn is_operator(self) -> bool {
         matches!(self, AuthLane::Admin)
@@ -159,7 +165,8 @@ impl AuthLane {
 /// lanes below. Cert: [`device_may`]. Bearer: full admin, confined to loopback because
 /// the listener binds all interfaces by default. Loopback is the [`PeerAddr`] the transport
 /// stamped; a request that carries none is a 500 on every route. A request a page server
-/// relayed is never loopback, whatever its peer.
+/// relayed is never loopback, whatever its peer. The device lane carries that fact to its
+/// handler as [`Loopback`]; the door's vouched lane carries the door's word for it instead.
 pub(crate) async fn require_auth(
     State(st): State<Arc<MgmtState>>,
     mut req: Request,
@@ -171,9 +178,11 @@ pub(crate) async fn require_auth(
         next.run(req).await
     }
 
-    /// The `Cert` lane, plus which device it is. Handlers re-read the pairing store from this.
-    async fn forward_device(mut req: Request, next: Next, fp: String) -> Response {
+    /// The `Cert` lane, plus which device it is and whether it called from this machine.
+    /// Handlers re-read the pairing store from this.
+    async fn forward_device(mut req: Request, next: Next, fp: String, loopback: bool) -> Response {
         req.extensions_mut().insert(PairedDevice(fp));
+        req.extensions_mut().insert(Loopback(loopback));
         forward(req, next, AuthLane::Cert).await
     }
 
@@ -232,9 +241,10 @@ pub(crate) async fn require_auth(
     ) {
         return forward(req, next, AuthLane::Public).await;
     }
-    // A person opening or ending their session on their own seat host: the ticket or the
-    // session token in the request is the proof, from loopback as every bearer.
-    if req.uri().path() == "/api/v1/auth/person/session" {
+    // A person ending their session on their own seat host: the session token is the proof,
+    // from loopback as every bearer. Opening one takes the admin bearer below, so only the box
+    // that holds this host's token redeems a ticket here.
+    if req.uri().path() == "/api/v1/auth/person/session" && req.method() == Method::DELETE {
         if !from_loopback {
             return api_error(
                 StatusCode::UNAUTHORIZED,
@@ -257,18 +267,25 @@ pub(crate) async fn require_auth(
     }
     // Fingerprint is attached by `serve_https` from the verified peer cert. Paired-to-stream
     // is not paired-to-administer: only [`cert_may_access`]; everything else needs the bearer.
-    if let Some(PeerCertFingerprint(Some(fp))) = req.extensions().get::<PeerCertFingerprint>() {
+    // The device is the record the certificate names or pins, keyed by the record's name.
+    let presented = req.extensions().get::<PeerCertFingerprint>();
+    let presented = presented.and_then(|p| p.0.as_deref());
+    // A certificate this host refuses, paired or not, is an app too old for it. Only the HTTPS
+    // listener names the key; the QUIC lane refused its certificate at the handshake.
+    let key = req.extensions().get::<PeerCertKey>();
+    let refused = |n: &crate::native_pairing::NativePairing| {
+        presented.is_some() && key.is_some_and(|k| n.refuses_cert(k.0))
+    };
+    if st.native.as_ref().is_some_and(|n| refused(n)) {
+        return api_error_coded(StatusCode::FORBIDDEN, "client_update_required");
+    }
+    let device = st.native.as_ref().zip(presented);
+    if let Some((n, fp)) = device.and_then(|(n, fp)| Some((n, n.device_hex(fp, None)?))) {
         // `effective`, not `is_paired`. The expiry-blind verb answers "is this device listed"
         // (the roster). Authorizing on the listing would leave a lapsed guest on this lane
         // for as long as the record sits in the store.
-        if device_may(&req)
-            && st
-                .native
-                .as_ref()
-                .is_some_and(|n| n.effective(fp, crate::clock::unix_secs()).is_some())
-        {
-            let fp = fp.clone();
-            return forward_device(req, next, fp).await;
+        if device_may(&req) && n.effective(&fp, crate::clock::unix_secs()).is_some() {
+            return forward_device(req, next, fp, from_loopback).await;
         }
     }
     // A browser's device token. The same lane and the same route set as the certificate above:
@@ -283,7 +300,7 @@ pub(crate) async fn require_auth(
                     .as_ref()
                     .is_some_and(|n| n.effective(&fp, crate::clock::unix_secs()).is_some())
             {
-                return forward_device(req, next, fp).await;
+                return forward_device(req, next, fp, from_loopback).await;
             }
         }
     }
@@ -317,8 +334,9 @@ pub(crate) async fn require_auth(
     match presented {
         Some(token) if token_eq(token, expected) => match vouched(&req) {
             // The door, holding this host's token, calls for a device it placed here: the
-            // device's own lane, under the device's own pairing as this host holds it. A person
-            // the door vouches for needs none: a locked owner's copy lists the owner's alone.
+            // device's own lane, under the device's own pairing as this host holds it, and
+            // loopback on the door's word alone. A person the door vouches for needs no pairing:
+            // a locked owner's copy lists the owner's alone.
             Some(fp) => {
                 let paired = st
                     .native
@@ -329,7 +347,11 @@ pub(crate) async fn require_auth(
                     if let Some(person) = person {
                         req.extensions_mut().insert(person);
                     }
-                    forward_device(req, next, fp).await
+                    let local = req
+                        .headers()
+                        .get(LOOPBACK_HEADER)
+                        .is_some_and(|v| v.as_bytes() == b"1");
+                    forward_device(req, next, fp, local).await
                 } else {
                     api_error(
                         StatusCode::UNAUTHORIZED,
@@ -400,6 +422,11 @@ pub(crate) async fn require_auth(
 
 /// A device the admin caller vouches for: the door, passing on a call a device made to it.
 pub(crate) const VOUCH_HEADER: &str = "x-punktfunk-device";
+
+/// `1` beside [`VOUCH_HEADER`]: the vouched device called the door from this machine. Read only
+/// with this host's admin token, from loopback, for a device this host admits; ignored on every
+/// other lane. The door sets it from its own [`Loopback`], never from the device's request.
+pub(crate) const LOOPBACK_HEADER: &str = "x-punktfunk-loopback";
 
 /// The vouched device's fingerprint, when the request carries one that could be a fingerprint.
 fn vouched(req: &Request) -> Option<String> {
@@ -525,10 +552,10 @@ pub(crate) fn bearer_of(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// Library writes are in because a provider reconciles its own entries; `prep` and
 /// `launch.kind == "command"` are refused in the handlers via [`AuthLane`].
 ///
-/// Route reachability is not plugin identity: the runner is one process on one token, so this
-/// gate cannot tell which plugin is calling and any holder may write another's registration.
-/// What that no longer buys is a command — an `exec` entry resolves against the manifest of the
-/// package that declared the provider id (`plugins::manifest`), not against the caller.
+/// Route reachability is not plugin identity: this gate cannot tell which plugin is calling, and
+/// the shared runner token may write another's registration ([`OwnedId`]). That buys no command
+/// — an `exec` entry resolves against the manifest of the package that declared the provider id
+/// (`plugins::manifest`), not against the caller.
 pub(crate) fn plugin_may_access(method: &Method, path: &str) -> bool {
     // (method, path); `{}` is exactly one segment. Grouped as the route table is.
     const ALLOWED: &[(&Method, &str)] = &[
@@ -616,6 +643,11 @@ pub(crate) fn plugin_may_access(method: &Method, path: &str) -> bool {
         // overview and `/plugin-access/{}/decide` are deliberately absent here.
         (&Method::GET, "/api/v1/plugin-access/requests"),
         (&Method::POST, "/api/v1/plugin-access/requests"),
+        // A plugin's files in its own network grants, which the host opens for it.
+        (&Method::GET, "/api/v1/plugin-access/net/tree"),
+        (&Method::GET, "/api/v1/plugin-access/net/file"),
+        (&Method::PUT, "/api/v1/plugin-access/net/file"),
+        (&Method::POST, "/api/v1/plugin-access/net/change"),
         (&Method::PUT, "/api/v1/plugins/{}"),
         (&Method::DELETE, "/api/v1/plugins/{}"),
         (&Method::GET, "/api/v1/plugins/{}/ui/attach"),

@@ -19,9 +19,10 @@
 #   }
 #
 # The host is fundamentally a per-user, in-graphical-session service (it drives the live
-# compositor, PipeWire and the desktop portals), so it ships as a `systemd.user` unit. Enable it
-# for a session with `systemctl --user enable --now punktfunk-host` (or set `autoStart = true` for a
-# headless appliance with `users.users.<u>.linger = true`).
+# compositor, PipeWire and the desktop portals), so it ships as a `systemd.user` unit. The module
+# starts host and console together: at every desktop login with `desktopSession = true`, at every
+# login with `autoStart = true` (and `users.users.<u>.linger = true` for a headless appliance).
+# Otherwise run `systemctl --user enable --now punktfunk-host punktfunk-web`.
 self:
 {
   config,
@@ -74,7 +75,7 @@ let
   # copy of the host then wins the race for the fixed ports and the desktop user's copy fails
   # forever on `bind RTSP 48010: Address already in use` — with every other listener in its log
   # having bound fine, so it reads like a clash with some unrelated program rather than a second
-  # copy of itself. MEASURED 2026-08-14 on a fresh NixOS 26.05 box.
+  # copy of itself.
   #
   # `host.users` is already documented as "the host runs as these users' systemd --user service",
   # so it is the right scope. When it is empty we cannot name the intended user, so fall back to
@@ -83,12 +84,12 @@ let
   #
   # ⚠ The `|` prefix is load-bearing: it makes each entry a TRIGGERING condition, and systemd ORs
   # those. Plain repeated `ConditionUser=` lines are ANDed, so a two-user list would match NOBODY.
-  # Non-triggering conditions on the same unit (punktfunk-web-init's ConditionPathExists) still
-  # have to hold, which is the behaviour we want.
+  # Non-triggering conditions on the same unit (punktfunk-host's and punktfunk-web's
+  # ConditionPathExists) still have to hold, which is the behaviour we want.
   userScope = if cfg.host.users == [ ] then [ "!@system" ] else map (u: "|${u}") cfg.host.users;
 
   # What the seat supervisor, seat-session and the door helper run: useradd/groupadd/usermod,
-  # setpriv/runuser/flock, awk, setfacl, loginctl/systemctl, pkill, a compositor. The system
+  # setpriv/runuser, setfacl, loginctl/systemctl, pkill, a compositor. The system
   # profile carries kwin if the desktop has it; the patched gamescope is the same one the host
   # unit puts on its PATH.
   seatPath = [
@@ -142,9 +143,8 @@ in
         description = ''
           Advertise the GameStream/Moonlight-compatible planes (`serve --gamestream`) so a stock
           Moonlight client can pair, and open their firewall ports. OPT-IN (default `false`,
-          matching every other package route): the compat planes carry plain-HTTP pairing and the
-          legacy GCM-nonce path (security-review #5/#9), so the default is the secure native-only
-          host — Punktfunk clients only. Enable only on a trusted LAN.
+          matching every other package route): Moonlight pairs over plain HTTP, so the default is
+          the native-only host — Punktfunk clients only. Enable only on a trusted LAN.
         '';
       };
 
@@ -187,6 +187,9 @@ in
 
           This is the declarative equivalent of the `scripts/punktfunk-host-desktop-session.conf`
           drop-in the deb/rpm document for the same route.
+
+          The web console starts with the host at every desktop login too (`web.enable`), but is
+          not bound to the session: it keeps running through a compositor restart.
         '';
       };
 
@@ -199,7 +202,9 @@ in
           the host creates: `input` covers `/dev/uinput` and `/dev/uhid`, `punktfunk` covers the
           usbip/vhci nodes the virtual Steam Deck pad attaches through. The second is separate on
           purpose — it can emulate arbitrary USB hardware, so only list users you would trust with
-          that. The host runs as these users' `systemd --user` service.
+          that. The host runs as these users' `systemd --user` service. The `CAP_SYS_NICE` encode
+          worker runs only for them and seat users; any other account's host encodes at default
+          GPU priority.
 
           This list ALSO scopes the units themselves: they carry a `ConditionUser=` for these
           users, so no other user's `systemd --user` instance can start them. That matters because
@@ -260,7 +265,7 @@ in
           Open the host's inbound ports. Native punktfunk always: UDP 9777 (QUIC control and
           media), 9778 (browser streaming) + 5353 (mDNS), TCP 47990 (mgmt API). With
           `gamestream = true` also TCP 47984/47989/48010 and UDP 47998/47999/48000. With
-          `services.punktfunk.seats.enable` also UDP 9779-9786, the seats a door redirects to and
+          `services.punktfunk.seats.enable` also UDP 9779-9794, the seats a door redirects to and
           their browser streaming.
         '';
       };
@@ -369,6 +374,9 @@ in
           Start the console automatically in every user's graphical session (adds it to the user
           `default.target`). Follows the host's `autoStart` by default — for a login-less appliance,
           enable lingering for the user as well.
+
+          Independent of this option, `host.desktopSession` starts the console at every desktop
+          login, so a host that starts by itself always has its console.
         '';
       };
     };
@@ -522,7 +530,7 @@ in
       # `punktfunk` is the SECOND group 60-punktfunk.rules needs: it owns the usbip vhci
       # attach/detach nodes, and is deliberately not `input` because writing `attach` materialises
       # an arbitrary emulated USB device — a root-only kernel primitive that must not ride on the
-      # group every gamepad guide tells you to join (security-review 2026-08-05 M-4). Declaring the
+      # group every gamepad guide tells you to join. Declaring the
       # group is not optional: the rule shells out to `chgrp punktfunk`, which fails outright if
       # nothing ever created it, leaving the nodes root-only and the virtual Steam Deck pad unable
       # to attach. Membership follows `host.users`, which is already the explicit "these users run
@@ -542,9 +550,8 @@ in
       };
 
       # NO CAP_SYS_NICE wrapper for the HOST — deliberately, and note there is deliberately one for
-      # the WORKER just below; the difference is the whole point. 0.26.0-1 gave the host a
-      # `security.wrappers.punktfunk-host` carrying `cap_sys_nice=ep` for the GPU-priority lever,
-      # and that broke desktop streaming on every KDE box.
+      # the WORKER just below; the difference is the whole point. A `cap_sys_nice=ep` wrapper on
+      # the host breaks desktop streaming on every KDE box.
       #
       # KWin advertises its restricted Wayland protocols (zkde_screencast_unstable_v1 for the
       # virtual output, org_kde_kwin_fake_input for input) only to a client it can IDENTIFY, by
@@ -575,12 +582,11 @@ in
       # PUNKTFUNK_ENCODE_WORKER at `config.security.wrapperDir` rather than the store path. The
       # host's own ExecStart stays on the store path and must never move.
       #
-      # Best-effort by construction: if the wrapper is absent or the operator overrides the env,
-      # the host falls back to its in-process encoder at default GPU priority — one warn, never a
+      # Best-effort by construction: if the wrapper is absent, not this user's to run, or the
+      # operator overrides the env, the host falls back to default GPU priority — one warn, never a
       # dead session. What the capability buys: PyroWave encodes on the GPU shader cores a game
       # saturates, and every driver tested (NVIDIA and RADV) refuses EVERY elevated
-      # VK_KHR_global_priority class without CAP_SYS_NICE. Measured on an RTX 5070 Ti under load:
-      # encode p99 6.4 -> 4.4 ms.
+      # VK_KHR_global_priority class without CAP_SYS_NICE.
       #
       # Narrow: CAP_SYS_NICE permits raising scheduling priority only — no filesystem, network or
       # user-switching privilege, and the wrapper is capability-based, NOT setuid.
@@ -588,18 +594,21 @@ in
         source = "${cfg.host.package}/bin/punktfunk-encode-worker";
         capabilities = "cap_sys_nice=ep";
         owner = "root";
-        group = "root";
-        # Readable: the host opens the wrapper to pin its inode, then execs that fd.
-        permissions = "u+rx,g+rx,o+rx";
+        # The store binary runs with AT_SECURE 0 and raises CPU and GPU queue priority: only the
+        # host's users get it. `punktfunk` holds `host.users`; on a seats box `punktfunk-games`
+        # holds them and every seat user, and each seat's unit carries it for its own session.
+        # Readable: the host pins the wrapper's inode by fd.
+        group = if cfg.seats.enable then "punktfunk-games" else "punktfunk";
+        permissions = "u+rx,g+rx";
       };
 
       # CPU-side thread priority for the host's data-plane threads (capture/encode/send and the
-      # 5 ms audio loop) rides RealtimeKit: the host asks rtkit to renice the thread when a direct
+      # audio loop) rides RealtimeKit: the host asks rtkit to renice the thread when a direct
       # setpriority() is refused — the same unprivileged broker PipeWire clients use, so nothing
       # ever enters the host's permitted set and the KWin identification above stays intact.
       # NixOS is the one distro family where rtkit is not a given, hence the default here;
       # mkDefault so an operator who runs without rtkit can turn it off (the host then keeps its
-      # pre-0.29 best-effort no-op behaviour, a pacing cost only).
+      # best-effort no-op, a pacing cost only).
       security.rtkit.enable = mkDefault true;
 
       # The unit is the package's own (scripts/punktfunk-host.service); this is its NixOS drop-in.
@@ -637,8 +646,12 @@ in
         # covers an operator's interactive shell but NOT this unit, whose PATH is exactly this
         # list — without it the console reports a running, enabled runner as "not installed".
         ++ optional cfg.scripting.enable cfg.scripting.package
-        # Host diagnostics exec `bwrap` on THIS unit's PATH, not the runner's.
-        ++ optional cfg.scripting.enable pkgs.bubblewrap;
+        # Host diagnostics look for the sandbox's programs on THIS unit's PATH, not the runner's.
+        ++ optionals cfg.scripting.enable [
+          pkgs.bubblewrap
+          pkgs.passt
+          pkgs.util-linux
+        ];
         # Point the host at the WRAPPED encode worker (see `security.wrappers` above). The host's
         # own resolution order is PUNKTFUNK_ENCODE_WORKER -> alongside /proc/self/exe -> PATH, and
         # on NixOS the sibling of the store binary is the UNCAPPED store copy — it would run, and
@@ -735,7 +748,11 @@ in
       systemd.user.services.punktfunk-web-init.unitConfig.ConditionUser = userScope;
       systemd.user.services.punktfunk-web = {
         unitConfig.ConditionUser = userScope;
-        wantedBy = optional cfg.web.autoStart "default.target";
+        # Wherever the module starts the host, it starts the console. Wanted only: it holds no
+        # compositor connection, so it is not `partOf` the session as the host is.
+        wantedBy =
+          optional cfg.web.autoStart "default.target"
+          ++ optional cfg.host.desktopSession "graphical-session.target";
         # Where both listeners bind (`web.bind`).
         environment.PUNKTFUNK_UI_BIND = cfg.web.bind;
         # The packaged list starts with host.env, where web-init.sh writes a PUNKTFUNK_UI_BIND that
@@ -756,6 +773,7 @@ in
       environment.systemPackages = [
         cfg.scripting.package
         pkgs.bubblewrap
+        pkgs.passt
       ];
 
       # The unit is the package's own (scripts/punktfunk-scripting.service); this is its drop-in.
@@ -764,11 +782,20 @@ in
         # Same scoping as the host: a root-side runner would talk to the wrong session's mgmt API.
         unitConfig.ConditionUser = userScope;
         wantedBy = optional cfg.scripting.autoStart "default.target";
-        # Each plugin runs inside its own `bwrap` sandbox, built by the runner.
-        path = [ pkgs.bubblewrap ];
+        # Each plugin runs inside its own `bwrap` sandbox, built by the runner. A network plugin's
+        # namespace comes from `unshare` and is connected by pasta.
+        path = [
+          pkgs.bubblewrap
+          pkgs.passt
+          pkgs.util-linux
+        ];
       };
       # A seat on a person's own account: its host starts this as that person.
-      systemd.user.services."punktfunk-scripting-seat@".path = [ pkgs.bubblewrap ];
+      systemd.user.services."punktfunk-scripting-seat@".path = [
+        pkgs.bubblewrap
+        pkgs.passt
+        pkgs.util-linux
+      ];
     })
 
     # --- seat supervisor -----------------------------------------------------------------------
@@ -792,7 +819,7 @@ in
 
       systemd.packages = [ cfg.seats.package ];
       systemd.tmpfiles.packages = [ cfg.seats.package ];
-      # The seats' pad fence; its helper resolves the seat user with getent.
+      # The udev rule for seat pads; its helper resolves the seat user with getent.
       services.udev.packages = [ cfg.seats.package ];
       services.udev.path = [ pkgs.getent ];
       # Each seat's /dev/uinput is a CUSE device the supervisor makes through /dev/cuse.
@@ -821,6 +848,9 @@ in
         );
         # Every seat's host encodes: the capped worker and the WSI layer, as the user unit has them.
         environment.PUNKTFUNK_ENCODE_WORKER = "${config.security.wrapperDir}/punktfunk-encode-worker";
+        # The wrapper runs for `punktfunk-games` alone, and a seat on a person's own account is in
+        # no group of ours: the unit gives each seat's session that group, and no account changes.
+        serviceConfig.SupplementaryGroups = [ "punktfunk-games" ];
         environment.PUNKTFUNK_GAMESCOPE_WSI_LAYER_DIR = mkIf cfg.host.gamescopeHdr
           "${cfg.host.gamescopePackage}/lib/punktfunk/vulkan/implicit_layer.d";
         # A switch must not end a seat's session. Seats survive an update on every other package.
@@ -867,8 +897,14 @@ in
       # polkit rule is the package's own file, which other distros read from /usr/share. Turning
       # seats on is the opt-in the other distros ask for with `usermod`, so `host.users` join it.
       users.groups.punktfunk-update = { };
+      # Every seat user and the owner (the supervisor adds seat users at each start); it also
+      # gates the encode-worker wrapper.
+      users.groups.punktfunk-games = { };
       users.users = genAttrs cfg.host.users (_: {
-        extraGroups = [ "punktfunk-update" ];
+        extraGroups = [
+          "punktfunk-update"
+          "punktfunk-games"
+        ];
       });
       # The door user's own group, in place of `punktfunk`, which owns the usbip attach nodes.
       users.groups.punktfunk-door = { };
@@ -881,7 +917,7 @@ in
       networking.firewall.allowedUDPPortRanges = mkIf cfg.host.openFirewall [
         {
           from = 9779;
-          to = 9786;
+          to = 9794;
         }
       ];
     })

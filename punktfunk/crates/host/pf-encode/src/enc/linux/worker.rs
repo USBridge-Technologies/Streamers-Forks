@@ -154,7 +154,7 @@ pub(crate) enum ToWorker {
         proto: u32,
         workspace_version: String,
         /// Host `PUNKTFUNK_RENDER_NODE` (`None` = unset). Log-only: device
-        /// selection ignores every node anchor (`pyrowave.rs::select_physical_device`).
+        /// selection ignores every node anchor (`vk_util.rs::select_physical_device`).
         drm_node: Option<String>,
         width: u32,
         height: u32,
@@ -248,7 +248,7 @@ pub(crate) enum FromWorker {
 /// [`ipc::recv_fds`] that survives a signal.
 ///
 /// A timeout-armed socket returns **EINTR**, not `ERESTARTSYS`; `SA_RESTART`
-/// does not apply. pf-zerocopy maps any recv error to "the worker died", so
+/// does not apply. `pyrowave_remote` maps any recv error to `Fail::Dead`, so
 /// one signal would drop a healthy session. Retry on the remaining budget —
 /// resetting the full timeout would let a periodic signal hang forever.
 /// `budget = None` blocks until the host speaks or closes.
@@ -305,43 +305,28 @@ pub(crate) fn cursor_upload(rgba: &[u8]) -> io::Result<(File, usize)> {
 }
 
 pub fn run_from_args(args: &[String]) -> Result<()> {
-    // Core dumps ON, and first: the kernel clears `PR_SET_DUMPABLE` when a process
-    // gains a file capability. This process fronts nothing, so a GPU-driver crash
-    // is exactly what we want a core for. Dumpable is not the KWin identifiability
-    // gate; the PERMITTED set is, and this process never speaks Wayland.
+    // Core dumps ON, and first: the kernel clears `PR_SET_DUMPABLE` when a process gains a file
+    // capability (prctl(2), man-pages 6.19). This process fronts nothing, so a GPU-driver crash
+    // is exactly what we want a core for. Dumpable is not the KWin identifiability gate; the
+    // PERMITTED set is, and this process never speaks Wayland.
 
     // SAFETY: `prctl(PR_SET_DUMPABLE, 1)` takes integers by value, touches no Rust memory and
     // affects only this process.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 1);
     }
-    // The host execs via a pinned `/proc/self/fd/<n>`, so the kernel would name us
-    // after a meaningless fd number.
+    // The worker re-executes itself through `/proc/self/exe`, so the kernel names it `exe`.
 
     // SAFETY: `PR_SET_NAME` copies at most 16 bytes from the given pointer; the C-string literal is
     // valid, NUL-terminated and short enough, and no pointer is retained past the call.
     unsafe {
         libc::prctl(libc::PR_SET_NAME, c"pf-encode-wk".as_ptr());
     }
-    sanitize_env();
     // Real `setpriority`: without `CAP_SYS_NICE`/`RLIMIT_NICE` it is a silent
     // no-op. The worker is single-threaded, so this is the encode thread.
     pf_frame::thread_qos::boost_thread_priority(true);
 
     run(ipc::adopt_spawned_socket(args)?)
-}
-
-/// Drop env this process must not act on. A denylist, not an allowlist: the
-/// Vulkan loader finds ICDs through the environment, so a strict allowlist
-/// leaves the worker with no GPU (NixOS). Strip the priority intent (it arrives
-/// in `Hello`) and the worker path (nothing here spawns a worker).
-fn sanitize_env() {
-    for k in ["PYROWAVE_QUEUE_PRIORITY", "PUNKTFUNK_ENCODE_WORKER"] {
-        // SAFETY: single-threaded — this runs before anything in this process creates a thread,
-        // which is the one situation where mutating the environment is sound (the `getenv` race
-        // `remove_var`'s contract is about needs a second thread).
-        unsafe { std::env::remove_var(k) };
-    }
 }
 
 fn run(sock: OwnedFd) -> Result<()> {
@@ -763,7 +748,7 @@ mod tests {
     /// `MAX_MSG`, and serde_json renders a byte as up to four characters.
     #[test]
     fn an_inline_au_would_not_fit_a_message() {
-        // 1080p60 at 40 Mb/s — smallest AU the encoder will actually produce.
+        // 1080p60 at 40 Mb/s: about 83 kB a frame.
         let au = vec![0xABu8; 40_000_000 / (8 * 60)];
         let body = serde_json::to_vec(&au).unwrap();
         assert!(
@@ -854,9 +839,10 @@ mod tests {
     fn the_arena_lays_out_the_au_the_host_reads() {
         let f = memfd(c"pf-encode-arena").unwrap();
         let mut arena = super::super::pyrowave::AuArena::new(f.try_clone().unwrap());
+        let mut layout = crate::pyrowave_wire::AuLayout::default();
         let bs: Vec<u8> = (0..3000u32).map(|i| (i * 13) as u8).collect();
         let pkts = [(0usize, 700usize), (700, 900), (1600, 20)];
-        let n = arena.build(&pkts, &bs, Some(1408), 1).unwrap();
+        let n = arena.build(&mut layout, &pkts, &bs, Some(1408), 1).unwrap();
         let mut back = vec![0u8; n];
         f.read_exact_at(&mut back, 0).unwrap();
         assert_eq!(
@@ -864,7 +850,9 @@ mod tests {
             crate::pyrowave_wire::build_au(&pkts, &bs, Some(1408), 1)
         );
         let big = vec![7u8; 3 << 20];
-        let n2 = arena.build(&[(0, big.len())], &big, Some(1408), 1).unwrap();
+        let n2 = arena
+            .build(&mut layout, &[(0, big.len())], &big, Some(1408), 1)
+            .unwrap();
         assert!(n2 > big.len());
         assert!(f.metadata().unwrap().len() >= n2 as u64);
     }

@@ -1,11 +1,11 @@
-// `/status` as an answer or a miss (D3): only a 200 with a status body is an answer.
+// `/status` as an answer or a miss: only a 200 with a status body is an answer.
 
 import XCTest
 @testable import PunktfunkKit
 
 final class LibraryStatusAnswerTests: XCTestCase {
     private func response(_ status: Int, _ body: String) -> HTTPResponse {
-        HTTPResponse(status: status, headers: [:], body: Data(body.utf8))
+        HTTPResponse(status: status, body: Data(body.utf8))
     }
 
     func testAStatusBodyIsAnAnswer() throws {

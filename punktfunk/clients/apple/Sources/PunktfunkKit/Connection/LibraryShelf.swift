@@ -60,6 +60,59 @@ public enum LibraryShelf {
             games: grid(titles, sort: sort, groupBy: groupBy, running: running))
     }
 
+    /// `grid` and `rows` for one view, remembered: a redraw that changes none of their inputs (a
+    /// cursor move, a width, a spinner) gets the last answer back. Two copies of one catalog
+    /// compare by their shared storage, so asking again costs no pass over the titles.
+    public final class Memo {
+        private struct Key: Equatable {
+            var games: [GameEntry]
+            var sort: LibrarySortKey
+            var groupBy: LibraryGroupBy?
+            var running: Set<String>
+            var favorites: Set<String> = []
+            var search = ""
+        }
+
+        private var lastGrid: (key: Key, value: [Section])?
+        private var lastRows: (key: Key, value: Rows)?
+
+        public init() {}
+
+        public func grid(
+            _ games: [GameEntry], sort: LibrarySortKey, groupBy: LibraryGroupBy?,
+            running: Set<String>
+        ) -> [Section] {
+            let key = Key(games: games, sort: sort, groupBy: groupBy, running: running)
+            return Self.remembered(&lastGrid, key) {
+                LibraryShelf.grid(games, sort: sort, groupBy: groupBy, running: running)
+            }
+        }
+
+        public func rows(
+            _ games: [GameEntry], sort: LibrarySortKey, groupBy: LibraryGroupBy?,
+            running: Set<String>, favorites: Set<String>, search: String
+        ) -> Rows {
+            let key = Key(
+                games: games, sort: sort, groupBy: groupBy, running: running,
+                favorites: favorites, search: search)
+            return Self.remembered(&lastRows, key) {
+                LibraryShelf.rows(
+                    games, sort: sort, groupBy: groupBy, running: running,
+                    favorites: favorites, search: search)
+            }
+        }
+
+        /// The slot's value when its key equals `key`, else `make()`. The slot always takes the
+        /// newest key, so an equal catalog fetched again is compared element by element once.
+        private static func remembered<T>(
+            _ slot: inout (key: Key, value: T)?, _ key: Key, _ make: () -> T
+        ) -> T {
+            let value = slot.flatMap { $0.key == key ? $0.value : nil } ?? make()
+            slot = (key, value)
+            return value
+        }
+    }
+
     /// The shelf a load fills: its titles, where they came from, and what the host runs.
     public struct State: Equatable {
         public var games: [GameEntry] = []
@@ -120,7 +173,7 @@ public enum LibraryShelf {
             next.servedFromCacheAt = cached.fetchedAt
         case .waking:
             break
-        case .fetched(let games):
+        case .fetched(let games, _):
             next.games = games
             next.servedFromCacheAt = nil
             next.errorText = nil
@@ -235,7 +288,7 @@ public enum LibraryShelf {
 
 /// The catalog's provenance, as the shelf states it. Three states rather than a flag, so
 /// "waking the host…" never shows while nothing happens: the desktop console's
-/// `Stale::{No, Waking, Offline}`, with its wording.
+/// `Stale::{No, Waking, Offline}` (it also has `Checking`), with its wording.
 public enum LibraryStaleness: Equatable, Sendable {
     case none
     /// Served from disk; a fetch (and a wake) is in flight.

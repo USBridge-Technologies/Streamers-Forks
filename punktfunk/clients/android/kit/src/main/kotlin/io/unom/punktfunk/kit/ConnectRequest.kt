@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /**
  * Everything [NativeBridge.nativeConnect] needs, carried as one JSON object so the JNI seam has
- * one argument instead of twenty-six. The Rust side deserialises the same field names
+ * one argument instead of one per field. The Rust side deserialises the same field names
  * (`session/connect.rs`, `ConnectRequest`), which is where each one is read.
  *
  * The identity is presented when both PEMs are non-empty, else the session is anonymous.
@@ -19,6 +19,11 @@ data class ConnectRequest(
     val width: Int,
     val height: Int,
     val refreshHz: Int,
+    /**
+     * The display's exact rate in millihertz, `59940` beside [refreshHz] 60. `0`, or a rate that
+     * is not [refreshHz]'s fraction, asks for the whole rate.
+     */
+    val refreshMilliHz: Int,
     val certPem: String,
     val keyPem: String,
     val pinHex: String,
@@ -32,8 +37,8 @@ data class ConnectRequest(
      *  ordinary panel. Ignored while [hdrEnabled] is set, which already implies 10-bit. */
     val tenBitSdr: Boolean,
     /** Every decoder this device would use tolerates multi-slice AUs
-     *  ([VideoDecoders.multiSliceTolerant]) — advertises `VIDEO_CAP_MULTI_SLICE`; false keeps
-     *  the host at single-slice frames (the safe pre-0.17 wire shape). */
+     *  ([DecoderSnapshot.multiSliceTolerant]) — advertises `VIDEO_CAP_MULTI_SLICE`; false keeps
+     *  the host at single-slice frames. */
     val multiSliceOk: Boolean,
     /** Every decoder this device would use accepts partial-frame input
      *  ([VideoDecoders.partialFrameCapable]) — opts into slice-progressive delivery (the
@@ -41,7 +46,7 @@ data class ConnectRequest(
     val framePartsOk: Boolean,
     val audioChannels: Int,
     /** Requested audio sample rate: **`0` (with [audioBits] `0`) for the legacy Opus plane**, or
-     *  any rung of the lossless ladder — `44100`, `48000`, `88200`, `96000`, `176400`.
+     *  any rate of the lossless ladder (`punktfunk_core::audio::pcm::rate_is_supported`).
      *
      *  ⚠ **`48000`/`16` is NOT "the default" — it is the cheapest lossless rung.** Core sets
      *  `CLIENT_CAP_AUDIO_HIRES` when either field is non-zero, and the host's gate accepts
@@ -53,7 +58,7 @@ data class ConnectRequest(
      *  with no recovery once the wire is negotiated), downgrading the request if it cannot. */
     val audioRateHz: Int,
     /** Requested audio sample depth: `0` alongside a `0` [audioRateHz] for the legacy Opus
-     *  plane, else `16` or `24`. */
+     *  plane, else a depth `punktfunk_core::audio::pcm::depth_is_supported` accepts. */
     val audioBits: Int,
     /** `quic::CODEC_*` bitfield of codecs this device decodes ([VideoDecoders.decodableCodecBits]);
      *  `0` falls back to H.264|HEVC. The host resolves the emitted codec from this ∩ its GPU. */
@@ -91,9 +96,10 @@ data class ConnectRequest(
     val deliveryFlags: Int = 0,
     /** The host profile to play as (its id); `null` sends none. Rides the Hello as `profile`. */
     val profile: String? = null,
-    /** PyroWave quality in hundredths of a bit per pixel, 50 to 200; `0` leaves the host's own. */
+    /** PyroWave quality in hundredths of a bit per pixel, between `punktfunk_core::pyrowave`'s
+     *  `BPP_FLOOR` and `BPP_MAX`; `0` leaves the host's own. */
     val pyrowaveBppX100: Int = 0,
-    /** This display shows full-range video as studio ([VideoDecoders.showsFullRangeAsStudio]):
+    /** This display shows full-range video as studio ([DecoderSnapshot.showsFullRangeAsStudio]):
      *  asks the host for studio-range SDR. An older host ignores it. */
     val studioRange: Boolean = false,
     /** The size the picture is shown at when the mode is larger (render scale above 1x): a host
@@ -103,6 +109,23 @@ data class ConnectRequest(
     /** A preset's screen wish, as `host_screen` spells it (`second`, `monitor:HDMI-A-1`); empty
      *  asks for none. Rides the Hello; the host may not grant it. */
     val hostScreen: String = "",
+    /** The size the picture has on the glass, in millimetres. `0` on either side is unknown
+     *  and writes neither key: the host keeps its own sizing. */
+    val displayWidthMm: Int = 0,
+    val displayHeightMm: Int = 0,
+    /** The size of the whole monitor the picture is on, in millimetres. `0` on either side is
+     *  unknown and writes neither key: the host takes the picture for the whole monitor. */
+    val monitorWidthMm: Int = 0,
+    val monitorHeightMm: Int = 0,
+    /** This device's ML-DSA-87 identity, both halves or neither. A connect on [certPem] offers
+     *  it, and a host that takes the offer moves this device's pin to it ([NativeBridge.nativePqPin]). */
+    val pqCertPem: String = "",
+    val pqKeyPem: String = "",
+    /** The host's ML-DSA-87 pin as [NativeBridge.nativePqPin] gave it, 64 hex, or empty. Dialed
+     *  first, on [pqCertPem]. */
+    val pqPinHex: String = "",
+    /** The saved pin was confirmed: a connect on it that fails does not fall back to [pinHex]. */
+    val pqPinConfirmed: Boolean = false,
 ) {
     fun toJson(): String = JSONObject()
         .put("host", host)
@@ -110,9 +133,14 @@ data class ConnectRequest(
         .put("width", width)
         .put("height", height)
         .put("refresh_hz", refreshHz)
+        .put("refresh_mhz", refreshMilliHz)
         .put("cert_pem", certPem)
         .put("key_pem", keyPem)
         .put("pin_hex", pinHex)
+        .put("pq_cert_pem", pqCertPem)
+        .put("pq_key_pem", pqKeyPem)
+        .put("pq_pin_hex", pqPinHex)
+        .put("pq_pin_confirmed", pqPinConfirmed)
         .put("bitrate_kbps", bitrateKbps)
         .put("pyrowave_bpp_x100", pyrowaveBppX100)
         .put("compositor_pref", compositorPref)
@@ -142,5 +170,13 @@ data class ConnectRequest(
         .put("view_width", viewWidth)
         .put("view_height", viewHeight)
         .put("host_screen", hostScreen)
+        .apply {
+            if (displayWidthMm > 0 && displayHeightMm > 0) {
+                put("display_width_mm", displayWidthMm).put("display_height_mm", displayHeightMm)
+            }
+            if (monitorWidthMm > 0 && monitorHeightMm > 0) {
+                put("monitor_width_mm", monitorWidthMm).put("monitor_height_mm", monitorHeightMm)
+            }
+        }
         .toString()
 }

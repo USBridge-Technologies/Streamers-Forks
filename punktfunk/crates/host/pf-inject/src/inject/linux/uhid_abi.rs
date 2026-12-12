@@ -25,7 +25,7 @@ use std::os::unix::net::UnixDatagram;
 
 pub const UHID_PATH: &str = "/dev/uhid";
 
-// `enum uhid_event_type`; only the ones backends write.
+// `enum uhid_event_type`; only the ones backends read or write.
 pub const UHID_DESTROY: u32 = 1;
 pub const UHID_OUTPUT: u32 = 6;
 pub const UHID_GET_REPORT: u32 = 9;
@@ -89,6 +89,19 @@ pub fn input2_data(ev: &[u8]) -> &[u8] {
     let size = u16::from_ne_bytes([ev[4], ev[5]]) as usize;
     let end = (6 + size.min(HID_MAX_DESCRIPTOR_SIZE)).min(ev.len());
     &ev[6.min(end)..end]
+}
+
+/// What a PlayStation pad's name ends in when its client may not move the pointer. Udev keeps
+/// libinput off that pad's touchpad (`60-punktfunk.rules`); games still read it.
+pub const GAMEPAD_ONLY_NAME: &str = " (gamepad only)";
+
+/// `name`, marked [`GAMEPAD_ONLY_NAME`] when `gamepad_only`.
+pub fn pad_name(name: String, gamepad_only: bool) -> String {
+    if gamepad_only {
+        name + GAMEPAD_ONLY_NAME
+    } else {
+        name
+    }
 }
 
 /// A [`Create2`] that owns its strings: what a backend builds for its pad, and what the broker
@@ -157,16 +170,22 @@ pub struct UhidDevice {
 
 impl UhidDevice {
     /// `id` opened here, or `kind` as a seat that can't write `/dev/uhid` gets it: the supervisor
-    /// builds it from its own table, stamped ([`crate::pad_broker::brokered`]).
+    /// builds it from its own table, stamped ([`crate::pad_broker::brokered`]), and marked
+    /// [`GAMEPAD_ONLY_NAME`] when `gamepad_only`, as `id` is. Either fd wakes the input thread
+    /// when the kernel asks the pad something ([`crate::pad_wake`]).
     pub fn open_kind(
         kind: crate::pad_broker::PadKind,
         index: u8,
+        gamepad_only: bool,
         id: &Identity,
     ) -> Result<UhidDevice> {
-        if crate::pad_broker::brokered(std::path::Path::new(UHID_PATH)) {
-            return UhidDevice::relayed(crate::pad_broker::request(kind, index)?);
-        }
-        UhidDevice::open(&id.as_create2())
+        let dev = if crate::pad_broker::brokered(std::path::Path::new(UHID_PATH)) {
+            UhidDevice::relayed(crate::pad_broker::request(kind, index, gamepad_only)?)?
+        } else {
+            UhidDevice::open(&id.as_create2())?
+        };
+        crate::pad_wake::watch(dev.as_fd());
+        Ok(dev)
     }
 
     /// The seat's end of a relay the supervisor answered.

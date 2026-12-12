@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { Download } from "lucide-react";
+import { ArrowUpRight, Download, MessageSquareWarning } from "lucide-react";
 import type { ClientLogMeta } from "@/api/gen/model/clientLogMeta";
 import type { LogEntry } from "@/api/gen/model/logEntry";
 import { Button } from "@/components/ui/button";
@@ -102,10 +102,10 @@ const DECK: ClientLogMeta = {
 };
 
 /**
- * A bundle exactly as `clients/session`'s ring layer writes it: a header line that does NOT parse,
- * then `<ISO8601-Z> <LEVEL> <target> <msg>`. The unparsed header is in the fixture on purpose — it
- * is the cheapest standing proof that the fail-soft path renders rather than swallows, which is
- * what the Apple/Android/webOS legs will depend on when they land with formats of their own.
+ * A bundle as `pf_client_core::logring` renders it: a header line that does NOT parse, then
+ * `<ISO8601-Z> <LEVEL> <target> <msg>`. The unparsed header is in the fixture on purpose — it is
+ * the cheapest standing proof that `bundleRows` fails soft: a line it can't parse renders
+ * rather than being swallowed.
  *
  * Its timestamps interleave with the host's rather than sitting after them, because interleaving is
  * the entire reason the two are in one pane.
@@ -146,10 +146,19 @@ export const Following: Story = {
 		// The page-level export lives in the heading, deliberately away from the toolbar's own
 		// download ("what I am looking at"). Pinned in a story so the two cannot drift back together.
 		actions: (
-			<Button variant="outline">
-				<Download className="size-4" />
-				Export all
-			</Button>
+			<div className="flex flex-wrap gap-2">
+				<Button asChild variant="outline">
+					<a href="https://improve.unom.io/p/punktfunk/new?kind=bug">
+						<MessageSquareWarning className="size-4" />
+						Report a problem
+						<ArrowUpRight className="size-3 shrink-0" aria-hidden />
+					</a>
+				</Button>
+				<Button variant="outline">
+					<Download className="size-4" />
+					Export all
+				</Button>
+			</div>
 		),
 		viewer: (
 			<LogsCard

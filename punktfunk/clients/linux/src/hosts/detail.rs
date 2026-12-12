@@ -1,13 +1,14 @@
-//! The host page (design §2.4): everything about one saved host beyond the daily act, as
-//! grouped rows pushed over the hosts page — presets, screen, connection, pairing, power,
-//! support and removal. Opened from a card's ⓘ or its Host Details… row. The hosts page
-//! refreshes it on every change it draws; a row being edited keeps what was typed.
+//! The host page (design/linux-client-overhaul.md §2.4): everything about one saved host
+//! beyond the daily act, as grouped rows pushed over the hosts page — presets, screen,
+//! connection, pairing, power, support and removal. Opened from a card's ⓘ or its Host
+//! details… row. The hosts page refreshes it on every change it draws; a row being edited
+//! keeps what was typed.
 
 use super::card::os_icon_name;
 use super::model::{Preset, Status};
 use super::{Act, HostRef, HostsMsg};
 use crate::store::{Changed, Store};
-use crate::trust::{HostEdit, KnownHost};
+use crate::trust::{AddrRow, HostEdit, KnownHost};
 use adw::prelude::*;
 use gtk::glib;
 use pf_client_core::display_targets::{ScreenRow, Targets};
@@ -22,6 +23,8 @@ use std::rc::Rc;
 pub struct Live {
     pub status: Status,
     pub online: bool,
+    /// This device's own host: nothing on the page connects to, streams or wakes it.
+    pub local: bool,
     pub presets: Vec<Preset>,
     /// The host's own actions this device may run (sleep, restart, shut down).
     pub actions: Vec<ActionInfo>,
@@ -75,7 +78,7 @@ impl Ctx {
             }
         });
         if let Err(e) = saved {
-            self.toast(desktop::desktop_hostcard_save_failed(format!("{e:#}")));
+            self.toast(desktop::desktop_hosts_save_failed(format!("{e:#}")));
         }
     }
 
@@ -117,10 +120,14 @@ pub struct DetailPage {
     /// Never drawn: every Screen radio joins it, so a lone row is still a radio.
     screen_radios: gtk::CheckButton,
     name_row: adw::EntryRow,
-    addr_row: adw::EntryRow,
-    port_row: adw::EntryRow,
+    /// The host's addresses, then `add_row` and `keep_row`: `refresh_addrs` builds the rows.
+    addrs_group: adw::PreferencesGroup,
+    addrs_shown: RefCell<Vec<AddrRow>>,
+    addr_rows: RefCell<Vec<(adw::ActionRow, Option<gtk::Button>)>>,
+    add_row: adw::EntryRow,
     mac_row: adw::EntryRow,
     mgmt_row: adw::ActionRow,
+    keep_row: adw::SwitchRow,
     clipboard_row: adw::SwitchRow,
     speed_row: adw::ActionRow,
     pair_row: adw::ActionRow,
@@ -225,19 +232,29 @@ impl DetailPage {
                 .build()
         };
         let name_row = entry(client::hosts_field_name());
-        let addr_row = entry(client::hosts_field_address());
-        let port_row = entry(client::hosts_field_port());
-        port_row.set_input_purpose(gtk::InputPurpose::Digits);
+        let add_row = entry(client::hosts_address_add());
         let mac_row = entry(client::hosts_field_mac());
         mac_row.set_tooltip_text(Some(desktop::desktop_hosts_field_mac_hint()));
         wire_name(&ctx, &name_row);
-        wire_address(&ctx, &addr_row);
-        wire_port(&ctx, &port_row);
+        wire_add_address(&ctx, &add_row);
         wire_macs(&ctx, &mac_row);
         let mgmt_row = adw::ActionRow::builder()
             .title(client::hostcard_management_port())
             .build();
         mgmt_row.add_css_class("property");
+        let keep_row = adw::SwitchRow::builder()
+            .title(client::hosts_keep_address())
+            .subtitle(client::hosts_keep_address_hint())
+            .build();
+        {
+            let ctx = ctx.clone();
+            keep_row.connect_active_notify(move |row| {
+                if !ctx.quiet.get() {
+                    let on = row.is_active();
+                    ctx.edit(|h| h.keep_addr = on);
+                }
+            });
+        }
         let clipboard_row = adw::SwitchRow::builder()
             .title(client::hostcard_share_clipboard())
             .subtitle(desktop::desktop_hostcard_share_clipboard_hint())
@@ -282,9 +299,15 @@ impl DetailPage {
             let ctx = ctx.clone();
             speed_row.connect_activated(move |_| ctx.act(Act::SpeedTest(ctx.request())));
         }
-        for row in [&name_row, &addr_row, &port_row, &mac_row] {
-            connection.add(row);
-        }
+        // ---- Addresses: rows built by `refresh`, over the add field and the keep switch ----
+        let addrs_group = adw::PreferencesGroup::builder()
+            .title(glib::markup_escape_text(client::hosts_addresses_title()))
+            .build();
+        addrs_group.add(&add_row);
+        addrs_group.add(&keep_row);
+        prefs.add(&addrs_group);
+        connection.add(&name_row);
+        connection.add(&mac_row);
         connection.add(&mgmt_row);
         connection.add(&clipboard_row);
         connection.add(&link_row);
@@ -412,10 +435,13 @@ impl DetailPage {
             screen_rows: RefCell::default(),
             screen_radios: gtk::CheckButton::new(),
             name_row,
-            addr_row,
-            port_row,
+            addrs_group,
+            addrs_shown: RefCell::default(),
+            addr_rows: RefCell::default(),
+            add_row,
             mac_row,
             mgmt_row,
+            keep_row,
             clipboard_row,
             speed_row,
             pair_row,
@@ -434,7 +460,8 @@ impl DetailPage {
         self.ctx.host.borrow().clone()
     }
 
-    /// Show `k` as it is now. Rows being edited keep their text; handlers stay quiet.
+    /// Show `k` as it is now. Rows being edited keep their text; handlers stay quiet. This
+    /// device's own host shows no Connect, presets, screen, clipboard, speed test or wake.
     pub fn refresh(&self, k: &KnownHost, live: &Live) {
         self.ctx.quiet.set(true);
         *self.ctx.current.borrow_mut() = k.clone();
@@ -462,14 +489,23 @@ impl DetailPage {
             Status::Connecting | Status::Streaming
         ));
         self.library.set_visible(k.paired);
+        let streams = !live.local;
+        for row in [
+            self.connect.upcast_ref::<gtk::Widget>(),
+            self.presets_group.upcast_ref(),
+            self.clipboard_row.upcast_ref(),
+            self.speed_row.upcast_ref(),
+            self.wake_row.upcast_ref(),
+        ] {
+            row.set_visible(streams);
+        }
 
         self.refresh_presets(k, &live.presets);
         let (rows, note) = screen_section(live.screens.as_ref(), k, &live.presets);
         self.refresh_screens(rows, note, live.online);
 
         set_if_idle(&self.name_row, &k.name);
-        set_if_idle(&self.addr_row, &k.addr);
-        set_if_idle(&self.port_row, &k.port.to_string());
+        self.refresh_addrs(k);
         set_if_idle(&self.mac_row, &k.mac.join(", "));
         self.mgmt_row.set_subtitle(&match k.mgmt_port {
             Some(p) => p.to_string(),
@@ -477,6 +513,7 @@ impl DetailPage {
                 pf_client_core::library::DEFAULT_MGMT_PORT,
             ),
         });
+        self.keep_row.set_active(k.keep_addr);
         self.clipboard_row.set_active(k.clipboard_sync);
         gate(
             &self.speed_row,
@@ -529,6 +566,72 @@ impl DetailPage {
     }
 
     /// "Connect with" picks the host's binding; a switch per preset pins its own card.
+    /// One row per address of the host, rebuilt only when the list changed. A row not in
+    /// use offers Use while Keep this address is on, since the app then never switches by
+    /// itself, and one the player gave offers Remove.
+    fn refresh_addrs(&self, k: &KnownHost) {
+        let rows = k.addr_rows();
+        if *self.addrs_shown.borrow() != rows {
+            // A group only appends: the two fixed rows leave and come back under the list.
+            let fixed: [&gtk::Widget; 2] = [self.add_row.upcast_ref(), self.keep_row.upcast_ref()];
+            let focused = fixed.map(|w| w.has_focus() || w.focus_child().is_some());
+            for (row, _) in self.addr_rows.borrow_mut().drain(..) {
+                self.addrs_group.remove(&row);
+            }
+            for w in fixed {
+                self.addrs_group.remove(w);
+            }
+            for r in &rows {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&r.text()))
+                    .subtitle(r.label())
+                    .build();
+                let use_it = (!r.in_use).then(|| {
+                    let button = gtk::Button::builder()
+                        .label(client::hosts_address_use())
+                        .valign(gtk::Align::Center)
+                        .css_classes(["flat"])
+                        .build();
+                    let (ctx, addr, port) = (self.ctx.clone(), r.addr.clone(), r.port);
+                    button.connect_clicked(move |_| {
+                        ctx.edit(|h| {
+                            h.move_to(&addr, port);
+                        });
+                    });
+                    row.add_suffix(&button);
+                    button
+                });
+                if r.added && !r.in_use {
+                    let button = crate::widgets::lucide::button("trash-2");
+                    button.set_tooltip_text(Some(client::hosts_address_remove()));
+                    button.set_valign(gtk::Align::Center);
+                    button.add_css_class("flat");
+                    let (ctx, addr, port) = (self.ctx.clone(), r.addr.clone(), r.port);
+                    button.connect_clicked(move |_| {
+                        ctx.edit(|h| {
+                            h.remove_addr(&addr, port);
+                        });
+                    });
+                    row.add_suffix(&button);
+                }
+                self.addrs_group.add(&row);
+                self.addr_rows.borrow_mut().push((row, use_it));
+            }
+            for (w, had_focus) in fixed.into_iter().zip(focused) {
+                self.addrs_group.add(w);
+                if had_focus {
+                    w.grab_focus();
+                }
+            }
+            *self.addrs_shown.borrow_mut() = rows;
+        }
+        for (_, use_it) in self.addr_rows.borrow().iter() {
+            if let Some(button) = use_it {
+                button.set_visible(k.keep_addr);
+            }
+        }
+    }
+
     fn refresh_presets(&self, k: &KnownHost, presets: &[Preset]) {
         if self.presets_shown.borrow().as_deref() != Some(presets) {
             for row in self.preset_rows.borrow_mut().drain(..) {
@@ -827,36 +930,18 @@ fn wire_name(ctx: &Ctx, row: &adw::EntryRow) {
     });
 }
 
-fn wire_address(ctx: &Ctx, row: &adw::EntryRow) {
+/// The field under the address list: what is typed becomes one more address of the host
+/// (`KnownHost::give_addr`). A refused entry stays in the field, and the toast says why.
+fn wire_add_address(ctx: &Ctx, row: &adw::EntryRow) {
     let ctx = ctx.clone();
     row.connect_apply(move |row| match HostEdit::parse_address(&row.text()) {
-        Ok((addr, port)) => ctx.edit(|h| {
-            h.apply_edit(&HostEdit {
-                addr: Some(addr),
-                port,
-                ..Default::default()
+        Ok((addr, port)) => {
+            ctx.edit(|h| {
+                h.give_addr(&addr, port);
             });
-        }),
-        Err(why) => {
-            let stored = ctx.current.borrow().addr.clone();
-            refuse(&ctx, row, &stored, why);
+            row.set_text("");
         }
-    });
-}
-
-fn wire_port(ctx: &Ctx, row: &adw::EntryRow) {
-    let ctx = ctx.clone();
-    row.connect_apply(move |row| match HostEdit::parse_port(&row.text()) {
-        Ok(port) => ctx.edit(|h| {
-            h.apply_edit(&HostEdit {
-                port: Some(port),
-                ..Default::default()
-            });
-        }),
-        Err(why) => {
-            let stored = ctx.current.borrow().port.to_string();
-            refuse(&ctx, row, &stored, why);
-        }
+        Err(why) => ctx.toast(why),
     });
 }
 
@@ -905,7 +990,7 @@ fn forget_identity(ctx: &Ctx, anchor: &adw::ActionRow) {
         move || {
             let host = ctx.host.borrow().clone();
             let unpaired = pf_client_core::orchestrate::unpair_host(|known| host.index(known));
-            ctx.stored(unpaired, desktop::desktop_hostcard_save_failed);
+            ctx.stored(unpaired, desktop::desktop_hosts_save_failed);
         },
     );
 }
@@ -956,7 +1041,7 @@ mod tests {
         );
         t.may_choose = false;
         let said: Vec<String> = t.rows().iter().map(|r| under(r, t.note())).collect();
-        assert_eq!(said, [client::screen_host_decides()]);
+        assert_eq!(said, [pf_l10n::host::apierr_screen_choice_not_granted()]);
     }
 
     /// Under a binding that pins the screen, the section is the preset's row, checked and

@@ -159,9 +159,9 @@ pub(super) fn on_seat(path: &str, marker: &str, own: bool) -> String {
     stdout.into_owned()
 }
 
-/// What each lane that existed before the person's own got on a person's own account: hooks,
-/// command titles, the store, folder decisions and emulator writes are refused on every one, a
-/// prep step runs nothing, and the box's command tile is not listed.
+/// What every lane but the person's own gets on a person's own account: hooks, command titles,
+/// the store, folder decisions and emulator writes are refused on every one, a prep step runs
+/// nothing, and the box's command tile is not listed.
 #[tokio::test]
 async fn every_lane_keeps_its_refusals_on_a_person_s_own_account() {
     use serde_json::json;
@@ -308,7 +308,12 @@ async fn the_person_s_own_lane_writes_and_runs_only_what_it_wrote() {
         "/api/v1/auth/person/session",
         json!({ "ticket": ticket }),
     );
-    let resp = app.clone().oneshot(open).await.unwrap();
+    // The box's seat proxy redeems with this host's admin token.
+    let resp = app
+        .clone()
+        .oneshot(with_bearer(open, "test-secret"))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let grant: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -431,14 +436,12 @@ async fn the_person_s_own_lane_writes_and_runs_only_what_it_wrote() {
 }
 
 /// On a person's own Linux account every write to plugins or emulators is refused, each group
-/// with its sentence; every read, and a catalog refresh, passes.
+/// with its code; every read, and a catalog refresh, passes.
 #[test]
 fn a_person_s_own_linux_account_refuses_every_plugin_and_emulator_write() {
     use crate::mgmt::own_account::refusal;
-    let plugins = Some("Plugins don't run on a profile that uses an existing Linux account yet.");
-    let emulators = Some(
-        "The console doesn't manage emulators inside a profile that uses an existing Linux account.",
-    );
+    let plugins = Some("plugins_own_account");
+    let emulators = Some("emulators_own_account");
     let writes = [
         (Method::POST, "/api/v1/store/install", plugins),
         (Method::POST, "/api/v1/store/uninstall", plugins),
@@ -465,7 +468,7 @@ fn a_person_s_own_linux_account_refuses_every_plugin_and_emulator_write() {
         ),
     ];
     for (method, path, why) in writes {
-        assert_eq!(refusal(&method, path).map(|r| r.1), why, "{method} {path}");
+        assert_eq!(refusal(&method, path).map(|r| r.0), why, "{method} {path}");
     }
     for (method, path) in [
         (Method::GET, "/api/v1/store/catalog"),
@@ -513,6 +516,8 @@ fn the_table_refuses_what_the_groups_did_and_the_rest_of_what_runs_code() {
     const NEWLY_REFUSED: &[(&str, &str)] = &[
         ("DELETE", "/api/v1/library/provider/{provider}"),
         ("DELETE", "/api/v1/plugins/{id}"),
+        ("POST", "/api/v1/game/handoff"),
+        ("POST", "/api/v1/game/handoff/{token}"),
         ("POST", "/api/v1/game/holds/{token}/release"),
         ("POST", "/api/v1/plugins/logs"),
         ("PUT", "/api/v1/library/provider/{provider}"),
@@ -525,7 +530,7 @@ fn the_table_refuses_what_the_groups_did_and_the_rest_of_what_runs_code() {
     for (path, ops) in doc["paths"].as_object().unwrap() {
         for method in ops.as_object().unwrap().keys() {
             let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
-            let now = refusal(&method, path).map(|(code, _)| code);
+            let now = refusal(&method, path).map(|said| said.0);
             let before = refused_by_group(&method, path);
             if now != before {
                 assert_eq!(before, None, "{method} {path}: refused differently");
