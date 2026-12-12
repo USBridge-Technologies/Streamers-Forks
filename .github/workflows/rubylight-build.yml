@@ -119,9 +119,14 @@ jobs:
         if: inputs.tag != ''
         uses: ./.github/actions/windows-sign
         with:
-          # Only sign butterpollo.exe (1 signature) to conserve Azure Artifact Signing quota;
-          # USBridge agent runs butterpollo.exe directly from the portable zip with MttVDD + USB broker.
-          files: ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/butterpollo.exe
+          # Sign butterpollo.exe and its 4 self-built runtime DLLs (5 files total instead of ~18)
+          # so Windows/AV never flags unsigned DLLs while conserving Azure signing quota.
+          files: |
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/butterpollo.exe
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/avcodec-62.dll
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/avutil-60.dll
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/libopus-0.dll
+            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/libpyrowave-shared-1.dll
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
