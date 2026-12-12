@@ -36,7 +36,6 @@ extern "C" {
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
 #include "thread_pool.h"
-#include "usbridge.h"
 #include "utility.h"
 
 // Win32 WHEEL_DELTA constant
@@ -185,7 +184,8 @@ namespace input {
   };
 
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
-  static std::array<std::uint8_t, 5> mouse_press {};
+  // Indexed by the Moonlight button ID (BUTTON_LEFT = 1 through BUTTON_X2 = 5); slot 0 is unused.
+  static std::array<std::uint8_t, BUTTON_X2 + 1> mouse_press {};
 
   static platf::input_t platf_input;
 #ifdef SUNSHINE_TESTS
@@ -313,32 +313,6 @@ namespace input {
     ):
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)} {
-      bind_usbridge_rumble();
-    }
-
-    /**
-     * @brief Send the rumble of a pad the USBridge USB broker built to the current feedback queue.
-     */
-    void bind_usbridge_rumble() {
-      usbridge::session_t::feedback_t fb;
-      fb.rumble = [queue = feedback_queue](std::uint8_t slot, std::uint16_t low, std::uint16_t high) {
-        queue->raise(platf::gamepad_feedback_msg_t::make_rumble(slot, low, high));
-      };
-      fb.light = [queue = feedback_queue](std::uint8_t slot, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-        queue->raise(platf::gamepad_feedback_msg_t::make_rgb_led(slot, r, g, b));
-      };
-      fb.motion = [queue = feedback_queue](std::uint8_t slot, std::uint16_t rate) {
-        // Both sensors, as Sunshine asks for a virtual DualShock 4's.
-        queue->raise(platf::gamepad_feedback_msg_t::make_motion_event_state(slot, LI_MOTION_TYPE_ACCEL, rate));
-        queue->raise(platf::gamepad_feedback_msg_t::make_motion_event_state(slot, LI_MOTION_TYPE_GYRO, rate));
-      };
-      fb.triggers = [queue = feedback_queue](std::uint8_t slot, std::uint8_t flags, std::uint8_t type_left, std::uint8_t type_right, const std::array<std::uint8_t, 10> &left, const std::array<std::uint8_t, 10> &right) {
-        queue->raise(platf::gamepad_feedback_msg_t::make_adaptive_triggers(slot, flags, type_left, type_right, left, right));
-      };
-      fb.packet = [queue = feedback_queue](std::uint8_t slot, std::uint8_t channel, std::uint16_t type, std::vector<std::uint8_t> payload) {
-        queue->raise(platf::gamepad_feedback_msg_t::make_usbridge_packet(slot, channel, type, std::move(payload)));
-      };
-      usb_broker.set_feedback(std::move(fb));
     }
 
     // Keep track of alt+ctrl+shift key combo
@@ -353,7 +327,6 @@ namespace input {
 
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
     platf::feedback_queue_t feedback_queue;  ///< Queue used to deliver controller feedback to the platform backend.
-    usbridge::session_t usb_broker;  ///< This client's raw HID devices and gamepads on the USBridge USB broker.
 
     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
     std::mutex input_queue_lock;  ///< Input queue lock.
@@ -464,7 +437,6 @@ namespace input {
   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
-    input->bind_usbridge_rumble();
 
     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
       auto &gamepad = input->gamepads[client_index];
@@ -497,8 +469,14 @@ namespace input {
 
     switch (keyCode) {
       case 0x4E /* VKEY_N */:
-        display_cursor = !display_cursor;
-        return 1;
+        {
+          // Toggle atomically so concurrent shortcut presses each take effect.
+          bool visible = display_cursor.load();
+          while (!display_cursor.compare_exchange_weak(visible, !visible)) {
+            // A failed comparison refreshes visible for the next attempt.
+          }
+          return 1;
+        }
     }
 
     return 0;
@@ -783,6 +761,31 @@ namespace input {
   }
 
   /**
+   * @brief Turn a point on a rotated output into the output's own orientation.
+   * @details A rotated output is captured in its native orientation, so a point read off the stream is in that
+   * orientation. Absolute input targets the output's logical (rotated) coordinates.
+   *
+   * @param point Point relative to the output's top-left corner, in the output's native orientation.
+   * @param output Output geometry; `logical_width` and `logical_height` are the rotated logical size.
+   * @return The point relative to the output's top-left corner, in its logical orientation.
+   */
+  std::pair<float, float> rotate_to_output(const std::pair<float, float> &point, const platf::touch_port_t &output) {
+    const auto [x, y] = point;
+    const auto width = static_cast<float>(output.logical_width);
+    const auto height = static_cast<float>(output.logical_height);
+    switch (output.transform) {
+      case 1:  // 90
+        return {width - y, x};
+      case 2:  // 180
+        return {width - x, height - y};
+      case 3:  // 270
+        return {y, height - x};
+      default:
+        return point;
+    }
+  }
+
+  /**
    * @brief Convert stream touch geometry to platform pointer bounds.
    *
    * @param touch_port Stream touch geometry.
@@ -949,7 +952,8 @@ namespace input {
 
     auto &touch_port = input->touch_port;
 
-    platf::abs_mouse(platf_input, platform_touch_port(touch_port), tpcoords->first, tpcoords->second);
+    const auto [x_out, y_out] = rotate_to_output({tpcoords->first - touch_port.offset_x, tpcoords->second - touch_port.offset_y}, touch_port);
+    platf::abs_mouse(platf_input, platform_touch_port(touch_port), x_out + touch_port.offset_x, y_out + touch_port.offset_y);
   }
 
   /**
@@ -1163,11 +1167,6 @@ namespace input {
       return;
     }
 #endif
-    // usbridge: under the USBridge agent the keyboard is the USB broker's, typed the same way
-    // for every streamer; this host's injector only while the broker can't be reached.
-    if (usbridge::keyboard_key(key_code, !release)) {
-      return;
-    }
     platf::keyboard_update(platf_input, key_code, release, flags, extended);
   }
 
@@ -1391,10 +1390,6 @@ namespace input {
     }
 
     int size = util::endian::big(packet->header.size) - sizeof(packet->header.magic);
-    // usbridge: the broker types text as RustShine does (see emit_keyboard_update).
-    if (size > 0 && usbridge::keyboard_text(packet->text, static_cast<std::size_t>(size))) {
-      return;
-    }
     platf::unicode(platf_input, packet->text, size);
   }
 
@@ -1445,20 +1440,15 @@ namespace input {
    * @param packet The controller arrival packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_ARRIVAL_PACKET packet) {
-    // usbridge: the arrival tells the broker which pad to build; it appears with its first state.
-    if (config::input.controller && usbridge::pads_via_broker()) {
-      input->usb_broker.pad_arrival(packet->controllerNumber, packet->type, util::endian::little(packet->capabilities), util::endian::little(packet->supportedButtonFlags));
-      return;
-    }
     if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return;
     }
 
-    platf::gamepad_arrival_t arrival {
+    const auto arrival = platf::decode_gamepad_arrival(
       packet->type,
       util::endian::little(packet->capabilities),
-      util::endian::little(packet->supportedButtonFlags),
-    };
+      util::endian::little(packet->supportedButtonFlags)
+    );
     static_cast<void>(alloc_gamepad(input, packet->controllerNumber, arrival));
   }
 
@@ -1604,10 +1594,6 @@ namespace input {
    * @param packet The controller touch packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_TOUCH_PACKET packet) {
-    if (config::input.controller && usbridge::pads_via_broker()) {
-      input->usb_broker.pad_touch(packet->controllerNumber, packet->eventType, util::endian::little(packet->pointerId), from_clamped_netfloat(packet->x, 0.0f, 1.0f), from_clamped_netfloat(packet->y, 0.0f, 1.0f));
-      return;
-    }
     if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return;
     }
@@ -1641,10 +1627,6 @@ namespace input {
    * @param packet The controller motion packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_MOTION_PACKET packet) {
-    if (config::input.controller && usbridge::pads_via_broker()) {
-      input->usb_broker.pad_motion(packet->controllerNumber, packet->motionType, from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->z));
-      return;
-    }
     if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return;
     }
@@ -1677,10 +1659,6 @@ namespace input {
    * @param packet The controller battery packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_BATTERY_PACKET packet) {
-    if (config::input.controller && usbridge::pads_via_broker()) {
-      input->usb_broker.pad_battery(packet->controllerNumber, packet->batteryState, packet->batteryPercentage);
-      return;
-    }
     if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return;
     }
@@ -1712,36 +1690,7 @@ namespace input {
    * @param packet Protocol packet being processed.
    */
   void passthrough(std::shared_ptr<input_t> &input, PNV_MULTI_CONTROLLER_PACKET packet) {
-    if (!config::input.controller) {
-      return;
-    }
-
-    // usbridge: under the USBridge agent the pad is the USB broker's, a virtual pad on a USB/IP
-    // port, not one of the injectors below -- whatever gamepad_driver says, since that only picks
-    // among those injectors.
-    if (usbridge::pads_via_broker()) {
-      for (int slot = 0; slot < usbridge::MAX_PADS; ++slot) {
-        if (!(packet->activeGamepadMask & (1 << slot))) {
-          input->usb_broker.pad_gone(static_cast<std::uint8_t>(slot));
-        }
-      }
-      const int slot = packet->controllerNumber;
-      if (slot >= 0 && slot < usbridge::MAX_PADS && (packet->activeGamepadMask & (1 << slot))) {
-        input->usb_broker.pad_state(
-          static_cast<std::uint8_t>(slot),
-          static_cast<std::uint32_t>(packet->buttonFlags) | (static_cast<std::uint32_t>(packet->buttonFlags2) << 16),
-          packet->leftTrigger,
-          packet->rightTrigger,
-          packet->leftStickX,
-          packet->leftStickY,
-          packet->rightStickX,
-          packet->rightStickY
-        );
-      }
-      return;
-    }
-
-    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       return;
     }
 
@@ -1753,23 +1702,17 @@ namespace input {
 
     auto &gamepad = input->gamepads[packet->controllerNumber];
 
-    // If this is an event for a new gamepad, create the gamepad now. Ideally, the client would
-    // send a controller arrival instead of this but it's still supported for legacy clients.
-    if ((packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id < 0) {
-      if (alloc_gamepad(input, packet->controllerNumber, {}) < 0) {
-        return;
+    if (!(packet->activeGamepadMask & (1 << packet->controllerNumber))) {
+      // A new connection can clear an unused slot to remove a retained gamepad.
+      if (gamepad.id >= 0) {
+        ::input::free_gamepad(platf_input, gamepad.id);
+        gamepad.id = -1;
       }
-    } else if (!(packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id >= 0) {
-      // If this is the final event for a gamepad being removed, free the gamepad and return.
-      ::input::free_gamepad(platf_input, gamepad.id);
-      gamepad.id = -1;
       return;
     }
 
-    // If this gamepad has not been initialized, ignore it.
-    // This could happen when platf::alloc_gamepad fails
-    if (gamepad.id < 0) {
-      BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
+    // A legacy client can send its first state before any controller arrival.
+    if (gamepad.id < 0 && alloc_gamepad(input, packet->controllerNumber, {}) < 0) {
       return;
     }
 
@@ -1918,9 +1861,6 @@ namespace input {
         return validate_fixed_input_packet<SS_CONTROLLER_MOTION_PACKET>(packet, declared_size);
       case SS_CONTROLLER_BATTERY_MAGIC:
         return validate_fixed_input_packet<SS_CONTROLLER_BATTERY_PACKET>(packet, declared_size);
-      case usbridge::RAW_HID_MAGIC:
-        // usbridge: the chunk's own length must fit in what the packet declares.
-        return usbridge::raw_hid_frame_size(packet.data() + sizeof(NV_INPUT_HEADER), declared_size - sizeof(header.magic)) != 0;
       default:
         return true;
     }
@@ -2337,17 +2277,6 @@ namespace input {
       case SS_CONTROLLER_BATTERY_MAGIC:
         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
         break;
-      case usbridge::RAW_HID_MAGIC:
-        // usbridge: a chunk of the client's HID device (sent only after our feature flag in
-        // rtsp.cpp). The body goes to the USB broker as it is; the broker rebuilds the device.
-        {
-          const auto *body = entry.data() + sizeof(NV_INPUT_HEADER);
-          const auto size = usbridge::raw_hid_frame_size(body, util::endian::big(payload->size) - sizeof(payload->magic));
-          if (size != 0) {
-            input->usb_broker.raw_hid(body, size);
-          }
-        }
-        break;
     }
     return true;
   }
@@ -2472,8 +2401,6 @@ namespace input {
     reset_mouse_buttons();
     reset_keyboard_keys();
     reset_gamepads(input);
-    // usbridge: the client is gone; closing the connection unplugs its devices on the broker.
-    input->usb_broker.close();
   }
 
   /**
@@ -2567,12 +2494,9 @@ namespace input {
         key_press_repeat_id = nullptr;
         reset_mouse_buttons();
         reset_keyboard_keys();
-#ifndef _WIN32
-        // Windows has no libvirtualhid devices to recreate (src/platform/windows/input.cpp).
         auto &context = platf::virtualhid::get_input_context(platf_input);
         context.refresh_keyboard();
         context.refresh_mouse();
-#endif
       }
     });
   }
@@ -2678,6 +2602,18 @@ namespace input {
       ::input::passthrough(input, &packet);
     }
 
+    void send_absolute_mouse_packet(std::shared_ptr<input_t> &input, std::int16_t x, std::int16_t y, std::int16_t width, std::int16_t height) {
+      NV_ABS_MOUSE_MOVE_PACKET packet {};
+      packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+      packet.header.magic = util::endian::little<std::uint32_t>(MOUSE_MOVE_ABS_MAGIC);
+      packet.x = util::endian::big(x);
+      packet.y = util::endian::big(y);
+      packet.width = util::endian::big(width);
+      packet.height = util::endian::big(height);
+
+      ::input::passthrough(input, &packet);
+    }
+
     void reset_keyboard_state() {
       task_pool.cancel(key_press_repeat_id);
       key_press_repeat_id = nullptr;
@@ -2686,6 +2622,19 @@ namespace input {
 
     void release_held_keys() {
       reset_keyboard_keys();
+    }
+
+    void send_mouse_button_packet(std::shared_ptr<input_t> &input, std::uint8_t button, bool release) {
+      NV_MOUSE_BUTTON_PACKET packet {};
+      packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+      packet.header.magic = util::endian::little<std::uint32_t>(release ? MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 : MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5);
+      packet.button = button;
+
+      ::input::passthrough(input, &packet);
+    }
+
+    void release_held_mouse_buttons() {
+      reset_mouse_buttons();
     }
 
     bool is_valid_input_packet(std::span<const std::uint8_t> packet) {

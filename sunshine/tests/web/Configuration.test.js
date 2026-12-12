@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 
+import configTabs from '../../src_assets/common/assets/web/configs/config_tabs.json'
 import DisplayDeviceOptions from '../../src_assets/common/assets/web/configs/tabs/audiovideo/DisplayDeviceOptions.vue'
 import Advanced from '../../src_assets/common/assets/web/configs/tabs/Advanced.vue'
 import General from '../../src_assets/common/assets/web/configs/tabs/General.vue'
@@ -133,6 +134,26 @@ describe('network configuration', () => {
   })
 })
 
+describe('legacy codec configuration', () => {
+  it.each(['mpeg2_mode', 'h263p_mode'])('loads the default and updates %s for each advertised mode', async key => {
+    const config = structuredClone(configTabs.find(tab => tab.id === 'advanced').options)
+    const wrapper = mount(Advanced, {
+      props: { platform: 'linux', config },
+      global: globalOptions,
+    })
+    const select = wrapper.get(`#${key}`)
+
+    expect(config[key]).toBe(0)
+    expect(select.element.value).toBe('0')
+    expect(select.findAll('option').map(option => option.attributes('value'))).toEqual(['0', '1', '2'])
+
+    for (const value of ['2', '1', '0']) {
+      await select.setValue(value)
+      expect(config[key]).toBe(value)
+    }
+  })
+})
+
 describe('FEC configuration', () => {
   it.each([0, 1, 20, 99, 100])('accepts %i percent and updates the configuration', async percentage => {
     const config = { fec_percentage: 20 }
@@ -189,8 +210,7 @@ describe('gamepad input configuration', () => {
   it.each(['freebsd', 'linux', 'macos', 'windows'])('offers all profiles and automatic detection on %s', platform => {
     const wrapper = mountInputs(platform, platform === 'windows' ? 'virtualhid' : '')
 
-    // usbridge: the backend choice is macOS only; Windows pads are the USB broker's.
-    expect(wrapper.find('#gamepad_driver').exists()).toBe(platform === 'macos')
+    expect(wrapper.find('#gamepad_driver').exists()).toBe(platform === 'windows' || platform === 'macos')
     expect(wrapper.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
       'auto', 'generic', 'x360', 'xone', 'xseries', 'ds4', 'ds5', 'switch',
     ])
@@ -211,7 +231,7 @@ describe('gamepad input configuration', () => {
     expect(disabled.find('#mouse').exists()).toBe(true)
   })
 
-  it.each(['macos'])('offers None to disable gamepads on %s', async platform => {
+  it.each(['macos', 'windows'])('offers None to disable gamepads on %s', async platform => {
     const wrapper = mountInputs(platform)
 
     const backend = wrapper.get('#gamepad_driver')
@@ -226,5 +246,16 @@ describe('gamepad input configuration', () => {
     expect(wrapper.find('#back_button_timeout').exists()).toBe(false)
     expect(wrapper.find('#keyboard').exists()).toBe(true)
     expect(wrapper.find('#mouse').exists()).toBe(true)
+  })
+
+  it('limits Windows ViGEmBus to Xbox 360 and DualShock 4', async () => {
+    const wrapper = mountInputs('windows', 'virtualhid', 'xone')
+
+    await wrapper.get('#gamepad_driver').setValue('vigembus')
+
+    expect(wrapper.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
+      'auto', 'x360', 'ds4',
+    ])
+    expect(wrapper.get('#gamepad').element.value).toBe('auto')
   })
 })

@@ -7,12 +7,13 @@
 #include "../tests_common.h"
 #if defined(SUNSHINE_TRAY) && SUNSHINE_TRAY >= 1
   #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-    #include "third-party/tray/tests/notification_utils.h"
-    #include "third-party/tray/tests/screenshot_utils.h"
+    #include "notification_utils.h"
+    #include "screenshot_utils.h"
   #endif
 #endif
 
 // standard includes
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -213,8 +214,24 @@ namespace {
     EXPECT_STREQ(tray_data.tooltip, tooltip);
     EXPECT_STREQ(tray_data.notification_title, notification_title);
     EXPECT_STREQ(tray_data.notification_text, notification_text);
+  #ifdef __APPLE__
+    EXPECT_EQ(tray_icon_is_template(), 1);
+  #endif
     if (notification_icon_index.has_value()) {
+  #ifdef __APPLE__
+      constexpr std::array colored_icon_names {
+        "logo-sunshine.svg",
+        "sunshine-locked.svg",
+        "sunshine-playing.svg",
+        "sunshine-pausing.svg",
+      };
+      ASSERT_NE(tray_data.notification_icon, nullptr);
+      const std::filesystem::path notification_icon {tray_data.notification_icon};
+      EXPECT_EQ(notification_icon.filename(), colored_icon_names[*notification_icon_index]);
+      EXPECT_TRUE(std::filesystem::is_regular_file(notification_icon));
+  #else
       EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[*notification_icon_index]);
+  #endif
     } else {
       EXPECT_EQ(tray_data.notification_icon, nullptr);
     }
@@ -351,6 +368,20 @@ TEST_F(SystemTrayTest, LeftClickUsesNativeMacOSMenu) {
   EXPECT_STREQ(tray_data.menu[0].text, "Open Sunshine");
   EXPECT_FALSE(system_tray::tray_initialized_for_testing());
 }
+
+/**
+ * @brief Verify macOS menu bar paths and the independently packaged monochrome lock.
+ */
+TEST_F(SystemTrayTest, UsesMonochromeMacOSMenuBarArtwork) {
+  const auto &tray_data = system_tray::tray_data_for_testing();
+  ASSERT_EQ(tray_data.iconPathCount, 5);
+  EXPECT_EQ(std::filesystem::path {tray_data.allIconPaths[0]}.filename(), "macos-tray-sunshine.svg");
+  EXPECT_EQ(std::filesystem::path {tray_data.allIconPaths[1]}.filename(), "sunshine-locked.svg");
+  EXPECT_EQ(std::filesystem::path {tray_data.allIconPaths[2]}.filename(), "macos-tray-playing.svg");
+  EXPECT_EQ(std::filesystem::path {tray_data.allIconPaths[3]}.filename(), "macos-tray-pausing.svg");
+  const auto lock_asset = std::filesystem::path {SUNSHINE_ASSETS_DIR} / "web" / "images" / "macos-tray-locked.svg";
+  EXPECT_TRUE(std::filesystem::is_regular_file(lock_asset)) << lock_asset;
+}
   #endif
 
   #ifdef _WIN32
@@ -416,29 +447,40 @@ TEST_F(SystemTrayTest, PreparesLicensedVirtualHidMenuBeforeInitialization) {
   EXPECT_STREQ(license_menu[3].text, "Machine activation limit: Not reported");
 }
 
-// usbridge: Windows has no gamepad backend to choose or license (the pads are the USB broker's).
-TEST_F(SystemTrayTest, DoesNotPromptForAGamepadBackend) {
+TEST_F(SystemTrayTest, PromptsForUnsetGamepadDriverEvenWhenLicensed) {
   lvh::LicenseStatus license;
   license.service_available = true;
   license.state = lvh::LicenseState::licensed;
   config::input.gamepad_driver.clear();
 
-  system_tray::update_tray_virtualhid_license(license, true);
+  system_tray::update_tray_virtualhid_license(license, false);
 
   const auto &tray_data = system_tray::tray_data_for_testing();
-  EXPECT_EQ(tray_data.notification_title, nullptr);
-  EXPECT_EQ(tray_data.notification_text, nullptr);
-  EXPECT_EQ(tray_data.notification_cb, nullptr);
+  EXPECT_STREQ(tray_data.notification_title, "Choose a Gamepad Backend");
+  EXPECT_STREQ(
+    tray_data.notification_text,
+    "Choose a gamepad backend in Input settings. Virtual HID Broker is a paid upgrade; ViGEmBus is limited and has reached end of life."
+  );
+  EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+  EXPECT_NE(tray_data.notification_cb, nullptr);
 }
 
-TEST_F(SystemTrayTest, DoesNotNotifyAboutTheVirtualHidDriver) {
+TEST_F(SystemTrayTest, NotifiesWhenVirtualHidDriverIsUnsupported) {
   const auto supported_versions = std::format(">= {}", LIBVIRTUALHID_MINIMUM_VERSION);
   system_tray::update_tray_virtualhid_driver(true, "2026.829.2338.54", false, supported_versions);  // NOSONAR(cpp:S1313): not an IP address
 
   const auto &tray_data = system_tray::tray_data_for_testing();
-  EXPECT_EQ(tray_data.notification_title, nullptr);
-  EXPECT_EQ(tray_data.notification_text, nullptr);
-  EXPECT_EQ(tray_data.notification_cb, nullptr);
+  const auto expected_notification = std::format(
+    "Installed Virtual HID Broker v2026.829.2338.54 is not supported by this version of Sunshine. Supported versions: {}. Restart Sunshine after updating. Click for instructions.",
+    supported_versions
+  );
+  EXPECT_STREQ(tray_data.notification_title, "Update Virtual HID Broker");
+  EXPECT_STREQ(tray_data.notification_text, expected_notification.c_str());
+  EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+  EXPECT_NE(tray_data.notification_cb, nullptr);
+
+  system_tray::resolve_tray_icon_paths_for_testing();
+  EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
 }
 
 TEST_F(SystemTrayTest, PreservesExistingNotificationWhenVirtualHidDriverIsUsable) {
@@ -462,6 +504,26 @@ TEST_F(SystemTrayTest, PreservesExistingNotificationWhenVirtualHidDriverIsUsable
   EXPECT_EQ(tray_data.notification_title, notification_title);
   EXPECT_EQ(tray_data.notification_text, notification_text);
   EXPECT_EQ(tray_data.notification_cb, notification_callback);
+}
+
+TEST_F(SystemTrayTest, VigembusSelectionSuppressesVirtualHidNotifications) {
+  lvh::LicenseStatus license;
+  license.service_available = true;
+  license.state = lvh::LicenseState::invalid;
+  config::input.gamepad_driver = config::GAMEPAD_DRIVER_VIGEMBUS;
+
+  system_tray::update_tray_virtualhid_license(license, true);
+
+  const auto &tray_data = system_tray::tray_data_for_testing();
+  EXPECT_EQ(tray_data.notification_title, nullptr);
+  EXPECT_EQ(tray_data.notification_text, nullptr);
+  EXPECT_EQ(tray_data.notification_cb, nullptr);
+
+  const auto supported_versions = std::format(">= {}", LIBVIRTUALHID_MINIMUM_VERSION);
+  system_tray::update_tray_virtualhid_driver(true, "2026.829.2338.54", false, supported_versions);  // NOSONAR(cpp:S1313): not IP addresses
+  EXPECT_EQ(tray_data.notification_title, nullptr);
+  EXPECT_EQ(tray_data.notification_text, nullptr);
+  EXPECT_EQ(tray_data.notification_cb, nullptr);
 }
 
 TEST_F(SystemTrayTest, NoneSelectionSuppressesWindowsVirtualHidNotifications) {
@@ -506,8 +568,16 @@ TEST_P(UnlicensedVirtualHidTrayTest, PreparesMenuAndStartupNotification) {
   EXPECT_STREQ(license_menu[2].text, "Driver-backed keyboard, mouse, and gamepads are locked");
   EXPECT_STREQ(license_menu[3].text, service_available ? "License service: Available" : "License service: Unavailable");
   verify_virtualhid_actions_menu(license_menu);
-  // usbridge: no license notification on Windows, whatever the state.
-  EXPECT_EQ(tray_data.notification_title, nullptr);
+  EXPECT_STREQ(tray_data.notification_title, "Virtual HID Broker License");
+  EXPECT_STREQ(
+    tray_data.notification_text,
+    "Get or manage a license, or use the limited, end-of-life ViGEmBus driver."
+  );
+  EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+  EXPECT_NE(tray_data.notification_cb, nullptr);
+
+  system_tray::resolve_tray_icon_paths_for_testing();
+  EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
 
   system_tray::update_tray_virtualhid_license(license, false);
   EXPECT_EQ(tray_data.notification_title, nullptr);

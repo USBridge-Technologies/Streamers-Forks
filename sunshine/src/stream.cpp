@@ -4,6 +4,7 @@
  */
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
@@ -33,7 +34,6 @@
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
-#include "usbridge.h"
 #include "utility.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
@@ -414,7 +414,13 @@ namespace stream {
     //   broadcast_ctx_t refers to control_server_t
     // Therefore, iterate is implemented further down the source file
     /**
-     * @brief Visit each active control server session.
+     * @brief Service the control socket once and dispatch the resulting ENet event to its session.
+     *
+     * Every event refreshes the session's inbound inactivity deadline (`pingTimeout`). A connect event also
+     * configures the peer's ENet retry timeout, which is separate from that deadline. ENet's defaults are floors:
+     * the minimum is the larger of ENet's default minimum (5 s) and `ping_timeout`, so a short outage does not drop
+     * the client, and the maximum is the larger of ENet's default maximum (30 s) and `ping_timeout`. A
+     * `ping_timeout` below the defaults therefore never ends an active session earlier than ENet would.
      *
      * @param timeout Maximum time to wait for the operation.
      */
@@ -448,22 +454,6 @@ namespace stream {
      */
     int send(const std::string_view &payload, net::peer_t peer) {
       if (auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_RELIABLE); enet_peer_send(peer, 0, packet)) {
-        enet_packet_destroy(packet);
-
-        return -1;
-      }
-
-      return 0;
-    }
-
-    /**
-     * @brief usbridge: send a packet unreliably on `channel` (a pad's sound: late is worse than lost).
-     */
-    int send_unreliable(const std::string_view &payload, net::peer_t peer, std::uint8_t channel) {
-      if (channel >= peer->channelCount) {
-        return 0;
-      }
-      if (auto packet = enet_packet_create(payload.data(), payload.size(), 0); enet_peer_send(peer, channel, packet)) {
         enet_packet_destroy(packet);
 
         return -1;
@@ -800,7 +790,19 @@ namespace stream {
           }
           break;
         case ENET_EVENT_TYPE_CONNECT:
-          BOOST_LOG(info) << "CLIENT CONNECTED"sv;
+          {
+            BOOST_LOG(info) << "CLIENT CONNECTED"sv;
+            // Without this the peer keeps ENet's default timeout (5 s minimum), so a short network outage
+            // drops the client even though the session itself tolerates ping_timeout. Extend ENet's retry
+            // window when the session's inactivity timeout needs more time; never shorten ENet's defaults.
+            const auto ping_timeout = static_cast<enet_uint32>(config::stream.ping_timeout.count());
+            enet_peer_timeout(
+              event.peer,
+              0,
+              std::max<enet_uint32>(ENET_PEER_TIMEOUT_MINIMUM, ping_timeout),
+              std::max<enet_uint32>(ENET_PEER_TIMEOUT_MAXIMUM, ping_timeout)
+            );
+          }
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
@@ -1150,25 +1152,6 @@ namespace stream {
         encrypted_payload;
 
       payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::usbridge_packet) {
-      // usbridge: the USB broker's ready packet of a pad's sound (haptics, speaker).
-      constexpr std::size_t max_payload = 1024;
-      if (!msg.usbridge_payload || msg.usbridge_payload->size() > max_payload) {
-        return -1;
-      }
-      std::array<std::uint8_t, sizeof(control_header_v2) + max_payload> plaintext;
-      const auto size = msg.usbridge_payload->size();
-      auto header = (control_header_v2 *) plaintext.data();
-      header->type = util::endian::little(msg.data.usbridge_packet.packet_type);
-      header->payloadLength = util::endian::little(static_cast<std::uint16_t>(size));
-      std::copy_n(msg.usbridge_payload->data(), size, plaintext.data() + sizeof(control_header_v2));
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-      auto packet = encode_control(session, std::string_view((const char *) plaintext.data(), sizeof(control_header_v2) + size), encrypted_payload);
-      if (session->broadcast_ref->control_server.send_unreliable(packet, session->control.peer, msg.data.usbridge_packet.channel)) {
-        return -1;
-      }
-      return 0;
     } else {
       BOOST_LOG(error) << "Unknown gamepad feedback message type"sv;
       return -1;
@@ -1284,17 +1267,11 @@ namespace stream {
       auto &cipher = session->control.cipher;
       auto &iv = session->control.legacy_input_enc_iv;
       if (cipher.decrypt(tagged_cipher, plaintext, &iv)) {
-        // A tag failure here almost always means this is a stray/reordered
-        // UDP packet from a *previous* session's control stream, encrypted
-        // with that session's key, arriving just after a fast reconnect
-        // (e.g. a client-initiated codec switch) -- not an attack against
-        // this session, which is already authenticated via the paired RTSP
-        // launch flow. Ending the whole session (and, downstream, the video
-        // pipeline that hasn't even started encoding yet) over one
-        // undecryptable control packet is disproportionate: drop it and
-        // keep going, the same way a single lost/corrupt packet on any
-        // other channel wouldn't take down the stream.
-        BOOST_LOG(warning) << "Failed to verify tag on legacy input packet, dropping it"sv;
+        // something went wrong :(
+
+        BOOST_LOG(error) << "Failed to verify tag"sv;
+
+        session::stop(*session);
         return;
       }
 
@@ -1345,16 +1322,11 @@ namespace stream {
 
       std::vector<uint8_t> plaintext;
       if (cipher.decrypt(tagged_cipher, plaintext, &iv)) {
-        // See the identical comment in the IDX_INPUT_DATA handler above --
-        // this fires reliably on a fast client-initiated reconnect (e.g.
-        // switching codec) when a control packet from the just-torn-down
-        // previous session's ENet stream is still in flight and lands here
-        // encrypted with the old session's key. Previously this killed the
-        // brand new session via session::stop() before its video pipeline
-        // had even created an encoder, turning a single stray packet into a
-        // full "video never starts" outage. Drop it and keep the session
-        // alive instead.
-        BOOST_LOG(warning) << "Failed to verify tag on control packet, dropping it"sv;
+        // something went wrong :(
+
+        BOOST_LOG(error) << "Failed to verify tag"sv;
+
+        session::stop(*session);
         return;
       }
 
@@ -1454,8 +1426,7 @@ namespace stream {
         break;
       }
 
-      // usbridge: a pad's sound goes out as it comes, not in 150 ms bursts.
-      server->iterate(usbridge::sound_active() ? 5ms : 150ms);
+      server->iterate(150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1647,6 +1618,58 @@ namespace stream {
     recvThread(ctx);
     observer.join();
     return matched;
+  }
+
+  /**
+   * @brief Accept a loopback ENet client on a test control server and read the retry timeout it configured.
+   *
+   * Registers one session with session-ID matching, binds the control server to an ephemeral loopback port and
+   * services a local ENet client with the matching connect data until `control_server_t::iterate()` accepts it.
+   *
+   * @return Minimum and maximum ENet retry timeout of the accepted server peer in milliseconds, or `std::nullopt`
+   *         when no peer was accepted within two seconds.
+   */
+  std::optional<std::pair<std::uint32_t, std::uint32_t>> test_accepted_peer_timeout() {
+    constexpr std::uint32_t connect_data = 0x5E551D01;
+
+    auto session = std::make_unique<session_t>();
+    session->config.mlFeatureFlags = ML_FF_SESSION_ID_V1;
+    session->control.connect_data = connect_data;
+
+    control_server_t server;
+    if (server.bind(net::af_e::IPV4, 0)) {
+      return std::nullopt;
+    }
+    {
+      auto lg = server._sessions.lock();
+      server._sessions->push_back(session.get());
+    }
+
+    net::host_t client {enet_host_create(AF_INET, nullptr, 1, 1, 0, 0)};
+    if (!client) {
+      return std::nullopt;
+    }
+    // Keep the bound IPv4 address and port and replace only the wildcard host with loopback.
+    ENetAddress address = server._host->address;
+    reinterpret_cast<sockaddr_in *>(&address.address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (!enet_host_connect(client.get(), &address, 1, connect_data)) {
+      return std::nullopt;
+    }
+
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> timeout;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!timeout && std::chrono::steady_clock::now() < deadline) {
+      ENetEvent event;
+      enet_host_service(client.get(), &event, 10);
+      server.iterate(10ms);
+      if (session->control.peer) {
+        timeout = std::pair {session->control.peer->timeoutMinimum, session->control.peer->timeoutMaximum};
+      }
+    }
+
+    auto lg = server._peer_to_session.lock();
+    server._peer_to_session->clear();
+    return timeout;
   }
 #endif
 
@@ -1977,7 +2000,7 @@ namespace stream {
    */
   void audioBroadcastThread(udp::socket &sock) {
     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
-    auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+    auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets, audio::max_queued_packets);
 
     audio_packet_t audio_packet;
     fec::rs_t rs {reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS)};
@@ -2159,7 +2182,7 @@ namespace stream {
     broadcast_shutdown_event->raise(true);
 
     auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets, audio::max_queued_packets);
 
     // Minimize delay stopping video/audio threads
     video_packets->stop();

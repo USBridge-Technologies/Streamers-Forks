@@ -35,6 +35,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/globals.h"
 #include "src/input.h"
 #include "src/platform/virtualhid_input.h"
 
@@ -49,9 +50,6 @@ namespace input {
   void repeat_key(std::uint16_t key_code, std::uint8_t flags, std::byte synthetic_modifiers);
 }  // namespace input
 
-// The USBridge fork's Windows input has no libvirtualhid keyboard to record into
-// (src/platform/windows/input.cpp sends keys with SendInput).
-#ifndef _WIN32
 namespace {
   using namespace std::chrono_literals;
 
@@ -66,6 +64,7 @@ namespace {
   constexpr std::uint16_t VKEY_SPACE = 0x20;
   constexpr std::uint16_t VKEY_A = 0x41;
   constexpr std::uint16_t VKEY_B = 0x42;
+  constexpr std::uint16_t VKEY_N = 0x4E;
   constexpr std::uint16_t VKEY_Z = 0x5A;
   constexpr std::uint16_t VKEY_LWIN = 0x5B;
   constexpr std::uint16_t VKEY_RWIN = 0x5C;
@@ -681,6 +680,32 @@ TEST_F(KeyboardPassthroughTest, IgnoresRepeatedPressesAndUnmatchedReleases) {
   EXPECT_TRUE(taken().empty());
 }
 
+TEST_F(KeyboardPassthroughTest, CursorShortcutTogglesSharedCaptureState) {
+  const bool original = display_cursor.exchange(true);
+  auto restore_cursor = util::fail_guard([original]() {
+    display_cursor = original;
+  });
+
+  constexpr auto modifiers = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
+  press(VKEY_LCONTROL, MODIFIER_CTRL);
+  press(VKEY_LMENU, MODIFIER_CTRL | MODIFIER_ALT);
+  press(VKEY_LSHIFT, modifiers);
+  taken();
+
+  press(VKEY_N, modifiers);
+  release(VKEY_N, modifiers);
+  EXPECT_FALSE(display_cursor.load());
+
+  press(VKEY_N, modifiers);
+  release(VKEY_N, modifiers);
+  EXPECT_TRUE(display_cursor.load());
+  EXPECT_TRUE(taken().empty());
+
+  release(VKEY_LSHIFT, MODIFIER_CTRL | MODIFIER_ALT);
+  release(VKEY_LMENU, MODIFIER_CTRL);
+  release(VKEY_LCONTROL);
+}
+
 TEST_F(KeyboardPassthroughTest, EmitsRemappedKeycodesFromKeybindings) {
   config::input.keybindings = {
     {VKEY_LWIN, VKEY_LMENU},
@@ -1066,4 +1091,3 @@ TEST_F(KeyboardPassthroughTest, ReleasesTheRemappedRightAltForKeyRightaltToKeyWi
 
   EXPECT_EQ(taken(), (std::vector<std::string> {released(VKEY_LWIN)}));
 }
-#endif

@@ -12,6 +12,7 @@ list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-misleading-indentation)
 # Disable warnings for Windows ARM64
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")
     list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-dll-attribute-on-redeclaration)  # Boost
+    list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-unknown-warning-option)  # ViGEmClient
     list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-unused-variable)  # Boost
 
     # Qt's static qwindows plugin and MinGW's Windowsapp import library both provide the
@@ -37,11 +38,16 @@ add_definitions(-DMINIUPNP_STATICLIB)
 add_subdirectory(tools)  # todo - this is temporary, only tools for Windows are needed, for now
 
 # nvidia
-include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvapi")
+CPMAddPackage(NAME nvapi DOWNLOAD_ONLY YES)
+include_directories(SYSTEM "${nvapi_SOURCE_DIR}")
 file(GLOB NVPREFS_FILES CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/third-party/nvapi/*.h"
+        "${nvapi_SOURCE_DIR}/*.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.h")
+
+# vigem
+CPMAddPackage(NAME vigemclient DOWNLOAD_ONLY YES)
+include_directories(SYSTEM "${vigemclient_SOURCE_DIR}/include")
 
 # sunshine icon
 if(NOT DEFINED SUNSHINE_ICON_PATH)
@@ -71,7 +77,11 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
-        "${CMAKE_SOURCE_DIR}/src/platform/windows/keylayout.h"
+        "${vigemclient_SOURCE_DIR}/src/ViGEmClient.cpp"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Client.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Common.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/Util.h"
+        "${vigemclient_SOURCE_DIR}/include/ViGEm/km/BusShared.h"
         ${NVPREFS_FILES})
 
 set(OPENSSL_LIBRARIES

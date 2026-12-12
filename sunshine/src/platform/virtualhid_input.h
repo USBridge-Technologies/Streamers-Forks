@@ -122,12 +122,14 @@ namespace platf::virtualhid {
    * @brief Return gamepad choices and runtime availability.
    *
    * @param runtime Runtime to probe.
+   * @param fallback_vigem_available Whether Windows ViGEm fallback can create gamepads.
    * @param virtualhid_licensed Whether the broker has a valid license.
    * @param require_license Whether this platform requires a broker license for gamepads.
    * @return Supported gamepad choices.
    */
   std::vector<supported_gamepad_t> supported_gamepads(
     lvh::Runtime *runtime,
+    bool fallback_vigem_available = false,
     bool virtualhid_licensed = true,
     bool require_license = false
   );
@@ -144,6 +146,38 @@ namespace platf::virtualhid {
     const lvh::BackendCapabilities &capabilities,
     std::string_view gamepad_driver,
     bool virtualhid_licensed
+  );
+
+  /**
+   * @brief Choose a manual, model, family or capability-based libvirtualhid profile.
+   * @param metadata Controller family, optional model and capabilities reported by the client.
+   * @param configured_gamepad Configured profile name or "auto".
+   * @param motion_as_ds4 Whether unknown motion-capable controllers should use a PlayStation profile.
+   * @param touchpad_as_ds4 Whether unknown touchpad-capable controllers should use a PlayStation profile.
+   * @return Configured profile name used for allocation.
+   */
+  std::string_view select_gamepad_profile(
+    const gamepad_arrival_t &metadata,
+    std::string_view configured_gamepad,
+    bool motion_as_ds4,
+    bool touchpad_as_ds4
+  );
+
+  /**
+   * @brief Decide whether ViGEmBus should be tried for a gamepad allocation.
+   *
+   * When Virtual HID Driver is unavailable or deliberately bypassed, ViGEmBus
+   * uses automatic selection for profiles it cannot represent directly.
+   *
+   * @param configured_gamepad Configured virtual gamepad profile.
+   * @param virtualhid_selected Whether Virtual HID Driver was selected for the allocation.
+   * @param gamepad_driver Configured Windows virtual gamepad driver policy.
+   * @return True when Sunshine should attempt the ViGEmBus fallback.
+   */
+  bool should_try_vigembus_fallback(
+    std::string_view configured_gamepad,
+    bool virtualhid_selected,
+    std::string_view gamepad_driver
   );
 
   /**
@@ -336,5 +370,21 @@ namespace platf::virtualhid {
    * @return True when controller touchpad or motion input should be advertised.
    */
   bool configured_gamepad_supports_controller_extensions();
+
+  /**
+   * @brief Determine the logind seat targeted by this Sunshine instance.
+   *
+   * @return Value of `XDG_SEAT`, or an empty string when it is unset.
+   */
+  std::string target_seat();
+
+  /**
+   * @brief Append a seat suffix to a virtual device name for multi-seat udev rules.
+   *
+   * @param base_name Device name advertised by the libvirtualhid profile.
+   * @param seat Target logind seat.
+   * @return `base_name` unchanged for an empty seat or `seat0`, otherwise `"<base_name> (<seat>)"`.
+   */
+  std::string device_name_for_seat(std::string_view base_name, std::string_view seat);
 
 }  // namespace platf::virtualhid

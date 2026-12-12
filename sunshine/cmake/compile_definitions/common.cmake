@@ -68,30 +68,7 @@ elseif(UNIX)
 endif()
 
 # libvirtualhid
-if(WIN32)
-    # USBridge fork: no Virtual HID Driver on Windows. src/platform/windows/input.cpp injects
-    # keyboard, mouse, touch and pen with Win32 APIs, and gamepads are the USBridge USB broker's
-    # (usbip-win2). Only libvirtualhid's platform-neutral core is built, with its "no backend" and
-    # "no license" stubs, so the shared config/web UI code still compiles; nothing talks to the
-    # driver, its broker service or the license server.
-    set(LIBVIRTUALHID_SRC "${CMAKE_SOURCE_DIR}/third-party/libvirtualhid/src")
-    add_library(libvirtualhid STATIC
-            "${LIBVIRTUALHID_SRC}/core/backend.cpp"
-            "${LIBVIRTUALHID_SRC}/core/gamepad_adapter.cpp"
-            "${LIBVIRTUALHID_SRC}/core/profiles.cpp"
-            "${LIBVIRTUALHID_SRC}/core/report.cpp"
-            "${LIBVIRTUALHID_SRC}/core/runtime.cpp"
-            "${LIBVIRTUALHID_SRC}/core/types.cpp"
-            "${LIBVIRTUALHID_SRC}/platform/license_unavailable.cpp"
-            "${LIBVIRTUALHID_SRC}/platform/unsupported_backend.cpp")
-    add_library(libvirtualhid::libvirtualhid ALIAS libvirtualhid)
-    target_include_directories(libvirtualhid
-            PUBLIC "${LIBVIRTUALHID_SRC}/include"
-            PRIVATE "${LIBVIRTUALHID_SRC}")
-    target_compile_features(libvirtualhid PUBLIC cxx_std_23)
-else()
-    add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libvirtualhid")
-endif()
+CPMGetPackage(libvirtualhid)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
 list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.h"
@@ -129,7 +106,9 @@ if(WIN32)
     # add_nvenc_sdk_implementation: args = `target_name`, `sdk_version`, `sdk_include_dir`
     function(add_nvenc_sdk_implementation target_name sdk_version sdk_include_dir)
         add_library(${target_name} OBJECT ${NVENC_IMPLEMENTATION_SOURCES})
-        target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
+        target_include_directories(${target_name} BEFORE PRIVATE
+                "${CMAKE_SOURCE_DIR}"
+                "${sdk_include_dir}")
         target_compile_definitions(${target_name} PRIVATE
                 NVENC_FACTORY_SUFFIX=${sdk_version}
                 NVENC_NAMESPACE=nvenc_${sdk_version}
@@ -154,13 +133,13 @@ endif()
 list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 
 set(SUNSHINE_TARGET_FILES
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Input.h"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Rtsp.h"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/RtspParser.c"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Video.h"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl/oblas_common.c"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl/oblas_lite.c"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/rs.c"
+        "${moonlight-common-c_SOURCE_DIR}/src/Input.h"
+        "${moonlight-common-c_SOURCE_DIR}/src/Rtsp.h"
+        "${moonlight-common-c_SOURCE_DIR}/src/RtspParser.c"
+        "${moonlight-common-c_SOURCE_DIR}/src/Video.h"
+        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl/oblas_common.c"
+        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl/oblas_lite.c"
+        "${moonlight-common-c_SOURCE_DIR}/nanors/rs.c"
         "${CMAKE_SOURCE_DIR}/src/upnp.cpp"
         "${CMAKE_SOURCE_DIR}/src/upnp.h"
         "${CMAKE_SOURCE_DIR}/src/cbs.cpp"
@@ -199,8 +178,6 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/video_colorspace.h"
         "${CMAKE_SOURCE_DIR}/src/input.cpp"
         "${CMAKE_SOURCE_DIR}/src/input.h"
-        "${CMAKE_SOURCE_DIR}/src/usbridge.cpp"
-        "${CMAKE_SOURCE_DIR}/src/usbridge.h"
         "${CMAKE_SOURCE_DIR}/src/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio.h"
         "${CMAKE_SOURCE_DIR}/src/platform/common.h"
@@ -232,15 +209,14 @@ list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_NAME="${SUNSHINE_PUBLISHER_N
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_WEBSITE="${SUNSHINE_PUBLISHER_WEBSITE}")
 list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PUBLISHER_ISSUE_URL="${SUNSHINE_PUBLISHER_ISSUE_URL}")
 
-include_directories(BEFORE "${CMAKE_SOURCE_DIR}")
-
 include_directories(
         BEFORE
         SYSTEM
         "${CMAKE_SOURCE_DIR}/third-party"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet/include"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors"
-        "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl"
+        "${moonlight-common-c_SOURCE_DIR}/enet/include"
+        "${moonlight-common-c_SOURCE_DIR}/nanors"
+        "${moonlight-common-c_SOURCE_DIR}/nanors/deps/obl"
+        "${SUNSHINE_DEPENDENCY_INCLUDE_DIR}"
         ${OPENSSL_INCLUDE_DIR}
         ${Opus_INCLUDE_DIR}
         ${FFMPEG_INCLUDE_DIRS}
