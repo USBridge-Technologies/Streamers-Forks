@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration "driver": the catalog of Rubylight's own
+  user-mode (UMDF IddCx) display driver, rust/drivers/rubylight-vdisplay.
+  The Windows workflow submits it when the package carries
+  drivers/rubylight-display, which rust/build.ps1 adds to every package.
+  Create it in SignPath before the first signed release, or that release
+  fails at signing.
+
+  The driver package is one INF, one DLL and the INF's CatalogFile. Windows
+  trusts a user-mode driver package through its signed catalog, and the
+  catalog holds the hash of every file the INF installs. So the order is the
+  one Microsoft documents (rust/release/sign-artifacts.ps1):
+
+    1. The "binaries" request signs the DLL (binaries.xml).
+    2. Inf2Cat makes the catalog from the INF and the signed DLL.
+    3. This request signs the catalog. It checks that the DLL is already
+       signed and names Rubylight, and leaves the INF and DLL unchanged.
+
+  Signing the DLL after step 2 would change bytes the catalog has hashed.
+  Kernel-mode drivers need Microsoft's attestation signature instead and
+  cannot be signed this way; IddCx display drivers run in user mode.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file-set product-name="Rubylight" product-version="${version}">
+      <include path="rubylight_vdisplay.dll" min-matches="0" max-matches="1" />
+      <include path="rubylight_vgamepad.dll" min-matches="0" max-matches="1" />
+      <for-each>
+        <authenticode-verify />
+      </for-each>
+    </pe-file-set>
+    <catalog-file path="rubylight_vdisplay.cat">
+      <authenticode-sign />
+    </catalog-file>
+    <catalog-file path="rubylight_vgamepad.cat">
+      <authenticode-sign />
+    </catalog-file>
+  </zip-file>
+</artifact-configuration>

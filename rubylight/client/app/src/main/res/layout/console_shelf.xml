@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One shelf of Home: a heading with its count and a chevron over a row of cards. ConsoleHomeAdapter fills it; the cards
+     scroll sideways on their own. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+    android:clipChildren="false" android:clipToPadding="false">
+    <include layout="@layout/console_shelf_head" />
+    <androidx.recyclerview.widget.RecyclerView android:id="@+id/shelf_cards"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:clipToPadding="false" android:clipChildren="false" android:overScrollMode="never"
+        android:paddingStart="8dp" android:paddingEnd="@dimen/shelf_keyline" android:focusable="false"
+        android:descendantFocusability="afterDescendants" />
+</LinearLayout>

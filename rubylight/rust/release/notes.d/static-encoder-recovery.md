@@ -1,0 +1,1 @@
+- **Recovery on a still screen.** Rubylight can recover if the encoder stops returning frames while the desktop is still. Once the encoder finishes its last frame, a scheduled repeat can go out as soon as it is due.

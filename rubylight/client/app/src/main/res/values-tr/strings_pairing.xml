@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pair_otp_title">Tek kullanımlık PIN ile eşleştir</string>
+    <string name="pair_otp_help">Bilgisayardaki PIN’i ve parolayı girin.\nPIN üç dakika sonra geçerliliğini yitirir.</string>
+    <string name="pair_otp_pin">Tek kullanımlık PIN</string>
+    <string name="pair_otp_passphrase">Parola</string>
+    <string name="pair_otp_invalid_pin">Bilgisayardaki dört haneli PIN’i girin.</string>
+    <string name="pair_otp_invalid_passphrase">Bilgisayarın parolasını girin (en az dört karakter).</string>
+    <string name="guide_title">Bilgisayarınıza bağlanın</string>
+    <string name="guide_text">Nightjar bu ağda Moonlight uyumlu bir yayın uygulaması çalıştıran bilgisayarları bulur. Sizinkini seçin, ardından bu cihazın gösterdiği PIN’i bilgisayarın ayarlarına veya web arayüzüne girin.</string>
+    <string name="guide_done">Anladım</string>
+    <string name="guide_troubleshooting">Yardım</string>
+</resources>

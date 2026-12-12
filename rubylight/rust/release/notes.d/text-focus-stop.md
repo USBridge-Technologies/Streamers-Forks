@@ -1,0 +1,1 @@
+- **Keyboard follows text fields after reconnecting.** Fixed a race that could keep the on-screen keyboard from opening in the next stream if you disconnected while focus was changing.

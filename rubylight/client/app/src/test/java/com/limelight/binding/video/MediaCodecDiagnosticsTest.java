@@ -1,0 +1,291 @@
+package com.limelight.binding.video;
+
+import android.app.Activity;
+import android.app.Application;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
+
+import com.limelight.preferences.PreferenceConfiguration;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowDisplayManager;
+import org.robolectric.util.ReflectionHelpers;
+import org.robolectric.util.ReflectionHelpers.ClassParameter;
+
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+
+import static org.junit.Assert.*;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 29, application = Application.class)
+public class MediaCodecDiagnosticsTest {
+    @Test
+    public void phaseTimingFollowsTheActiveDisplayModeAndDiscardsTheOldPhase() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.upscalingMode = UpscalingPolicy.Mode.OFF;
+            prefs.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, false, "", null);
+            Display display = activity.get().getWindowManager().getDefaultDisplay();
+            ReflectionHelpers.setField(renderer, "streamDisplay", display);
+            int activeMode = display.getMode().getModeId();
+            for (int hz : new int[] {120, 60, 90}) {
+                Display.Mode mode = ReflectionHelpers.callConstructor(Display.Mode.class,
+                        ClassParameter.from(int.class, activeMode), ClassParameter.from(int.class, 1080),
+                        ClassParameter.from(int.class, 1920), ClassParameter.from(float.class, (float) hz));
+                ShadowDisplayManager.setSupportedModes(display.getDisplayId(), mode);
+                ReflectionHelpers.setField(renderer, "vsyncTimeNs", 1000000000L);
+                DisplayManager.DisplayListener listener = ReflectionHelpers.getField(renderer, "displayListener");
+                listener.onDisplayChanged(display.getDisplayId());
+                assertEquals((long) (1000000000.0 / hz),
+                        (long) ReflectionHelpers.getField(renderer, "vsyncIntervalNs"));
+                assertEquals(0L, (long) ReflectionHelpers.getField(renderer, "vsyncTimeNs"));
+            }
+        }
+    }
+
+    @Test
+    public void latencyCaptureRotatesOnlyWhenNewCompletedFramesAreAvailable() throws Exception {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.upscalingMode = UpscalingPolicy.Mode.OFF;
+            prefs.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, false, "", null);
+            File capture = new File(activity.get().getFilesDir(), MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".tmp");
+            ReflectionHelpers.callInstanceMethod(renderer, "openLatencyCsv");
+            BufferedWriter writer = ReflectionHelpers.getField(renderer, "latencyCsv");
+            writer.flush();
+            try {
+                try (RandomAccessFile file = new RandomAccessFile(capture, "rw")) {
+                    file.setLength(MediaCodecTelemetry.MAX_LATENCY_CSV_BYTES);
+                }
+                // The renderer counts what it writes rather than asking the file system.
+                ReflectionHelpers.setField(renderer, "latencyCsvBytes", MediaCodecTelemetry.MAX_LATENCY_CSV_BYTES);
+                ReflectionHelpers.callInstanceMethod(renderer, "flushLatencyCsv");
+                assertEquals(MediaCodecTelemetry.MAX_LATENCY_CSV_BYTES, capture.length());
+
+                FrameLatencyStats stats = ReflectionHelpers.getField(renderer, "frameLatencyStats");
+                stats.onDecoderInput(1, 123, 1000000, 1500000, 2000000, (char) 0);
+                stats.discard(123, "stream_ended");
+                ReflectionHelpers.callInstanceMethod(renderer, "flushLatencyCsv");
+                String csv = new String(Files.readAllBytes(capture.toPath()), StandardCharsets.UTF_8);
+                assertTrue(csv.startsWith(FrameLatencyStats.CSV_HEADER));
+                assertTrue(csv.contains(",stream_ended,"));
+                assertTrue(capture.length() < 4096);
+            } finally {
+                ReflectionHelpers.callInstanceMethod(renderer, "closeLatencyCsv");
+            }
+        }
+    }
+
+    @Test
+    public void hdrRestartsReachProblemReportsAsSuchNotAsCodecFailures() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, true, "", null);
+            ReflectionHelpers.setField(renderer, "videoFormat", com.limelight.nvstream.jni.MoonBridge.VIDEO_FORMAT_H265_MAIN10);
+            java.util.concurrent.atomic.AtomicInteger recovery = ReflectionHelpers.getField(renderer, "codecRecoveryType");
+            byte[] metadata = new byte[26];
+            // The PC's display goes from SDR to HDR during the 10-bit stream; the decoder restarts once
+            // for it (metadata alone on a running HDR stream is a parameter instead).
+            ReflectionHelpers.setField(renderer, "currentHdrMode", Boolean.FALSE);
+            renderer.setHdrMode(true, metadata);
+            assertEquals("restart", 2, recovery.get());
+            assertTrue(com.limelight.LimeLog.getRedactedLog().contains("Decoder restart requested: HDR metadata"));
+            recovery.set(0);
+            renderer.setHdrMode(true, metadata);
+            assertEquals("The same report again needs no restart", 0, recovery.get());
+        }
+    }
+
+    @Test
+    public void av1FailureReportsFrameStagesInsteadOfPreSpsErrorAndRolloverKeepsPreviousCsv() throws Exception {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, true, "", null);
+            renderer.videoFormat = com.limelight.nvstream.jni.MoonBridge.VIDEO_FORMAT_AV1_MAIN8;
+            renderer.refreshRate = 60;
+            renderer.numVpsIn = 0;
+            renderer.numSpsIn = 0;
+            renderer.numPpsIn = 0;
+
+            String preIFrame = MediaCodecOverlayReport.formatRendererException(renderer, new RuntimeException("boom"), "\n");
+            assertTrue(preIFrame.startsWith("PreIFrameErrorFormat:"));
+
+            renderer.numFramesIn = 3;
+            String preConfig = MediaCodecOverlayReport.formatRendererException(renderer, new RuntimeException("boom"), "\n");
+            assertTrue(preConfig.startsWith("PreOutputConfigErrorFormat:"));
+
+            // a rollover right before stream end with empty .tmp must preserve .prev as the final CSV.
+            java.io.File files = activity.get().getFilesDir();
+            java.io.File prev = new java.io.File(files, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".prev");
+            java.io.File out = new java.io.File(files, MediaCodecDecoderRenderer.LATENCY_CSV_NAME);
+            prev.delete();
+            out.delete();
+            renderer.telemetry.openLatencyCsv();
+            java.nio.file.Files.write(prev.toPath(),
+                    (FrameLatencyStats.CSV_HEADER + "1,2,3\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            ReflectionHelpers.setField(renderer, "latencyCsvBytes", FrameLatencyStats.CSV_HEADER.length());
+            // Simulate stopLatencyThread final promotion when .tmp has only header.
+            renderer.telemetry.closeLatencyCsv();
+            java.io.File tmp = new java.io.File(files, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".tmp");
+            java.io.File source = ((Number) ReflectionHelpers.getField(renderer, "latencyCsvBytes")).longValue()
+                    <= FrameLatencyStats.CSV_HEADER.length() && prev.isFile() ? prev : tmp;
+            assertTrue(source.renameTo(out));
+            tmp.delete();
+            prev.delete();
+            String finalCsv = new String(java.nio.file.Files.readAllBytes(out.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(finalCsv.contains("1,2,3"));
+        }
+    }
+
+    @Test
+    public void codecRecoveryFlushResetsDisplayQueueConfiguredCacheSoWatchReenables() throws Exception {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+            prefs.vrr = false;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, false, "", null);
+            renderer.vsyncIntervalNs = 16_683_000L;
+            renderer.streamFrameRateMilliHz = 60_000;
+            renderer.session.frameRenderedListenerSet = true;
+            renderer.videoDecoder = android.media.MediaCodec.createByCodecName("c2.android.hevc.decoder");
+            renderer.videoDecoder.configure(
+                    android.media.MediaFormat.createVideoFormat("video/hevc", 1920, 1080),
+                    null, null, 0);
+            renderer.videoDecoder.start();
+
+            // Prime DisplayQueueWatch: enabled=true, refreshNs=16_683_000L.
+            assertFalse(renderer.framePresenter.displayQueueDropDue(100_000_000_000L));
+            assertTrue((boolean) ReflectionHelpers.getField(renderer.framePresenter, "displayQueueConfigured"));
+            assertTrue((boolean) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredEnabled"));
+            assertEquals(16_683_000L,
+                    (long) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredRefreshNs"));
+
+            // Trigger a codec flush via MediaCodecRecovery: must reset MediaCodecFramePresenter's cache too.
+            renderer.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH);
+            renderer.codecRecoveryThreadQuiescedFlags =
+                    MediaCodecDecoderRenderer.CR_FLAG_ALL & ~MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD;
+            assertTrue(renderer.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD));
+            assertFalse("flush must reset cached enabled flag so watch re-enables",
+                    (boolean) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredEnabled"));
+            assertEquals(0L,
+                    (long) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredRefreshNs"));
+
+            // After flush, displayQueueDropDue re-enables DisplayQueueWatch cleanly.
+            long renderNs = 200_000_000_000L;
+            long refreshNs = 16_683_000L;
+            long ms = 1_000_000L;
+            assertFalse(renderer.framePresenter.displayQueueDropDue(renderNs));
+            assertTrue((boolean) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredEnabled"));
+            assertEquals(refreshNs,
+                    (long) ReflectionHelpers.getField(renderer.framePresenter, "lastDqConfiguredRefreshNs"));
+
+            // Verify the watch is actually enabled in native (a steady deep wait triggers a probe drop).
+            boolean dropped = false;
+            for (int i = 0; i < 60 * 15; i++) {
+                renderNs += refreshNs;
+                long handoffNs = renderNs - 60 * ms;
+                if (renderer.framePresenter.displayQueueDropDue(handoffNs)) {
+                    dropped = true;
+                    break;
+                }
+                renderer.framePresenter.displayQueue.onRendered(60 * ms, renderNs);
+            }
+            assertTrue("DisplayQueueWatch must be active after codec flush recovery", dropped);
+            renderer.videoDecoder.release();
+        }
+    }
+
+    @Test
+    public void enablingPerformanceOverlayMidStreamDoesNotReportFalseCsvRowsLost() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.enablePerfOverlay = false;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, false, "", null);
+            renderer.telemetry.thermalMonitor = new ThermalMonitor(activity.get());
+            renderer.latencyHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            try {
+                // Simulate >68 s of streaming at 60 FPS (>4096 completed frames) while live CSV is off.
+                renderer.frameLatencyStats.setLiveCsvCaptureEnabled(false);
+                for (int i = 0; i < 5000; i++) {
+                    long base = (i + 1L) * 16_000_000L;
+                    renderer.frameLatencyStats.onDecoderInput(i, i, base, base, base + 1_000_000L, (char) 0);
+                    renderer.frameLatencyStats.onDecoderOutput(0, i, base + 3_000_000L);
+                    renderer.frameLatencyStats.onOutputHandedOff(0, base + 4_000_000L, base + 4_000_000L, false);
+                }
+                assertEquals("evictions while live CSV is off must not count as backlog loss",
+                        0L, renderer.frameLatencyStats.getCsvRowsLost());
+
+                // Also verify that even if pre-enable evictions had accumulated before open, enabling
+                // the overlay mid-stream resets csvRowsLost and never shows a bogus backlog warning.
+                renderer.frameLatencyStats.setLiveCsvCaptureEnabled(true);
+                for (int i = 5000; i < 5200; i++) {
+                    long base = (i + 1L) * 16_000_000L;
+                    renderer.frameLatencyStats.onDecoderInput(i, i, base, base, base + 1_000_000L, (char) 0);
+                    renderer.frameLatencyStats.onDecoderOutput(0, i, base + 3_000_000L);
+                    renderer.frameLatencyStats.onOutputHandedOff(0, base + 4_000_000L, base + 4_000_000L, false);
+                }
+                assertTrue(renderer.frameLatencyStats.getCsvRowsLost() > 0L);
+
+                prefs.enablePerfOverlay = true;
+                renderer.telemetry.updateLatencyCsvAndOverlay();
+                assertNotNull(renderer.latencyCsv);
+                assertEquals("opening live CSV mid-stream must clear pre-enable ring eviction count",
+                        0L, renderer.frameLatencyStats.getCsvRowsLost());
+                assertFalse("overlay must not show false CSV backlog warning: " + renderer.telemetry.latencyOverlay,
+                        renderer.telemetry.latencyOverlay.contains("backlog"));
+
+                // Genuine backlog overflow AFTER live CSV is active must still be counted.
+                for (int i = 5200; i < 10_000; i++) {
+                    long base = (i + 1L) * 16_000_000L;
+                    renderer.frameLatencyStats.onDecoderInput(i, i, base, base, base + 1_000_000L, (char) 0);
+                    renderer.frameLatencyStats.onDecoderOutput(0, i, base + 3_000_000L);
+                    renderer.frameLatencyStats.onOutputHandedOff(0, base + 4_000_000L, base + 4_000_000L, false);
+                }
+                assertTrue("real backlog overflow while live CSV is active must still count",
+                        renderer.frameLatencyStats.getCsvRowsLost() > 0L);
+            } finally {
+                renderer.latencyHandler.removeCallbacksAndMessages(null);
+                renderer.telemetry.closeLatencyCsv();
+            }
+        }
+    }
+
+    @Test
+    public void audioDiagnosticsLineFormatsOpusPcmAndBitstreams() {
+        assertEquals("Audio: Opus · 128 kbps · stereo · 48 kHz · 16-bit",
+                MediaCodecOverlayReport.formatAudioDiagnosticsLine(
+                        com.limelight.nvstream.jni.MoonBridge.AUDIO_CODEC_OPUS, 128, 2, 48_000, 16));
+        assertEquals("Audio: PCM · 1536 kbps · 5.1 · 48 kHz · 16-bit",
+                MediaCodecOverlayReport.formatAudioDiagnosticsLine(
+                        com.limelight.nvstream.jni.MoonBridge.AUDIO_CODEC_PCM, 1536, 6, 48_000, 16));
+        assertEquals("Audio: E-AC-3 · 640 kbps · 5.1 · 48 kHz",
+                MediaCodecOverlayReport.formatAudioDiagnosticsLine(
+                        com.limelight.nvstream.jni.MoonBridge.AUDIO_CODEC_EAC3, 640, 6, 48_000, 0));
+        assertEquals(null, MediaCodecOverlayReport.formatAudioDiagnosticsLine(0, 0, 0, 0, 0));
+    }
+}

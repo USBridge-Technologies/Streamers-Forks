@@ -1,0 +1,872 @@
+package com.limelight.ui;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.os.Build;
+import android.preference.PreferenceManager;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.util.AttributeSet;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.ColorUtils;
+
+import com.google.android.material.color.MaterialColors;
+import com.limelight.R;
+import com.limelight.binding.input.ControllerAxisMap;
+import com.limelight.binding.input.ControllerTestModel;
+import com.limelight.nvstream.input.ControllerPacket;
+
+/**
+ * Visual Controller Studio header card for the Controller and Controls settings screens,
+ * pairing a vector controller hardware diagram (sticks, triggers, face button order, gyro
+ * and touchpad badges) with a live stick/trigger deadzone response curve preview.
+ */
+public final class ControllerStudioCardView extends View {
+    static final String PREF_STICK_DZ = "seekbar_deadzone";
+    static final String PREF_STICK_OUTER_DZ = "seekbar_stick_outer_deadzone";
+    static final String PREF_TRIGGER_DZ = "seekbar_trigger_deadzone";
+    static final String PREF_SWAP_FACE = "checkbox_flip_face_buttons";
+    static final String PREF_MOTION = "checkbox_gamepad_motion_sensors";
+    static final String PREF_TOUCHPAD_MOUSE = "checkbox_gamepad_touchpad_as_mouse";
+
+    private final float dp;
+    private final float sp;
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dashedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final Path bodyPath = new Path();
+    private final Path curvePath = new Path();
+    private final Path curveAreaPath = new Path();
+    private final Path plotClipPath = new Path();
+    private final RectF cardRect = new RectF();
+    private final RectF padRect = new RectF();
+    private final RectF chartRect = new RectF();
+    private final RectF pillRect = new RectF();
+
+    private int stickDeadzonePercent = 7;
+    private int stickOuterDeadzonePercent = 0;
+    private int triggerDeadzonePercent = 2;
+    private boolean swapFaceButtons;
+    private boolean motionEnabled;
+    private boolean touchpadAsMouse;
+
+    private final ControllerStudioInput input;
+    private static final int[] FACE_KEYS = {KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_X};
+    private static final int[] SWAPPED_KEYS = {KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_Y};
+    private static final int[] DIRECTIONS = {KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT};
+    private static final int[] DX = {0, 1, 0, -1}, DY = {-1, 0, 1, 0};
+    private static final String[] ARROWS = {"↑", "→", "↓", "←"};
+    private static final String[] FACE = {"Y", "B", "A", "X"}, SWAPPED = {"X", "A", "B", "Y"};
+    private static final String[] PERCENT = new String[101];
+    static {
+        for (int i = 0; i <= 100; i++) PERCENT[i] = i + "%";
+    }
+    private float diagramScale, diagramLeft, diagramTop;
+    private int touched, pointer = -1;
+    private float tx, ty, downX, downY;
+    private boolean dragged;
+    private java.util.function.IntConsumer editControl, buttonsChanged;
+
+    public void setOnButtonsChanged(java.util.function.IntConsumer listener) {
+        buttonsChanged = listener;
+        listener.accept(input.output.buttons);
+    }
+    private String[] badges;
+    private int hint;
+    private String caption, deadzoneTitle, readout;
+    private int lastButtons = -1;
+
+    public void setEditor(java.util.function.IntConsumer editor) {
+        editControl = editor;
+        updateInput();
+    }
+
+    /** The settings screen only observes. The tester owns any navigation it suppresses. */
+    public void observe(KeyEvent event) {
+        if (input.key(event)) updateInput();
+    }
+
+    public void observe(MotionEvent event) {
+        if (input.move(event)) updateInput();
+    }
+
+    public void showUsb(int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+        input.usb(buttons, lx, ly, rx, ry, lt, rt);
+        updateInput();
+    }
+
+    public void showUsbMappings(int vendorId, int productId) {
+        input.selectUsb(vendorId, productId);
+        updateInput();
+    }
+
+    public void showMappings(String deviceKey) {
+        input.reload(deviceKey);
+        updateInput();
+    }
+
+    public void deviceRemoved(int id) {
+        input.removed(id);
+        updateInput();
+    }
+
+    public void clearInput() {
+        pointer = -1;
+        touched = 0;
+        input.reset();
+        updateInput();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        clearInput();
+        super.onDetachedFromWindow();
+    }
+
+    private void updateInput() {
+        input.update(stickDeadzonePercent, stickOuterDeadzonePercent, triggerDeadzonePercent,
+                swapFaceButtons, touched, tx, ty);
+        int nextHint = editControl == null ? R.string.controller_live_try : R.string.controller_live_edit;
+        int flags = input.output.buttons;
+        if (nextHint != hint || lastButtons != flags) {
+            hint = nextHint;
+            if (flags != lastButtons && buttonsChanged != null) buttonsChanged.accept(flags);
+            lastButtons = flags;
+            StringBuilder pressed = new StringBuilder();
+            for (int flag : ControllerTestModel.BUTTONS) {
+                if ((flag & flags) == 0) continue;
+                if (pressed.length() > 0) pressed.append(" · ");
+                pressed.append(buttonName(getContext(), flag));
+            }
+            caption = pressed.length() == 0 ? getResources().getString(hint)
+                    : getResources().getString(R.string.controller_test_pressed, pressed);
+            updateAccessibilitySummary();
+        }
+        postInvalidateOnAnimation();
+    }
+
+    private int hit(float x, float y) {
+        if (y < 0 || y > 164 || x < 0 || x > 300) return 0;
+        if (y <= 41 && Math.abs(x - 150) > 24 && Math.abs(x - 150) < 112) {
+            if (y <= 21) return x < 150 ? KeyEvent.KEYCODE_BUTTON_L2 : KeyEvent.KEYCODE_BUTTON_R2;
+            return x < 150 ? KeyEvent.KEYCODE_BUTTON_L1 : KeyEvent.KEYCODE_BUTTON_R1;
+        }
+        if (Math.hypot(x - 61, y - 79) <= 30) return KeyEvent.KEYCODE_BUTTON_THUMBL;
+        if (Math.hypot(x - 193, y - 113) <= 26) return KeyEvent.KEYCODE_BUTTON_THUMBR;
+        if (Math.hypot(x - 107, y - 115) <= 32) return DIRECTIONS[direction(x - 107, y - 115)];
+        if (Math.hypot(x - 243, y - 87) <= 38) return FACE_KEYS[direction(x - 243, y - 87)];
+        if (y >= 46 && y <= 81 && x >= 103 && x <= 197) {
+            if (x < 135) return KeyEvent.KEYCODE_BUTTON_SELECT;
+            return x < 165 ? KeyEvent.KEYCODE_BUTTON_MODE : KeyEvent.KEYCODE_BUTTON_START;
+        }
+        return 0;
+    }
+
+    private static int direction(float x, float y) {
+        return Math.abs(x) > Math.abs(y) ? (x > 0 ? 1 : 3) : (y > 0 ? 2 : 0);
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && diagramScale > 0) {
+            downX = event.getX();
+            downY = event.getY();
+            touched = hit((downX - diagramLeft) / diagramScale, (downY - diagramTop) / diagramScale);
+            if (touched == 0) return super.onTouchEvent(event);
+            pointer = event.getPointerId(0);
+            dragged = false;
+            if (analogTouch() && getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+        }
+        if (pointer == -1) return super.onTouchEvent(event);
+        int index = event.findPointerIndex(pointer);
+        boolean cancel = action == MotionEvent.ACTION_CANCEL || index == -1;
+        if (!cancel) {
+            float x = (event.getX(index) - diagramLeft) / diagramScale;
+            float y = (event.getY(index) - diagramTop) / diagramScale;
+            dragged |= Math.hypot(event.getX(index) - downX, event.getY(index) - downY) >
+                    android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            if (touched == KeyEvent.KEYCODE_BUTTON_L2 || touched == KeyEvent.KEYCODE_BUTTON_R2) {
+                tx = Math.max(0, Math.min(1, (x - (touched == KeyEvent.KEYCODE_BUTTON_L2 ? 48 : 174)) / 78));
+            } else {
+                boolean left = touched == KeyEvent.KEYCODE_BUTTON_THUMBL;
+                tx = (x - (left ? 61 : 193)) / 23;
+                ty = (y - (left ? 79 : 113)) / 23;
+                float length = Math.max(1, (float) Math.hypot(tx, ty));
+                tx /= length;
+                ty /= length;
+            }
+        }
+        if (cancel || action == MotionEvent.ACTION_UP ||
+                (action == MotionEvent.ACTION_POINTER_UP && event.getActionIndex() == index)) {
+            int control = touched;
+            touched = 0;
+            pointer = -1;
+            if (!cancel && !dragged && editControl != null) {
+                performClick();
+                editControl.accept(control);
+            }
+        }
+        updateInput();
+        return true;
+    }
+
+    @Override public boolean performClick() {
+        return super.performClick();
+    }
+
+    private boolean analogTouch() {
+        return touched == KeyEvent.KEYCODE_BUTTON_THUMBL || touched == KeyEvent.KEYCODE_BUTTON_THUMBR ||
+                touched == KeyEvent.KEYCODE_BUTTON_L2 || touched == KeyEvent.KEYCODE_BUTTON_R2;
+    }
+
+    public static String buttonName(Context context, int flag) {
+        switch (flag) {
+            case ControllerPacket.A_FLAG: return "A";
+            case ControllerPacket.B_FLAG: return "B";
+            case ControllerPacket.X_FLAG: return "X";
+            case ControllerPacket.Y_FLAG: return "Y";
+            case ControllerPacket.LB_FLAG: return "LB";
+            case ControllerPacket.RB_FLAG: return "RB";
+            case ControllerTestModel.LT_FLAG: return "LT";
+            case ControllerTestModel.RT_FLAG: return "RT";
+            case ControllerPacket.LS_CLK_FLAG: return "LS";
+            case ControllerPacket.RS_CLK_FLAG: return "RS";
+            case ControllerPacket.BACK_FLAG: return context.getString(R.string.controller_button_select);
+            case ControllerPacket.PLAY_FLAG: return context.getString(R.string.controller_button_start);
+            case ControllerPacket.SPECIAL_BUTTON_FLAG: return context.getString(R.string.controller_button_guide);
+            case ControllerPacket.UP_FLAG: return "↑";
+            case ControllerPacket.DOWN_FLAG: return "↓";
+            case ControllerPacket.LEFT_FLAG: return "←";
+            case ControllerPacket.RIGHT_FLAG: return "→";
+            case ControllerPacket.TOUCHPAD_FLAG: return context.getString(R.string.controller_test_touchpad);
+            case ControllerPacket.MISC_FLAG: return context.getString(R.string.controller_test_misc);
+            case ControllerPacket.PADDLE1_FLAG: return "P1";
+            case ControllerPacket.PADDLE2_FLAG: return "P2";
+            case ControllerPacket.PADDLE3_FLAG: return "P3";
+            default: return "P4";
+        }
+    }
+
+    public ControllerStudioCardView(Context context) {
+        this(context, null);
+    }
+
+    public ControllerStudioCardView(Context context, AttributeSet attrs) {
+        super(context, attrs);
+        input = new ControllerStudioInput(context);
+        dp = context.getResources().getDisplayMetrics().density;
+        sp = context.getResources().getDisplayMetrics().scaledDensity;
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        dashedPaint.setStyle(Paint.Style.STROKE);
+        dashedPaint.setStrokeCap(Paint.Cap.ROUND);
+        dashedPaint.setPathEffect(new android.graphics.DashPathEffect(new float[] {4f * dp, 3f * dp}, 0f));
+        textPaint.setTypeface(AppTheme.uiTypeface(context, true,
+                android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)));
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        syncFromPreferences(PreferenceManager.getDefaultSharedPreferences(context));
+    }
+
+    private static int percentage(SharedPreferences prefs, String key, int fallback, int min, int max) {
+        try {
+            return clamp(prefs.getInt(key, fallback), min, max);
+        } catch (ClassCastException oldPreference) {
+            return fallback;
+        }
+    }
+
+    /** Synchronizes diagram highlights and response curve with the current controller preferences. */
+    public void syncFromPreferences(SharedPreferences prefs) {
+        if (prefs == null) return;
+        stickDeadzonePercent = percentage(prefs, PREF_STICK_DZ, 7, -20, 20);
+        stickOuterDeadzonePercent = percentage(prefs, PREF_STICK_OUTER_DZ, 0, 0, 50);
+        triggerDeadzonePercent = percentage(prefs, PREF_TRIGGER_DZ, 2, 0, 30);
+        swapFaceButtons = prefs.getBoolean(PREF_SWAP_FACE, false);
+        motionEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && prefs.getBoolean(PREF_MOTION, Build.VERSION.SDK_INT != Build.VERSION_CODES.S);
+        touchpadAsMouse = prefs.getBoolean(PREF_TOUCHPAD_MOUSE, false);
+        String order = swapFaceButtons ? "B·A·Y·X" : "A·B·X·Y";
+        String touchpad = getResources().getString(R.string.controller_studio_touchpad);
+        badges = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? new String[] {order, getResources().getString(R.string.controller_studio_gyro), touchpad}
+                : new String[] {order, touchpad};
+        lastButtons = -1;
+        deadzoneTitle = getResources().getString(R.string.title_seekbar_deadzone);
+        readout = deadzoneReadout();
+        input.reload();
+        updateInput();
+        requestLayout();
+        invalidate();
+    }
+
+    /** Applies a local draft without touching the player's settings or releasing held controls. */
+    void previewDeadzones(int inner, int outer, int trigger) {
+        stickDeadzonePercent = inner;
+        stickOuterDeadzonePercent = outer;
+        triggerDeadzonePercent = trigger;
+        readout = deadzoneReadout();
+        updateInput();
+        updateAccessibilitySummary();
+    }
+
+    public int stickDeadzonePercent() {
+        return stickDeadzonePercent;
+    }
+
+    public int stickOuterDeadzonePercent() {
+        return stickOuterDeadzonePercent;
+    }
+
+    public int triggerDeadzonePercent() {
+        return triggerDeadzonePercent;
+    }
+
+    public boolean facesSwapped() {
+        return swapFaceButtons;
+    }
+
+    public boolean motionEnabled() {
+        return motionEnabled;
+    }
+
+    /**
+     * Piecewise stick magnitude response matching {@code nightjar_policy::controller::deadzone::apply_stick_deadzone}:
+     * positive {@code deadzonePercent} drops {@code <= r} to 0 and passes outer deflections raw;
+     * zero or negative anti-deadzone drops {@code <= 0.01} to 0 and remaps {@code [0.01, 1]} to {@code [|r|, 1]}.
+     */
+    static float stickOutput(float input, int deadzonePercent) {
+        return stickOutput(input, deadzonePercent, 0);
+    }
+
+    /**
+     * Piecewise stick magnitude response matching {@code nightjar_policy::controller::deadzone::apply_stick_deadzone_range},
+     * including optional outer deadzone saturation ({@code outerDeadzonePercent} in {@code 0..=50}).
+     */
+    static float stickOutput(float input, int deadzonePercent, int outerDeadzonePercent) {
+        float x = Math.max(0f, Math.min(1f, input));
+        float r = deadzonePercent / 100f;
+        float outer = Math.max(0f, Math.min(0.5f, outerDeadzonePercent / 100f));
+        if (outer <= 0f) {
+            if (r > 0f) {
+                return x <= r ? 0f : x;
+            }
+            if (x <= 0.01f) {
+                return 0f;
+            }
+            float anti = -r;
+            return Math.min(1f, anti + x * (1f - anti));
+        }
+        float outerLimit = 1f - outer;
+        if (r > 0f) {
+            if (x <= r) {
+                return 0f;
+            }
+            if (outerLimit <= r) {
+                return 1f;
+            }
+            return Math.max(0f, Math.min(1f, (x - r) / (outerLimit - r)));
+        }
+        if (x <= 0.01f) {
+            return 0f;
+        }
+        float anti = Math.max(0f, Math.min(1f, -r));
+        float norm = Math.max(0f, Math.min(1f, x / outerLimit));
+        return Math.max(0f, Math.min(1f, anti + norm * (1f - anti)));
+    }
+
+    static int resolvePrimaryButtonInk(int candidateOnPrimary, int moonFill) {
+        int opaqueFill = ColorUtils.setAlphaComponent(moonFill, 0xFF);
+        int opaqueCandidate = ColorUtils.setAlphaComponent(candidateOnPrimary, 0xFF);
+        if (ColorUtils.calculateContrast(opaqueCandidate, opaqueFill) >= 4.5) {
+            return opaqueCandidate;
+        }
+        return ColorUtils.calculateContrast(0xFFFFFFFF, opaqueFill)
+                >= ColorUtils.calculateContrast(0xFF111318, opaqueFill)
+                ? 0xFFFFFFFF
+                : 0xFF111318;
+    }
+
+    /**
+     * Resolves accent text ink on {@code surfaceFill} so readouts and active pills always meet the
+     * WCAG contrast floor ({@code >= 4.5:1}, or {@code >= 7.0:1} under High Contrast) across Night,
+     * Day, OLED, and High-Contrast themes.
+     */
+    static int resolveAccentInk(int candidateAccent, int surfaceFill, int fallbackInk, boolean highContrast) {
+        double floor = highContrast ? 7.0 : 4.5;
+        int opaqueBg = ColorUtils.setAlphaComponent(surfaceFill, 0xFF);
+        int opaqueCandidate = ColorUtils.setAlphaComponent(candidateAccent, 0xFF);
+        if (ColorUtils.calculateContrast(opaqueCandidate, opaqueBg) >= floor) {
+            return opaqueCandidate;
+        }
+        int opaqueFallback = ColorUtils.setAlphaComponent(fallbackInk, 0xFF);
+        if (ColorUtils.calculateContrast(opaqueFallback, opaqueBg) >= floor) {
+            return opaqueFallback;
+        }
+        return ColorUtils.calculateContrast(0xFFFFFFFF, opaqueBg)
+                >= ColorUtils.calculateContrast(0xFF111318, opaqueBg)
+                ? 0xFFFFFFFF
+                : 0xFF111318;
+    }
+
+    private void updateAccessibilitySummary() {
+        String faces = swapFaceButtons ? "B A Y X" : "A B X Y";
+        String summary = getResources().getString(
+                R.string.controller_studio_a11y_summary,
+                faces, stickDeadzonePercent, triggerDeadzonePercent);
+        if (stickOuterDeadzonePercent > 0) {
+            summary += ", " + getResources().getString(R.string.title_seekbar_stick_outer_deadzone)
+                    + " " + stickOuterDeadzonePercent + "%";
+        }
+        setContentDescription(caption + ". " + summary);
+    }
+
+    /**
+     * Maps a normalized physical stick deflection in {@code [0, 1]} to a radius fraction inside
+     * the stick well so inner and outer deadzone rings share one consistent scale and never cross.
+     */
+    static float stickRingShare(float deflectionFraction) {
+        float clamped = Math.max(0f, Math.min(1f, deflectionFraction));
+        return 0.10f + 0.85f * clamped;
+    }
+
+    String deadzoneReadout() {
+        if (stickOuterDeadzonePercent > 0) {
+            return getResources().getString(
+                    R.string.controller_studio_deadzone_readout_outer,
+                    stickDeadzonePercent, stickOuterDeadzonePercent, triggerDeadzonePercent);
+        }
+        return getResources().getString(
+                R.string.controller_studio_deadzone_readout,
+                stickDeadzonePercent, triggerDeadzonePercent);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        if (getVisibility() == GONE) {
+            setMeasuredDimension(width, 0);
+            return;
+        }
+        boolean wide = width >= Math.round(520 * dp);
+        boolean tv = ControlCenterCards.television(getContext());
+        float fontScale = Math.max(1f, getResources().getConfiguration().fontScale);
+        float base = wide ? 264f : 376f;
+        float scaled = base * (tv ? 1.25f : 1f) + (fontScale - 1f) * (wide ? 80f : 104f);
+        int desiredHeight = Math.round(scaled * dp);
+        setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        if (getWidth() <= 0 || getHeight() <= 0 || getVisibility() == GONE) return;
+
+        Context ctx = getContext();
+        boolean highContrast = AppTheme.isHighContrast(ctx);
+        int ink = highContrast
+                ? 0xFFFFFFFF
+                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, 0xFFF5F7FA);
+        int muted = highContrast
+                ? 0xFFFFFFFF
+                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFFB8C0CC);
+        int moon = highContrast
+                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_moon)
+                : MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary,
+                        ContextCompat.getColor(ctx, R.color.nj_color_moon));
+        int onMoon = resolvePrimaryButtonInk(
+                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, 0xFF111318),
+                moon);
+        int surface = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainerHigh, 0xFF171B24);
+        int rim = highContrast
+                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_rim)
+                : MaterialColors.getColor(this, R.attr.glassGroupRim, ColorUtils.setAlphaComponent(ink, 0x24));
+        int cardFill = highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(surface, 0xEB);
+        int accentInk = resolveAccentInk(moon, cardFill, ink, highContrast);
+
+        float gutterH = 8 * dp;
+        float gutterTop = 6 * dp;
+        float gutterBottom = 10 * dp;
+        cardRect.set(gutterH, gutterTop, getWidth() - gutterH, getHeight() - gutterBottom);
+        float radius = 18 * dp;
+
+        fillPaint.setColor(cardFill);
+        canvas.drawRoundRect(cardRect, radius, radius, fillPaint);
+        strokePaint.setStrokeWidth(highContrast ? 2 * dp : dp);
+        strokePaint.setColor(rim);
+        canvas.drawRoundRect(cardRect, radius, radius, strokePaint);
+
+        float innerPad = 14 * dp;
+        textPaint.setTextSize(13 * sp);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        textPaint.setColor(lastButtons == 0 ? ink : accentInk);
+        float captionY = cardRect.top + innerPad - textPaint.ascent();
+        float contentTop = captionY + textPaint.descent() + 8 * dp;
+        String line = TextUtils.ellipsize(caption, textPaint, Math.max(0, cardRect.width() - 2 * innerPad),
+                TextUtils.TruncateAt.END).toString();
+        canvas.drawText(line, cardRect.left + innerPad, captionY, textPaint);
+        boolean wide = cardRect.width() >= 500 * dp;
+        int dividerColor = highContrast ? rim : ColorUtils.setAlphaComponent(ink, 0x16);
+        if (wide) {
+            float split = cardRect.left + cardRect.width() * 0.54f;
+            padRect.set(cardRect.left + innerPad, contentTop, split - 8 * dp, cardRect.bottom - innerPad);
+            chartRect.set(split + 10 * dp, contentTop, cardRect.right - innerPad, cardRect.bottom - innerPad);
+            strokePaint.setStrokeWidth(highContrast ? 1.5f * dp : dp);
+            strokePaint.setColor(dividerColor);
+            canvas.drawLine(split, contentTop, split, cardRect.bottom - innerPad, strokePaint);
+        } else {
+            float midY = contentTop + (cardRect.bottom - contentTop) * 0.62f;
+            padRect.set(cardRect.left + innerPad, contentTop, cardRect.right - innerPad, midY - 6 * dp);
+            chartRect.set(cardRect.left + innerPad, midY + 6 * dp, cardRect.right - innerPad, cardRect.bottom - innerPad);
+            strokePaint.setStrokeWidth(highContrast ? 1.5f * dp : dp);
+            strokePaint.setColor(dividerColor);
+            canvas.drawLine(cardRect.left + innerPad, midY, cardRect.right - innerPad, midY, strokePaint);
+        }
+
+        drawControllerDiagram(canvas, padRect, ink, muted, moon, accentInk, onMoon, highContrast);
+        drawDeadzoneCurve(canvas, chartRect, ink, muted, moon, accentInk, highContrast);
+    }
+
+    private void drawControllerDiagram(Canvas canvas, RectF area, int ink, int muted, int moon,
+                                       int accentInk, int onMoon, boolean highContrast) {
+        float fontScale = Math.max(1f, getResources().getConfiguration().fontScale);
+        float badgeH = Math.max(20f * dp, 16f * dp * fontScale);
+        float badgeGap = 6 * dp;
+        float rowGap = 4 * dp;
+        String[] badgeLabels = badges;
+        textPaint.setTextSize(10.5f * sp);
+        int badgeRows = 1;
+        float probeX = area.left;
+        for (String label : badgeLabels) {
+            float w = Math.min(area.width(), textPaint.measureText(label) + 14 * dp);
+            if (probeX > area.left && probeX + w > area.right) {
+                badgeRows++;
+                probeX = area.left;
+            }
+            probeX += w + badgeGap;
+        }
+        float badgeBlockH = badgeRows * badgeH + (badgeRows - 1) * rowGap;
+        float diagramBottom = area.bottom - badgeBlockH - 5 * dp;
+        diagramScale = Math.min(area.width() / 300f, (diagramBottom - area.top) / 164f);
+        diagramLeft = area.centerX() - 150 * diagramScale;
+        diagramTop = (area.top + diagramBottom) * .5f - 82 * diagramScale;
+        if (diagramScale <= 0) return;
+        int saved = canvas.save();
+        canvas.translate(diagramLeft, diagramTop);
+        canvas.scale(diagramScale, diagramScale);
+        ControllerAxisMap.Report state = input.output;
+        int edge = highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x68);
+        int face = highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x14);
+
+        bodyPath.reset();
+        bodyPath.moveTo(64, 46);
+        bodyPath.lineTo(236, 46);
+        bodyPath.cubicTo(281, 46, 300, 103, 290, 143);
+        bodyPath.cubicTo(282, 176, 251, 157, 226, 146);
+        bodyPath.lineTo(74, 146);
+        bodyPath.cubicTo(49, 157, 18, 176, 10, 143);
+        bodyPath.cubicTo(0, 103, 19, 46, 64, 46);
+        bodyPath.close();
+        fillPaint.setColor(face);
+        canvas.drawPath(bodyPath, fillPaint);
+        strokePaint.setColor(edge);
+        strokePaint.setStrokeWidth(highContrast ? 2 : 1.4f);
+        canvas.drawPath(bodyPath, strokePaint);
+
+        drawTrigger(canvas, 48, "LT", state.lt & 255, ink, edge, accentInk);
+        drawTrigger(canvas, 174, "RT", state.rt & 255, ink, edge, accentInk);
+        drawKey(canvas, 87, 32, 36, 9, "LB", KeyEvent.KEYCODE_BUTTON_L1, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 213, 32, 36, 9, "RB", KeyEvent.KEYCODE_BUTTON_R1, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 119, 63, 11, 9, "−", KeyEvent.KEYCODE_BUTTON_SELECT, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 150, 63, 12, 12, "◆", KeyEvent.KEYCODE_BUTTON_MODE, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 181, 63, 11, 9, "+", KeyEvent.KEYCODE_BUTTON_START, ink, face, edge, moon, onMoon);
+
+        float dzShare = stickRingShare(Math.abs(stickDeadzonePercent) / 100f);
+        drawStickWell(canvas, 61, 79, 26, dzShare, ink, moon, accentInk, highContrast);
+        drawStickWell(canvas, 193, 113, 23, dzShare, ink, moon, accentInk, highContrast);
+        drawStick(canvas, 61, 79, 26, state.lx, state.ly, ControllerPacket.LS_CLK_FLAG, ink, accentInk);
+        drawStick(canvas, 193, 113, 23, state.rx, state.ry, ControllerPacket.RS_CLK_FLAG, ink, accentInk);
+        // In the editor a tap chooses the original physical source, even with swapped faces.
+        boolean showSwapped = swapFaceButtons && editControl == null;
+        for (int i = 0; i < 4; i++) {
+            drawKey(canvas, 107 + DX[i] * 18, 115 + DY[i] * 18, 8, 8, ARROWS[i], DIRECTIONS[i],
+                    ink, face, edge, moon, onMoon);
+            drawKey(canvas, 243 + DX[i] * 22, 87 + DY[i] * 22, 12, 12,
+                    (showSwapped ? SWAPPED : FACE)[i], (showSwapped ? SWAPPED_KEYS : FACE_KEYS)[i],
+                    ink, face, edge, moon, onMoon);
+        }
+        canvas.restoreToCount(saved);
+
+        // Studio capability pills along the bottom of the diagram pane (wrapping cleanly when needed).
+        float py = area.bottom - badgeBlockH;
+        float px = area.left;
+        for (int i = 0; i < badgeLabels.length; i++) {
+            textPaint.setTextSize(10.5f * sp);
+            float maxPillW = area.width();
+            String fitted = TextUtils.ellipsize(
+                    badgeLabels[i], textPaint, Math.max(0f, maxPillW - 14 * dp), TextUtils.TruncateAt.END).toString();
+            float w = Math.min(maxPillW, textPaint.measureText(fitted) + 14 * dp);
+            if (px > area.left && px + w > area.right) {
+                px = area.left;
+                py += badgeH + rowGap;
+            }
+            px = drawBadge(canvas, px, py, w, badgeH, fitted, (i == 0 ? swapFaceButtons : i == badgeLabels.length - 1 ? touchpadAsMouse : motionEnabled), ink, muted, moon, accentInk, highContrast)
+                    + badgeGap;
+        }
+    }
+
+    private void drawKey(Canvas canvas, float x, float y, float w, float h, String label, int key,
+                         int ink, int fill, int edge, int moon, int onMoon) {
+        boolean active = (input.output.buttons & ControllerTestModel.buttonFlag(key)) != 0;
+        pillRect.set(x - w, y - h, x + w, y + h);
+        fillPaint.setColor(active ? moon : fill);
+        float radius = key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT ? 4 : h;
+        canvas.drawRoundRect(pillRect, radius, radius, fillPaint);
+        strokePaint.setColor(active ? moon : edge);
+        strokePaint.setStrokeWidth(active ? 3f : 1.2f);
+        canvas.drawRoundRect(pillRect, radius, radius, strokePaint);
+        textPaint.setTextSize(h >= 12 ? 14 : 12);
+        textPaint.setColor(active ? onMoon : ink);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText(label, x, y - (textPaint.ascent() + textPaint.descent()) * .5f, textPaint);
+    }
+
+    private void drawStick(Canvas canvas, float cx, float cy, float r, short x, short y, int button,
+                           int ink, int accent) {
+        float magnitude = Math.max(32767, (float) Math.hypot(x, y));
+        float dx = (r - 5) * x / magnitude, dy = -(r - 5) * y / magnitude;
+        boolean down = (input.output.buttons & button) != 0;
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2);
+        canvas.drawLine(cx, cy, cx + dx, cy + dy, strokePaint);
+        fillPaint.setColor(x != 0 || y != 0 || down ? accent : ink);
+        canvas.drawCircle(cx + dx, cy + dy, down ? 7 : 4.5f, fillPaint);
+        if (down) canvas.drawCircle(cx, cy, r + 2, strokePaint);
+    }
+
+    private void drawTrigger(Canvas canvas, float x, String name, int value, int ink, int edge, int accent) {
+        textPaint.setTextSize(12);
+        textPaint.setColor(ink);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        canvas.drawText(name, x, 12, textPaint);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        canvas.drawText(PERCENT[Math.round(value * 100f / 255)], x + 78, 12, textPaint);
+        strokePaint.setStrokeWidth(4);
+        strokePaint.setColor(edge);
+        canvas.drawLine(x, 18, x + 78, 18, strokePaint);
+        if (value > 0) {
+            strokePaint.setColor(accent);
+            canvas.drawLine(x, 18, x + 78 * value / 255f, 18, strokePaint);
+        }
+    }
+
+    private void drawStickWell(Canvas canvas, float cx, float cy, float r, float dzShare,
+                               int ink, int moon, int accentInk, boolean highContrast) {
+        fillPaint.setColor(highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x14));
+        canvas.drawCircle(cx, cy, r, fillPaint);
+        strokePaint.setStrokeWidth(highContrast ? 1.6f : 1.2f);
+        strokePaint.setColor(highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x52));
+        canvas.drawCircle(cx, cy, r, strokePaint);
+        float innerStroke = highContrast ? 1.75f : 1.25f;
+        float outerStroke = highContrast ? 1.5f : 1.1f;
+        float dzR = r * dzShare;
+        float outerR = 0f;
+        if (stickOuterDeadzonePercent > 0) {
+            outerR = r * stickRingShare(1f - stickOuterDeadzonePercent / 100f);
+            float strokeGap = (innerStroke + outerStroke) * 0.5f + 1;
+            dzR = Math.min(dzR, Math.max(0f, outerR - strokeGap));
+        }
+        if (!highContrast) {
+            fillPaint.setColor(ColorUtils.setAlphaComponent(moon, 0x28));
+            canvas.drawCircle(cx, cy, dzR, fillPaint);
+        }
+        if (stickOuterDeadzonePercent > 0) {
+            dashedPaint.setStrokeWidth(outerStroke);
+            dashedPaint.setColor(accentInk);
+            canvas.drawCircle(cx, cy, outerR, dashedPaint);
+        }
+        strokePaint.setStrokeWidth(innerStroke);
+        strokePaint.setColor(accentInk);
+        canvas.drawCircle(cx, cy, dzR, strokePaint);
+    }
+
+    private float drawBadge(Canvas canvas, float x, float y, float w, float h, String label, boolean active,
+                            int ink, int muted, int moon, int accentInk, boolean highContrast) {
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        textPaint.setTextSize(10.5f * sp);
+        pillRect.set(x, y, x + w, y + h);
+        fillPaint.setColor(highContrast ? 0xFF000000
+                : active ? ColorUtils.setAlphaComponent(moon, 0x28) : ColorUtils.setAlphaComponent(ink, 0x10));
+        canvas.drawRoundRect(pillRect, h / 2f, h / 2f, fillPaint);
+        strokePaint.setStrokeWidth((highContrast ? 1.5f : 1f) * dp);
+        strokePaint.setColor(active ? (highContrast ? accentInk : ColorUtils.setAlphaComponent(moon, 0xAA))
+                : (highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x28)));
+        canvas.drawRoundRect(pillRect, h / 2f, h / 2f, strokePaint);
+        textPaint.setColor(active ? (highContrast ? accentInk : ink) : muted);
+        float ty = pillRect.centerY() - (textPaint.ascent() + textPaint.descent()) * 0.5f;
+        canvas.drawText(label, x + 7 * dp, ty, textPaint);
+        return x + w;
+    }
+
+    private void drawDeadzoneCurve(Canvas canvas, RectF area, int ink, int muted, int moon,
+                                   int accentInk, boolean highContrast) {
+        String title = deadzoneTitle;
+
+        textPaint.setTextSize(12f * sp);
+        float titleW = textPaint.measureText(title);
+        float titleAscent = textPaint.ascent();
+        float titleDescent = textPaint.descent();
+
+        textPaint.setTextSize(11f * sp);
+        float readoutW = textPaint.measureText(readout);
+
+        float headerBaseline = area.top - titleAscent;
+        float plotTop;
+        if (titleW + readoutW + 8 * dp <= area.width()) {
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            textPaint.setTextSize(12f * sp);
+            textPaint.setColor(ink);
+            canvas.drawText(title, area.left, headerBaseline, textPaint);
+
+            textPaint.setTextAlign(Paint.Align.RIGHT);
+            textPaint.setTextSize(11f * sp);
+            textPaint.setColor(accentInk);
+            canvas.drawText(readout, area.right, headerBaseline, textPaint);
+            plotTop = headerBaseline + titleDescent + 8 * dp;
+        } else {
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            textPaint.setTextSize(12f * sp);
+            textPaint.setColor(ink);
+            String fittedTitle = TextUtils.ellipsize(title, textPaint, area.width(), TextUtils.TruncateAt.END).toString();
+            canvas.drawText(fittedTitle, area.left, headerBaseline, textPaint);
+
+            textPaint.setTextSize(11f * sp);
+            textPaint.setColor(accentInk);
+            float readoutBaseline = headerBaseline + titleDescent - textPaint.ascent() + 2 * dp;
+            String fittedReadout = TextUtils.ellipsize(readout, textPaint, area.width(), TextUtils.TruncateAt.END).toString();
+            canvas.drawText(fittedReadout, area.left, readoutBaseline, textPaint);
+            plotTop = readoutBaseline + textPaint.descent() + 6 * dp;
+        }
+
+        float plotBottom = area.bottom - 2 * dp;
+        float plotLeft = area.left;
+        float plotRight = area.right;
+        float plotW = plotRight - plotLeft;
+        float plotH = plotBottom - plotTop;
+        if (plotH < 24 * dp || plotW < 40 * dp) return;
+
+        float plotRadius = 8 * dp;
+        pillRect.set(plotLeft, plotTop, plotRight, plotBottom);
+        fillPaint.setColor(highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x0A));
+        canvas.drawRoundRect(pillRect, plotRadius, plotRadius, fillPaint);
+
+        // Clip grid, shaded deadzone band, and response area cleanly to the rounded plot frame.
+        plotClipPath.reset();
+        plotClipPath.addRoundRect(pillRect, plotRadius, plotRadius, Path.Direction.CW);
+        int saved = canvas.save();
+        canvas.clipPath(plotClipPath);
+
+        strokePaint.setStrokeWidth(dp);
+        strokePaint.setColor(highContrast ? ColorUtils.setAlphaComponent(ink, 0x44) : ColorUtils.setAlphaComponent(ink, 0x16));
+        for (int i = 1; i <= 3; i++) {
+            float gx = plotLeft + plotW * (i / 4f);
+            float gy = plotTop + plotH * (i / 4f);
+            canvas.drawLine(gx, plotTop, gx, plotBottom, strokePaint);
+            canvas.drawLine(plotLeft, gy, plotRight, gy, strokePaint);
+        }
+
+        // 1:1 linear reference diagonal so deadzone / anti-deadzone deviation is immediately clear.
+        dashedPaint.setStrokeWidth(1.1f * dp);
+        dashedPaint.setColor(highContrast ? ColorUtils.setAlphaComponent(ink, 0x80) : ColorUtils.setAlphaComponent(muted, 0x66));
+        canvas.drawLine(plotLeft, plotBottom, plotRight, plotTop, dashedPaint);
+
+        float threshold = stickDeadzonePercent > 0 ? stickDeadzonePercent / 100f : 0.01f;
+        float outerLimit = 1f - Math.max(0f, Math.min(0.5f, stickOuterDeadzonePercent / 100f));
+        float kneeX = plotLeft + plotW * threshold;
+        float kneeY = plotBottom - plotH * stickOutput(Math.min(1f, threshold + 0.001f), stickDeadzonePercent, stickOuterDeadzonePercent);
+        float outerX = plotLeft + plotW * Math.max(threshold, outerLimit);
+
+        if (!highContrast) {
+            pillRect.set(plotLeft, plotTop, kneeX, plotBottom);
+            fillPaint.setColor(ColorUtils.setAlphaComponent(muted, 0x18));
+            canvas.drawRect(pillRect, fillPaint);
+            if (stickOuterDeadzonePercent > 0) {
+                pillRect.set(outerX, plotTop, plotRight, plotBottom);
+                fillPaint.setColor(ColorUtils.setAlphaComponent(muted, 0x18));
+                canvas.drawRect(pillRect, fillPaint);
+            }
+        }
+        if (stickDeadzonePercent > 0) {
+            dashedPaint.setStrokeWidth(1.1f * dp);
+            dashedPaint.setColor(accentInk);
+            canvas.drawLine(kneeX, plotTop, kneeX, plotBottom, dashedPaint);
+        }
+        if (stickOuterDeadzonePercent > 0) {
+            dashedPaint.setStrokeWidth(1.1f * dp);
+            dashedPaint.setColor(accentInk);
+            canvas.drawLine(outerX, plotTop, outerX, plotBottom, dashedPaint);
+        }
+
+        if (!highContrast) {
+            curveAreaPath.reset();
+            curveAreaPath.moveTo(kneeX, plotBottom);
+            curveAreaPath.lineTo(kneeX, kneeY);
+            curveAreaPath.lineTo(outerX, plotTop);
+            curveAreaPath.lineTo(plotRight, plotTop);
+            curveAreaPath.lineTo(plotRight, plotBottom);
+            curveAreaPath.close();
+            fillPaint.setColor(ColorUtils.setAlphaComponent(moon, 0x22));
+            canvas.drawPath(curveAreaPath, fillPaint);
+        }
+
+        curvePath.reset();
+        curvePath.moveTo(plotLeft, plotBottom);
+        curvePath.lineTo(kneeX, plotBottom);
+        curvePath.lineTo(kneeX, kneeY);
+        curvePath.lineTo(outerX, plotTop);
+        curvePath.lineTo(plotRight, plotTop);
+        strokePaint.setStrokeWidth((highContrast ? 2.5f : 2.2f) * dp);
+        strokePaint.setColor(accentInk);
+        canvas.drawPath(curvePath, strokePaint);
+
+        fillPaint.setColor(accentInk);
+        canvas.drawCircle(kneeX, kneeY, 3.4f * dp, fillPaint);
+        if (stickOuterDeadzonePercent > 0) {
+            canvas.drawCircle(outerX, plotTop, 3.4f * dp, fillPaint);
+        }
+        float travel = input.stickTravel;
+        if (travel > 0) {
+            float px = plotLeft + plotW * travel;
+            float py = plotBottom - plotH * stickOutput(travel, stickDeadzonePercent, stickOuterDeadzonePercent);
+            strokePaint.setColor(accentInk);
+            strokePaint.setStrokeWidth(1.6f * dp);
+            canvas.drawLine(px, plotBottom, px, py, strokePaint);
+            fillPaint.setColor(ink);
+            canvas.drawCircle(px, py, 6 * dp, fillPaint);
+            fillPaint.setColor(accentInk);
+            canvas.drawCircle(px, py, 4 * dp, fillPaint);
+        }
+        canvas.restoreToCount(saved);
+
+        // Crisp outer hairline around the rounded plot frame.
+        pillRect.set(plotLeft, plotTop, plotRight, plotBottom);
+        strokePaint.setStrokeWidth((highContrast ? 1.5f : 1f) * dp);
+        strokePaint.setColor(highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x22));
+        canvas.drawRoundRect(pillRect, plotRadius, plotRadius, strokePaint);
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+}

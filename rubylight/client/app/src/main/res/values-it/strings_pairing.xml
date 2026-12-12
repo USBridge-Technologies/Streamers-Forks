@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pair_otp_title">Accoppia con PIN monouso</string>
+    <string name="pair_otp_help">Inserisci il PIN e la passphrase del PC.\nIl PIN scade dopo tre minuti.</string>
+    <string name="pair_otp_pin">PIN monouso</string>
+    <string name="pair_otp_passphrase">Passphrase</string>
+    <string name="pair_otp_invalid_pin">Inserisci il PIN di quattro cifre fornito dal PC.</string>
+    <string name="pair_otp_invalid_passphrase">Inserisci la passphrase del PC (almeno quattro caratteri).</string>
+    <string name="guide_title">Connettiti al PC</string>
+    <string name="guide_text">Nightjar trova i PC su questa rete che eseguono un’app di streaming compatibile con Moonlight. Scegli il tuo, poi inserisci il PIN mostrato da questo dispositivo nelle impostazioni o nell’interfaccia web del PC.</string>
+    <string name="guide_done">Ho capito</string>
+    <string name="guide_troubleshooting">Aiuto</string>
+</resources>

@@ -1,0 +1,37 @@
+{
+  "setting": "stream_preset",
+  "default": "balanced",
+  "covered": [
+    { "key": "amd_quality", "default": "speed" },
+    { "key": "nvenc_preset", "default": "1" }
+  ],
+  "presets": [
+    {
+      "id": "lowest_latency",
+      "label": "Lowest latency",
+      "description": "Uses fastest encoder presets, caps every frame (including recovery keyframes) to one frame's bitrate budget, disables NVENC multipass and spatial AQ, enables NVENC split-frame encoding, and limits D3D12/PyroWave pipeline depth to 1 for lowest latency with slightly lower image quality.",
+      "settings": {
+        "amd_quality": "speed",
+        "nvenc_preset": "1"
+      },
+      "evidence": {
+        "amd_quality": "rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", quality preset rows: the quality preset costs 1.0 ms (HEVC) and 12 ms (AV1) per 4K60 frame over speed.",
+        "nvenc_preset": "NVENC's counterpart of amd_quality = speed: P1, the fastest preset. Measured on AMF only: rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", quality preset rows."
+      }
+    },
+    {
+      "id": "balanced",
+      "label": "Balanced",
+      "description": "Default Rubylight encoder settings.",
+      "settings": {},
+      "evidence": {}
+    },
+    {
+      "id": "reference",
+      "label": "Reference quality",
+      "description": "Removes the size limit on recovery keyframes for fast, stable links. Uses more bandwidth during packet loss; rate control and quality presets stay at defaults.",
+      "settings": {},
+      "evidence": {}
+    }
+  ]
+}

@@ -1,0 +1,278 @@
+package com.limelight.utils;
+
+import android.annotation.TargetApi;
+import android.app.Activity;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Icon;
+import android.os.Build;
+
+import com.limelight.LimeLog;
+import com.limelight.R;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
+
+import java.util.Collections;
+import java.util.ArrayList;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class ShortcutHelper {
+    private static final String CONTINUE_SUFFIX = ":continue";
+
+    private final ShortcutManager sm;
+    private final Activity context;
+    private final TvChannelHelper tvChannelHelper;
+    /**
+     * The name each PC's shortcut was last published under by {@link #createAppViewShortcutForOnlineHost}, by UUID.
+     * The shortcut is built from the UUID and that name alone, so a poll that changed neither asks the system's
+     * shortcut service nothing. Polls come from several threads.
+     */
+    private final Map<String, String> published = new ConcurrentHashMap<>();
+
+    public ShortcutHelper(Activity context) {
+        this.context = context;
+        sm = context.getSystemService(ShortcutManager.class);
+        this.tvChannelHelper = new TvChannelHelper(context);
+    }
+
+    private void reapShortcutsForDynamicAdd() {
+        // Any PC's shortcut may be the one that goes.
+        published.clear();
+        List<ShortcutInfo> dynamicShortcuts = new ArrayList<>(sm.getDynamicShortcuts());
+        while (!dynamicShortcuts.isEmpty() && dynamicShortcuts.size() >= sm.getMaxShortcutCountPerActivity()) {
+            ShortcutInfo maxRankShortcut = dynamicShortcuts.get(0);
+            for (ShortcutInfo scut : dynamicShortcuts) {
+                if (maxRankShortcut.getRank() < scut.getRank()) {
+                    maxRankShortcut = scut;
+                }
+            }
+            sm.removeDynamicShortcuts(Collections.singletonList(maxRankShortcut.getId()));
+            dynamicShortcuts.remove(maxRankShortcut);
+        }
+    }
+
+    private List<ShortcutInfo> getAllShortcuts() {
+        LinkedList<ShortcutInfo> list = new LinkedList<>();
+        list.addAll(sm.getDynamicShortcuts());
+        list.addAll(sm.getPinnedShortcuts());
+        return list;
+    }
+
+    private ShortcutInfo getInfoForId(String id) {
+        List<ShortcutInfo> shortcuts = getAllShortcuts();
+
+        for (ShortcutInfo info : shortcuts) {
+            if (info.getId().equals(id)) {
+                return info;
+            }
+        }
+
+        return null;
+    }
+
+    private boolean isExistingDynamicShortcut(String id) {
+        for (ShortcutInfo si : sm.getDynamicShortcuts()) {
+            if (si.getId().equals(id)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public void reportComputerShortcutUsed(ComputerDetails computer) {
+        if (getInfoForId(computer.uuid) != null) {
+            sm.reportShortcutUsed(computer.uuid);
+        }
+    }
+
+    /** {@code artKey}: the launch's cover key ({@code Game.EXTRA_APP_ART_KEY}), or null. */
+    public void reportGameLaunched(ComputerDetails computer, NvApp app, String artKey) {
+        tvChannelHelper.createTvChannel(computer);
+        String resolvedArtKey = tvChannelHelper.addGameToChannel(computer, app, artKey);
+        if (app.getRole() == NvApp.Role.STREAM) {
+            // A convenience: the system's shortcut service failing must not stop the stream being started.
+            try {
+                reportContinue(computer, app, resolvedArtKey != null ? resolvedArtKey : artKey);
+            } catch (RuntimeException e) {
+                LimeLog.warning("Could not update the Continue shortcut: " + e);
+            }
+        }
+    }
+
+    void reportContinue(ComputerDetails computer, NvApp app) {
+        reportContinue(computer, app, null);
+    }
+
+    /**
+     * Long-pressing the app icon offers the last game first. Its id starts with the PC's, so removing the PC takes
+     * it along ({@link #disableComputerShortcut}); there is one, so the previous PC's goes when another PC plays.
+     */
+    void reportContinue(ComputerDetails computer, NvApp app, String artKey) {
+        String id = computer.uuid + CONTINUE_SUFFIX;
+        List<String> others = new ArrayList<>();
+        for (ShortcutInfo info : sm.getDynamicShortcuts()) {
+            if (info.getId().endsWith(CONTINUE_SUFFIX) && !info.getId().equals(id)) others.add(info.getId());
+        }
+        if (!others.isEmpty()) sm.removeDynamicShortcuts(others);
+        String label = context.getString(R.string.open_play_continue, app.getAppName());
+        ShortcutInfo info = new ShortcutInfo.Builder(context, id)
+                .setIntent(ServerHelper.createAppShortcutIntent(context, computer, app, artKey))
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(Icon.createWithResource(context, R.mipmap.ic_pc_scut))
+                .setRank(0)
+                .build();
+        if (!isExistingDynamicShortcut(id)) reapShortcutsForDynamicAdd();
+        // Also replaces this PC's previous one: the same id.
+        sm.addDynamicShortcuts(Collections.singletonList(info));
+        sm.reportShortcutUsed(id);
+    }
+
+    public void createAppViewShortcut(ComputerDetails computer, boolean forceAdd, boolean newlyPaired) {
+        ShortcutInfo sinfo = new ShortcutInfo.Builder(context, computer.uuid)
+                .setIntent(ServerHelper.createPcShortcutIntent(context, computer))
+                .setShortLabel(computer.displayName())
+                .setLongLabel(computer.displayName())
+                .setIcon(Icon.createWithResource(context, R.mipmap.ic_pc_scut))
+                .build();
+
+        ShortcutInfo existingSinfo = getInfoForId(computer.uuid);
+        if (existingSinfo != null) {
+            // Update in place
+            sm.updateShortcuts(Collections.singletonList(sinfo));
+            sm.enableShortcuts(Collections.singletonList(computer.uuid));
+        }
+
+        // Reap shortcuts to make space for this if it's new
+        // NOTE: This CAN'T be an else on the above if, because it's
+        // possible that we have an existing shortcut but it's not a dynamic one.
+        if (!isExistingDynamicShortcut(computer.uuid)) {
+            // To avoid a random carousel of shortcuts popping in and out based on polling status,
+            // we only add shortcuts if it's not at the limit or the user made a conscious action
+            // to interact with this PC.
+
+            if (forceAdd) {
+                // This should free an entry for us to add one below
+                reapShortcutsForDynamicAdd();
+            }
+
+            // We still need to check the maximum shortcut count even after reaping,
+            // because there's a possibility that it could be zero.
+            if (sm.getDynamicShortcuts().size() < sm.getMaxShortcutCountPerActivity()) {
+                // Add a shortcut if there is room
+                sm.addDynamicShortcuts(Collections.singletonList(sinfo));
+            }
+        }
+
+        if (newlyPaired) {
+            // Avoid hammering the channel API for each computer poll because it will throttle us
+            tvChannelHelper.createTvChannel(computer);
+            tvChannelHelper.requestChannelOnHomeScreen(computer);
+        }
+    }
+
+    public void createAppViewShortcutForOnlineHost(ComputerDetails details) {
+        String uuid = details.uuid;
+        String name = details.displayName();
+        if (uuid == null || name == null) {
+            createAppViewShortcut(details, false, false);
+            return;
+        }
+        if (name.equals(published.get(uuid))) {
+            return;
+        }
+        createAppViewShortcut(details, false, false);
+        // Remembered only once it is among the dynamic shortcuts: with no room for it yet, the next poll tries again.
+        if (isExistingDynamicShortcut(uuid)) {
+            published.put(uuid, name);
+        }
+    }
+
+    /** The next poll of each PC publishes its shortcut again; shortcuts may have changed behind this helper's back. */
+    public void forgetPublished() {
+        published.clear();
+    }
+
+    /** Asks the launcher to pin a shortcut that opens this PC's library. */
+    public boolean createPinnedPcShortcut(ComputerDetails computer) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !sm.isRequestPinShortcutSupported()) {
+            return false;
+        }
+        ShortcutInfo info = new ShortcutInfo.Builder(context, computer.uuid)
+                .setIntent(ServerHelper.createPcShortcutIntent(context, computer))
+                .setShortLabel(computer.displayName())
+                .setLongLabel(computer.displayName())
+                .setIcon(Icon.createWithResource(context, R.mipmap.ic_pc_scut))
+                .build();
+        return sm.requestPinShortcut(info, null);
+    }
+
+    static String getShortcutIdForGame(ComputerDetails computer, NvApp app) {
+        return app.getAppUuid().isEmpty() ? computer.uuid + app.getAppId() :
+                computer.uuid + ":app:" + app.getAppUuid();
+    }
+
+    @TargetApi(Build.VERSION_CODES.O)
+    public boolean createPinnedGameShortcut(ComputerDetails computer, NvApp app, Bitmap iconBits) {
+        if (sm.isRequestPinShortcutSupported()) {
+            Icon appIcon;
+
+            if (iconBits != null) {
+                appIcon = Icon.createWithAdaptiveBitmap(iconBits);
+            } else {
+                appIcon = Icon.createWithResource(context, R.mipmap.ic_pc_scut);
+            }
+
+            ShortcutInfo sInfo = new ShortcutInfo.Builder(context, getShortcutIdForGame(computer, app))
+                .setIntent(ServerHelper.createAppShortcutIntent(context, computer, app))
+                .setShortLabel(app.getAppName() + " (" + computer.displayName() + ")")
+                .setIcon(appIcon)
+                .build();
+
+            return sm.requestPinShortcut(sInfo, null);
+        } else {
+            return false;
+        }
+    }
+
+    public void disableComputerShortcut(ComputerDetails computer, CharSequence reason) {
+        if (computer.uuid != null) {
+            published.remove(computer.uuid);
+        }
+        tvChannelHelper.deleteChannel(computer);
+        // Delete the computer shortcut itself
+        if (getInfoForId(computer.uuid) != null) {
+            sm.disableShortcuts(Collections.singletonList(computer.uuid), reason);
+        }
+
+        // Delete all associated app shortcuts too
+        List<ShortcutInfo> shortcuts = getAllShortcuts();
+        LinkedList<String> appShortcutIds = new LinkedList<>();
+        for (ShortcutInfo info : shortcuts) {
+            if (info.getId().startsWith(computer.uuid)) {
+                appShortcutIds.add(info.getId());
+            }
+        }
+        sm.disableShortcuts(appShortcutIds, reason);
+    }
+
+    public void disableAppShortcut(ComputerDetails computer, NvApp app, CharSequence reason) {
+        tvChannelHelper.deleteProgram(computer, app);
+        String id = getShortcutIdForGame(computer, app);
+        if (getInfoForId(id) != null) {
+            sm.disableShortcuts(Collections.singletonList(id), reason);
+        }
+    }
+
+    public void enableAppShortcut(ComputerDetails computer, NvApp app) {
+        String id = getShortcutIdForGame(computer, app);
+        if (getInfoForId(id) != null) {
+            sm.enableShortcuts(Collections.singletonList(id));
+        }
+    }
+}

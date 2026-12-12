@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pair_otp_title">Ghép đôi bằng mã PIN dùng một lần</string>
+    <string name="pair_otp_help">Nhập mã PIN và cụm mật khẩu từ PC.\nMã PIN hết hạn sau ba phút.</string>
+    <string name="pair_otp_pin">Mã PIN dùng một lần</string>
+    <string name="pair_otp_passphrase">Cụm mật khẩu</string>
+    <string name="pair_otp_invalid_pin">Nhập mã PIN bốn chữ số từ PC.</string>
+    <string name="pair_otp_invalid_passphrase">Nhập cụm mật khẩu của PC (ít nhất bốn ký tự).</string>
+    <string name="guide_title">Kết nối với PC của bạn</string>
+    <string name="guide_text">Nightjar tìm các PC trong mạng này đang chạy ứng dụng stream tương thích Moonlight. Hãy chọn PC của bạn, rồi nhập mã PIN mà thiết bị này hiển thị vào phần cài đặt hoặc giao diện web của PC.</string>
+    <string name="guide_done">Đã hiểu</string>
+    <string name="guide_troubleshooting">Trợ giúp</string>
+</resources>

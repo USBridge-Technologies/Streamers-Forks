@@ -1,0 +1,378 @@
+{
+  "missing_headers": {
+    "rust": [
+      "client/protocol/client/src/http/pace.rs",
+      "client/protocol/client/src/http/probe.rs",
+      "client/protocol/desktop-media/src/controller_mouse.rs",
+      "client/protocol/desktop-media/src/network.rs",
+      "client/protocol/desktop-media/src/stream/cursor.rs",
+      "client/protocol/desktop-media/src/stream/microphone.rs",
+      "client/protocol/desktop-media/src/stream/packed444.rs",
+      "client/protocol/desktop-media/src/stream/pyrowave_gpu.rs",
+      "client/protocol/desktop-media/src/stream/touch.rs",
+      "client/protocol/desktop-media/src/stream/upscale.rs",
+      "rust/assets/version_info.rs",
+      "rust/core/input-policy/src/dualsense/descriptors.rs",
+      "rust/core/session/src/webrtc/mod.rs",
+      "rust/host/src/bin/butterpollo-start.rs",
+      "rust/host/stream/src/library.rs",
+      "rust/host/stream/src/maintenance.rs",
+      "rust/host/stream/src/nvhttp.rs",
+      "rust/host/stream/src/pyrowave_send/transport.rs",
+      "rust/host/stream/src/remote_display.rs",
+      "rust/host/stream/src/rtsp_server.rs",
+      "rust/host/stream/src/state/test_support.rs",
+      "rust/host/stream/src/stream/device_recovery.rs",
+      "rust/host/stream/src/telemetry.rs",
+      "rust/host/stream/src/tls.rs",
+      "rust/windows/graphics/src/timing.rs",
+      "rust/windows/io/src/audio.rs",
+      "rust/windows/io/src/input/gamepad_backend.rs",
+      "rust/windows/io/src/keylayout.rs"
+    ],
+    "java_kt": [
+      "client/app/src/debug/java/com/limelight/CrashTestActivity.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoAppView.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoComputerManagerService.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoContext.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoControllerMappingActivity.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoFixtures.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoGameActivity.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoLauncherActivity.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoMetrics.java",
+      "client/app/src/debug/java/com/limelight/demo/DemoPcView.java",
+      "client/app/src/main/java/com/limelight/AppView.java",
+      "client/app/src/main/java/com/limelight/Game.java",
+      "client/app/src/main/java/com/limelight/HelpActivity.java",
+      "client/app/src/main/java/com/limelight/LatencyBenchmarkActivity.java",
+      "client/app/src/main/java/com/limelight/LimeLog.java",
+      "client/app/src/main/java/com/limelight/NightjarApplication.java",
+      "client/app/src/main/java/com/limelight/PcView.java",
+      "client/app/src/main/java/com/limelight/PosterContentProvider.java",
+      "client/app/src/main/java/com/limelight/ShortcutTrampoline.java",
+      "client/app/src/main/java/com/limelight/StreamRateChanges.java",
+      "client/app/src/main/java/com/limelight/StreamReconfigureRequester.java",
+      "client/app/src/main/java/com/limelight/WindowFocusActionQueue.java",
+      "client/app/src/main/java/com/limelight/binding/PlatformBinding.java",
+      "client/app/src/main/java/com/limelight/binding/audio/AudioBufferPolicy.java",
+      "client/app/src/main/java/com/limelight/binding/audio/MicrophoneCapture.java",
+      "client/app/src/main/java/com/limelight/binding/audio/MicrophoneStatus.java",
+      "client/app/src/main/java/com/limelight/binding/input/InputBatcher.java",
+      "client/app/src/main/java/com/limelight/binding/input/MouseDeltaAccumulator.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/AndroidPointerIconCaptureProvider.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/InputCaptureManager.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/InputCaptureProvider.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/NullCaptureProvider.java",
+      "client/app/src/main/java/com/limelight/binding/input/capture/ShieldCaptureProvider.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/AbstractController.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/AbstractXboxController.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/DualSenseController.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/DualSenseHaptics.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/DualSenseReport.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/SwitchProController.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/SwitchProReport.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/UsbDriverListener.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/UsbDriverService.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/Xbox360Controller.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/Xbox360WirelessDongle.java",
+      "client/app/src/main/java/com/limelight/binding/input/driver/XboxOneController.java",
+      "client/app/src/main/java/com/limelight/binding/input/touch/AbsoluteTouchContext.java",
+      "client/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java",
+      "client/app/src/main/java/com/limelight/binding/input/touch/TouchContext.java",
+      "client/app/src/main/java/com/limelight/binding/video/DecoderPerformanceHints.java",
+      "client/app/src/main/java/com/limelight/binding/video/DisplayFrameRatePolicy.java",
+      "client/app/src/main/java/com/limelight/binding/video/FrameLatencyStats.java",
+      "client/app/src/main/java/com/limelight/binding/video/FramePacingPolicy.java",
+      "client/app/src/main/java/com/limelight/binding/video/FsrConstants.java",
+      "client/app/src/main/java/com/limelight/binding/video/GlesUpscaler.java",
+      "client/app/src/main/java/com/limelight/binding/video/GpuDriverStore.java",
+      "client/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java",
+      "client/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java",
+      "client/app/src/main/java/com/limelight/binding/video/Packed444.java",
+      "client/app/src/main/java/com/limelight/binding/video/PerfOverlayListener.java",
+      "client/app/src/main/java/com/limelight/binding/video/PerformanceOverlay.java",
+      "client/app/src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java",
+      "client/app/src/main/java/com/limelight/binding/video/SgsrConstants.java",
+      "client/app/src/main/java/com/limelight/binding/video/StreamResizePolicy.java",
+      "client/app/src/main/java/com/limelight/binding/video/UpscalingFrameQueue.java",
+      "client/app/src/main/java/com/limelight/binding/video/UpscalingPolicy.java",
+      "client/app/src/main/java/com/limelight/binding/video/VideoStats.java",
+      "client/app/src/main/java/com/limelight/computers/ComputerManagerListener.java",
+      "client/app/src/main/java/com/limelight/discovery/DiscoveryService.java",
+      "client/app/src/main/java/com/limelight/grid/AppGridAdapter.java",
+      "client/app/src/main/java/com/limelight/grid/GenericGridAdapter.java",
+      "client/app/src/main/java/com/limelight/grid/PcGridAdapter.java",
+      "client/app/src/main/java/com/limelight/grid/assets/CachedAppAssetLoader.java",
+      "client/app/src/main/java/com/limelight/grid/assets/DiskAssetLoader.java",
+      "client/app/src/main/java/com/limelight/grid/assets/MemoryAssetLoader.java",
+      "client/app/src/main/java/com/limelight/grid/assets/NetworkAssetLoader.java",
+      "client/app/src/main/java/com/limelight/grid/assets/ScaledBitmap.java",
+      "client/app/src/main/java/com/limelight/nvstream/ConnectionContext.java",
+      "client/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java",
+      "client/app/src/main/java/com/limelight/nvstream/StreamConfiguration.java",
+      "client/app/src/main/java/com/limelight/nvstream/av/audio/AudioRenderer.java",
+      "client/app/src/main/java/com/limelight/nvstream/av/video/VideoDecoderRenderer.java",
+      "client/app/src/main/java/com/limelight/nvstream/http/ComputerDetails.java",
+      "client/app/src/main/java/com/limelight/nvstream/http/HostHttpResponseException.java",
+      "client/app/src/main/java/com/limelight/nvstream/http/LimelightCryptoProvider.java",
+      "client/app/src/main/java/com/limelight/nvstream/http/NvApp.java",
+      "client/app/src/main/java/com/limelight/nvstream/input/ControllerPacket.java",
+      "client/app/src/main/java/com/limelight/nvstream/input/KeyboardPacket.java",
+      "client/app/src/main/java/com/limelight/nvstream/input/MouseButtonPacket.java",
+      "client/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java",
+      "client/app/src/main/java/com/limelight/nvstream/mdns/JmDNSDiscoveryAgent.java",
+      "client/app/src/main/java/com/limelight/nvstream/mdns/MdnsComputer.java",
+      "client/app/src/main/java/com/limelight/nvstream/mdns/MdnsDiscoveryListener.java",
+      "client/app/src/main/java/com/limelight/nvstream/mdns/NsdManagerDiscoveryAgent.java",
+      "client/app/src/main/java/com/limelight/preferences/AddComputerManually.java",
+      "client/app/src/main/java/com/limelight/preferences/ConfirmDeleteOscPreference.java",
+      "client/app/src/main/java/com/limelight/preferences/GlPreferences.java",
+      "client/app/src/main/java/com/limelight/preferences/GpuDriverSettings.java",
+      "client/app/src/main/java/com/limelight/preferences/LanguagePreference.java",
+      "client/app/src/main/java/com/limelight/preferences/MaterialListPreference.java",
+      "client/app/src/main/java/com/limelight/preferences/PresetPreference.java",
+      "client/app/src/main/java/com/limelight/preferences/SeekBarPreference.java",
+      "client/app/src/main/java/com/limelight/preferences/SettingsSearch.java",
+      "client/app/src/main/java/com/limelight/preferences/SmallIconCheckboxPreference.java",
+      "client/app/src/main/java/com/limelight/preferences/StreamPreset.java",
+      "client/app/src/main/java/com/limelight/ui/AdapterFragment.java",
+      "client/app/src/main/java/com/limelight/ui/AdapterFragmentCallbacks.java",
+      "client/app/src/main/java/com/limelight/ui/AdaptiveLayout.java",
+      "client/app/src/main/java/com/limelight/ui/GameGestures.java",
+      "client/app/src/main/java/com/limelight/ui/PictureInPicturePolicy.java",
+      "client/app/src/main/java/com/limelight/ui/StreamView.java",
+      "client/app/src/main/java/com/limelight/ui/UiNavigation.java",
+      "client/app/src/main/java/com/limelight/utils/CacheHelper.java",
+      "client/app/src/main/java/com/limelight/utils/ConnectionTestStats.java",
+      "client/app/src/main/java/com/limelight/utils/CrashCapture.java",
+      "client/app/src/main/java/com/limelight/utils/CrashRecord.java",
+      "client/app/src/main/java/com/limelight/utils/Dialog.java",
+      "client/app/src/main/java/com/limelight/utils/HelpLauncher.java",
+      "client/app/src/main/java/com/limelight/utils/LatencyBenchmarkStats.java",
+      "client/app/src/main/java/com/limelight/utils/ProblemReport.java",
+      "client/app/src/main/java/com/limelight/utils/PyroWaveBandwidthTest.java",
+      "client/app/src/main/java/com/limelight/utils/RedactedLog.java",
+      "client/app/src/main/java/com/limelight/utils/ServerHelper.java",
+      "client/app/src/main/java/com/limelight/utils/ShortcutHelper.java",
+      "client/app/src/main/java/com/limelight/utils/SpinnerDialog.java",
+      "client/app/src/main/java/com/limelight/utils/TvChannelHelper.java",
+      "client/app/src/main/java/com/limelight/utils/UiHelper.java",
+      "client/app/src/main/java/com/limelight/utils/Vector2d.java"
+    ]
+  },
+  "raw_config_read": {
+    "rust/host/stream/src/stream.rs": [
+      "187e5d40a73d4b77",
+      "19cf8f5faf91a393",
+      "3594e6639b4c83a8"
+    ],
+    "rust/host/stream/src/stream/clipboard_blobs.rs": [
+      "adf41d35fcf2d1bf",
+      "e2e521691622c6e5"
+    ],
+    "rust/host/stream/src/stream/video/setup.rs": [
+      "8e33a9cb9e52588a",
+      "a0fe460cb9f15bd1",
+      "e4c5409c47d33ec2"
+    ]
+  },
+  "rubylight_family_gating": {
+    "allowed": {
+      "client/app/src/main/java/com/limelight/nvstream/http/HostCapabilities.java": [
+        "b26e5aed0f5f4068",
+        "e66bd48b9cd6dc2c"
+      ],
+      "client/protocol/desktop-ui/src/host_page.rs": [
+        "5dba322ed4f60f1e"
+      ],
+      "client/protocol/policy/src/http/capabilities.rs": [
+        "27e639adfa982b11"
+      ]
+    },
+    "legacy": {
+      "client/app/src/main/java/com/limelight/GameAdaptation.java": [
+        "cc0c4b79d93b87f9"
+      ],
+      "client/app/src/main/java/com/limelight/nvstream/http/ComputerDetails.java": [
+        "bcd8d4ecf5aaa850"
+      ],
+      "client/app/src/main/java/com/limelight/utils/WiredLink.java": [
+        "d3b3ec94903da7d5"
+      ],
+      "client/protocol/client/src/http/launch.rs": [
+        "2a561e7f91d1b418",
+        "4fa0b43f3f488e07",
+        "50acf6fc98563b46",
+        "72ebbb4cf879ba4b"
+      ],
+      "client/protocol/desktop-media/src/stream/connect.rs": [
+        "927c229fde26f3ae"
+      ],
+      "client/protocol/desktop-media/src/stream/mod.rs": [
+        "00ef9d70a809cb52",
+        "f5389be131c5faf5"
+      ]
+    }
+  },
+  "unannotated_cfg_unix": {
+    "client/protocol/desktop-media/src/media/tests.rs": [
+      "9ac47239d6a438f8",
+      "a050560a9be87345",
+      "baa6ab51d3f3d65e"
+    ],
+    "client/protocol/desktop-media/src/pq_present_tests.rs": [
+      "1fd45f595a9218ac",
+      "34f167fa3b80da34",
+      "49f1c51151d10de5",
+      "6144639a366101df",
+      "7653c94e65eacaa6",
+      "972478cbf4cf6759",
+      "a2e19476f41d550e"
+    ],
+    "client/protocol/desktop-media/src/stream/color_probe.rs": [
+      "4df6e12475e6dccf",
+      "5b5e3760bcbaaf26",
+      "9779ea29130ac68a",
+      "baa6ab51d3f3d65e"
+    ],
+    "client/protocol/desktop-media/src/stream/gpu_planes.rs": [
+      "59c028930b0ef351",
+      "5c3e8bb960a82cae",
+      "606cf7a6c2670c63",
+      "803c7021a9c54c4a",
+      "92f20e91d8acc0ed",
+      "92fe64d50bae47bc",
+      "965806eb9d70b2bf",
+      "a7d37c1ea1637859",
+      "b6490215dc82127e",
+      "d8db2f81d7ec1606",
+      "df7c207091d39982",
+      "f55c164c539ccf46"
+    ],
+    "client/protocol/desktop-media/src/stream/gpu_planes/tests.rs": [
+      "64ce662f0e98bf2a",
+      "a2e19476f41d550e",
+      "a2e19476f41d550e",
+      "a2e19476f41d550e"
+    ],
+    "client/protocol/desktop-media/src/stream/mod.rs": [
+      "2b0b4ce55f47d969",
+      "c2ebe08c15f75937"
+    ],
+    "client/protocol/desktop-media/src/stream/packed444.rs": [
+      "521ab7eed407d5ad",
+      "804afde49180504e",
+      "a49a41cd04083b60",
+      "b9fd84a552bc5505",
+      "e4f761f3b3f6d822",
+      "f215bb3ea2c6b514"
+    ],
+    "client/protocol/desktop-media/src/stream/pipeline/tests.rs": [
+      "192856e7ca41f702",
+      "418d3c387dd4d5cd"
+    ],
+    "client/protocol/desktop-media/src/stream/present.rs": [
+      "052663bdd7b2958b",
+      "0b6c3abd631f311c",
+      "146967b51cd800a6",
+      "19ef237320fbd4aa",
+      "31a14a03ade3d80c",
+      "36c02c94af3a758b",
+      "5d8995d30522a407",
+      "9771d6601de1b1c0",
+      "9970edeb2737e30a",
+      "a113b08d4eea5931",
+      "a1f1612c5806dd8b",
+      "a8fe9c2223fcd0d2",
+      "a99f284bf34de74f",
+      "b16385f99c2377bb",
+      "b99ffc86c5b5ad5b",
+      "bed405147398a6e1",
+      "beedc58379a7c3d6",
+      "bfcee4456c5987a8",
+      "c1c2c28052b4d6c3",
+      "c98d3fc3486ed58f",
+      "dedbde05feb00330",
+      "e80d2d254d1cd7e1",
+      "e9756c80c90ef218",
+      "ea9cf4d8e4ae0cef",
+      "f338aed4e7f5b7ad",
+      "f3933a58505f0d79",
+      "fd6c3da075887e8c"
+    ],
+    "client/protocol/desktop-media/src/stream/present/direct_draw.rs": [
+      "245f2a5310ac7643",
+      "25b592b3e621eb69",
+      "67fe08557c51d2c9",
+      "752bbe8026b1c035",
+      "e6312c649f8b0a70",
+      "f33ab25e1516055a"
+    ],
+    "client/protocol/desktop-media/src/stream/present/planes.rs": [
+      "24c24e5a775410e4",
+      "2f281a41aaf6490e",
+      "3887b15bc34801d0",
+      "b8642b50a7ee4c97",
+      "bcbfd72d30e88700",
+      "eb668ba65dc07fc8"
+    ],
+    "client/protocol/desktop-media/src/stream/present/upload.rs": [
+      "042c5804d5f5a6a5",
+      "086574b6c5905205",
+      "1f31d61f8bc9888d",
+      "26b125e0870b0d43",
+      "48165d5de90204bc",
+      "8e99e18cb1c43c05",
+      "a7e1669de3faed9b",
+      "addf13c2d48d9762",
+      "d0aaa9bcdbebcc4a",
+      "d90a249c84043627",
+      "de5c9df2bf039e8e",
+      "ec335d9682cd7883"
+    ],
+    "client/protocol/desktop-media/src/stream/pyrowave_mode.rs": [
+      "c6294a02bbf1f58c"
+    ],
+    "client/protocol/desktop-media/src/stream/shader.rs": [
+      "0528faab63800828",
+      "afe3977749ff8843",
+      "bd3b21f64188193c"
+    ],
+    "client/protocol/desktop/src/app/launch.rs": [
+      "40f44c6c9e70b9ce",
+      "4df6e12475e6dccf",
+      "56c4c4de424e88f8",
+      "baa6ab51d3f3d65e"
+    ],
+    "client/protocol/desktop/src/app/renderer.rs": [
+      "180654e7a2c723b1",
+      "a3d4879b5cc32913",
+      "b4364bab242c6c7c",
+      "b51adcae83f9accd"
+    ],
+    "client/protocol/desktop/src/cli/tests.rs": [
+      "a2e19476f41d550e"
+    ],
+    "client/protocol/desktop/src/link_channel.rs": [
+      "22c0033d4af40680",
+      "ef3d276fda67eb1c"
+    ],
+    "client/protocol/desktop/src/logpipe.rs": [
+      "bcdbd693efc665f4"
+    ],
+    "client/protocol/desktop/src/self_update.rs": [
+      "0833d2f2e62b0984",
+      "24ed4f912a122389",
+      "85332b038a6e89fc"
+    ],
+    "client/protocol/desktop/src/self_update/tests.rs": [
+      "baa6ab51d3f3d65e",
+      "baa6ab51d3f3d65e",
+      "baa6ab51d3f3d65e"
+    ],
+    "client/protocol/desktop/src/tests.rs": [
+      "6f1d7400e74d3c67"
+    ]
+  }
+}

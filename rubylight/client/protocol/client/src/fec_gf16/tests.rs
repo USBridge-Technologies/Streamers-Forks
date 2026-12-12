@@ -1,0 +1,319 @@
+//! GF(2^16) receive tests: the host's golden packets, blocks past 255 shards, more than four
+//! blocks, loss, reordering and duplicates, too much loss, and the odd-length refusal.
+
+use super::*;
+use reed_solomon_simd::ReedSolomonEncoder;
+use rubylight_protocol::fec_gf16::{
+    HEADER_OFFSET, MULTI_FEC_FLAG_GF16, MULTI_FEC_FLAGS_OFFSET, PAYLOAD_OFFSET,
+};
+
+/// Packets as the host frames them (`butterpollo_media_policy::fec_gf16`), plaintext: frame
+/// header and payload over `slice`-byte shards, `blocks` of at most `per_block` data shards,
+/// `percent` parity.
+fn frame_packets(
+    frame: u32,
+    payload: &[u8],
+    slice: usize,
+    per_block: usize,
+    percent: usize,
+) -> Vec<Vec<u8>> {
+    let total = payload.len() + 8;
+    let mut bytes = vec![1, 7, 0, 2];
+    let last = total % slice;
+    bytes.extend_from_slice(&((if last == 0 { slice } else { last }) as u16).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(payload);
+    bytes.resize(total.div_ceil(slice) * slice, 0);
+    let shards: Vec<&[u8]> = bytes.chunks(slice).collect();
+    let blocks: Vec<&[&[u8]]> = shards.chunks(per_block).collect();
+    let mut packets = Vec::new();
+    for (index, data) in blocks.iter().enumerate() {
+        let parity_count = (data.len() * percent).div_ceil(100);
+        let parity: Vec<Vec<u8>> = if parity_count == 0 {
+            Vec::new()
+        } else {
+            let mut encoder = ReedSolomonEncoder::new(data.len(), parity_count, slice).unwrap();
+            for shard in data.iter() {
+                encoder.add_original_shard(shard).unwrap();
+            }
+            encoder
+                .encode()
+                .unwrap()
+                .recovery_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        for (i, body) in data
+            .iter()
+            .copied()
+            .chain(parity.iter().map(Vec::as_slice))
+            .enumerate()
+        {
+            let mut packet = vec![0u8; PAYLOAD_OFFSET + slice];
+            packet[0] = 0x90;
+            packet[20..24].copy_from_slice(&frame.to_le_bytes());
+            packet[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+            let header = BlockHeader {
+                shard_index: i as u16,
+                data_shards: data.len() as u16,
+                parity_shards: parity_count as u16,
+                block_index: index as u8,
+                block_count: blocks.len() as u8,
+            };
+            packet[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&header.encode());
+            packet[PAYLOAD_OFFSET..].copy_from_slice(body);
+            packets.push(packet);
+        }
+    }
+    packets
+}
+
+fn picture(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 13 + i / 501) as u8).collect()
+}
+
+fn assemble(packets: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Gf16Frame>, FecError> {
+    let mut assembler = Gf16FrameAssembler::default();
+    let mut out = None;
+    for packet in packets {
+        if let Some(frame) = assembler.push(&packet)? {
+            out = Some(frame);
+        }
+    }
+    Ok(out)
+}
+
+/// The two packets of the host's golden frame (`fec_gf16::tests::a_small_frame_carries_the_golden_header`):
+/// ten bytes of 0xAB, frame 7, sequence 0x1234, 1392-byte packets.
+fn golden() -> Vec<Vec<u8>> {
+    let mut data = vec![0u8; 1392 + 16];
+    data[..PAYLOAD_OFFSET + 18].copy_from_slice(&[
+        0x90, 0, 0x12, 0x34, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, // RTP
+        0, 0x34, 0x12, 0, 7, 0, 0, 0, 7, 0, 0x30, 0, 0x40, 1, 0, 0, // Moonlight
+        0, 0, 1, 0, 1, 0, 0, 1, // block header
+        1, 12, 0, 5, 18, 0, 0, 0, // frame header
+        0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB,
+    ]);
+    let mut parity = data.clone();
+    parity[2..4].copy_from_slice(&[0x12, 0x35]);
+    parity[16..20].copy_from_slice(&[0, 0x35, 0x12, 0]);
+    parity[24] = 0;
+    parity[HEADER_OFFSET] = 1;
+    vec![data, parity]
+}
+
+#[test]
+fn the_hosts_golden_frame_assembles_whole_or_from_its_parity() {
+    let expected = Gf16Frame {
+        frame_index: 7,
+        frame_type: 5,
+        host_latency: 12,
+        capture_start_host_us: 0,
+        data: vec![0xAB; 10],
+        recovered: 0,
+    };
+    assert_eq!(assemble(golden()).unwrap(), Some(expected.clone()));
+    // The data packet lost: one parity shard of one data shard rebuilds it.
+    let parity_only = golden().split_off(1);
+    assert_eq!(
+        assemble(parity_only).unwrap(),
+        Some(Gf16Frame {
+            recovered: 1,
+            ..expected
+        })
+    );
+}
+
+#[test]
+fn a_block_past_255_shards_recovers_any_loss_up_to_its_parity() {
+    let payload = picture(600 * 1368 - 8);
+    let packets = frame_packets(9, &payload, 1368, 8192, 20);
+    assert_eq!(packets.len(), 720);
+    // 100 data and 20 parity shards lost, the rest reordered, every tenth sent twice.
+    let mut kept: Vec<Vec<u8>> = packets
+        .iter()
+        .enumerate()
+        .filter(|&(n, _)| !((n < 600 && n % 6 == 1) || (600..620).contains(&n)))
+        .map(|(_, p)| p.clone())
+        .collect();
+    kept.reverse();
+    let duplicates: Vec<Vec<u8>> = kept.iter().step_by(10).cloned().collect();
+    kept.extend(duplicates);
+    let frame = assemble(kept.clone()).unwrap().expect("recovered");
+    assert_eq!(frame.data, payload);
+    assert_eq!(frame.recovered, 100);
+    // One more data shard lost and the frame never completes.
+    let one_more: Vec<Vec<u8>> = kept
+        .into_iter()
+        .filter(|p| {
+            BlockHeader::decode(&p[HEADER_OFFSET..])
+                .unwrap()
+                .shard_index
+                != 2
+        })
+        .collect();
+    assert_eq!(assemble(one_more).unwrap(), None);
+}
+
+#[test]
+fn a_frame_of_more_than_four_blocks_assembles() {
+    // Small blocks keep the test quick; the framing is the same at 8192 shards a block.
+    let payload = picture(1_100 * 232 - 50);
+    let packets = frame_packets(3, &payload, 232, 200, 10);
+    let lost: Vec<Vec<u8>> = packets
+        .into_iter()
+        .enumerate()
+        .filter(|(n, _)| n % 211 != 5)
+        .map(|(_, p)| p)
+        .collect();
+    let frame = assemble(lost).unwrap().expect("recovered");
+    assert_eq!(frame.data, payload);
+    // Six blocks; four of the six lost packets were data.
+    assert_eq!(frame.recovered, 4);
+}
+
+#[test]
+fn a_newer_frame_drops_the_one_in_progress_and_older_packets_are_ignored() {
+    let first = frame_packets(10, &picture(5_000), 1368, 8192, 20);
+    let second = frame_packets(11, &picture(3_000), 1368, 8192, 20);
+    let mut assembler = Gf16FrameAssembler::default();
+    assert_eq!(assembler.push(&first[0]).unwrap(), None);
+    let mut done = None;
+    for packet in &second {
+        if let Some(frame) = assembler.push(packet).unwrap() {
+            done = Some(frame);
+        }
+    }
+    assert_eq!(done.unwrap().data, picture(3_000));
+    assert_eq!(assembler.frames_dropped, 1);
+    // The older frame's packets, and the finished frame's again, change nothing.
+    for packet in first.iter().chain(&second) {
+        assert_eq!(assembler.push(packet).unwrap(), None);
+    }
+    assert_eq!(assembler.frames_dropped, 1);
+}
+
+#[test]
+fn malformed_packets_are_refused() {
+    let mut assembler = Gf16FrameAssembler::default();
+    let mut packet = golden().remove(0);
+    let mut moonlight = packet.clone();
+    moonlight[MULTI_FEC_FLAGS_OFFSET] = 0x10;
+    assert_eq!(assembler.push(&moonlight), Err(FecError::BadShards));
+    assert_eq!(
+        assembler.push(&packet[..packet.len() - 1]),
+        Err(FecError::BadShards),
+        "odd payload"
+    );
+    packet[HEADER_OFFSET + 7] = 0;
+    assert_eq!(
+        assembler.push(&packet),
+        Err(FecError::BadShards),
+        "no blocks"
+    );
+}
+
+#[test]
+fn the_decoder_checks_its_shards() {
+    let mut decoder = Gf16Decoder::default();
+    let mut buf = [0u8; 4 * 8];
+    let mut slots: Vec<&mut [u8]> = buf.chunks_mut(8).collect();
+    let have = [true, true, false, false];
+    let parity: &[u8] = &[0u8; 8];
+    assert_eq!(
+        decoder.reconstruct(2, &mut slots, &have, &[(0, parity)]),
+        Err(FecError::TooFewShards)
+    );
+    assert_eq!(
+        decoder.reconstruct(2, &mut slots, &have, &[(2, parity), (0, parity)]),
+        Err(FecError::BadShards)
+    );
+    assert_eq!(
+        decoder.reconstruct(2, &mut slots, &have, &[(0, &parity[..6]), (1, parity)]),
+        Err(FecError::BadShards)
+    );
+    assert_eq!(
+        decoder.reconstruct(2, &mut slots, &[true; 3], &[]),
+        Err(FecError::BadShards)
+    );
+    let mut odd = [0u8; 2 * 7];
+    let mut odd_slots: Vec<&mut [u8]> = odd.chunks_mut(7).collect();
+    assert_eq!(
+        decoder.reconstruct(1, &mut odd_slots, &[true, false], &[(0, &[0u8; 7][..])]),
+        Err(FecError::BadShards)
+    );
+    // Nothing missing: nothing to do.
+    assert_eq!(decoder.reconstruct(2, &mut slots, &[true; 4], &[]), Ok(()));
+}
+
+#[test]
+fn assembler_recycles_blocks_across_varying_frame_sizes_and_recovery() {
+    let mut assembler = Gf16FrameAssembler::default();
+    let payloads: Vec<Vec<u8>> = vec![
+        (0u8..=255).cycle().take(4000).collect(),
+        (50u8..=255).cycle().take(900).collect(),
+        (11u8..=255).cycle().take(6500).collect(),
+    ];
+    for (idx, payload) in payloads.iter().enumerate() {
+        let frame_no = (idx + 1) as u32;
+        let packets = frame_packets(frame_no, payload, 64, 16, 25);
+        // Drop the first data shard of block 0 on every frame to exercise parity recovery with recycled buffers.
+        let mut assembled = None;
+        for (i, packet) in packets.iter().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            if let Some(frame) = assembler.push(packet).unwrap() {
+                assembled = Some(frame);
+                break;
+            }
+        }
+        let frame = assembled.expect("frame rebuilt from recycled blocks");
+        assert_eq!(frame.frame_index, frame_no);
+        assert_eq!(frame.data, *payload);
+        assert_eq!(frame.recovered, 1);
+    }
+}
+
+#[test]
+fn push_into_reuses_buffer_and_rejects_finished_or_older_frames() {
+    let mut assembler = Gf16FrameAssembler::default();
+    let large: Vec<u8> = (0u8..=255).cycle().take(5000).collect();
+    let small: Vec<u8> = (77u8..=255).cycle().take(600).collect();
+    let mut scratch = Vec::with_capacity(8192);
+    let initial_ptr = scratch.as_ptr();
+
+    let packets1 = frame_packets(10, &large, 64, 16, 25);
+    assert!(!assembler.rejects_frame(10));
+    let mut got1 = None;
+    for pkt in &packets1 {
+        if let Some(frame) = assembler.push_into(pkt, &mut scratch).unwrap() {
+            got1 = Some(frame);
+            break;
+        }
+    }
+    let frame1 = got1.expect("frame 10 assembled");
+    assert_eq!(frame1.data, large);
+    assert_eq!(frame1.data.as_ptr(), initial_ptr, "scratch allocation reused");
+    assert!(assembler.rejects_frame(10), "finished frame is rejected");
+    assert!(assembler.rejects_frame(9), "older frame is rejected");
+    assert!(!assembler.rejects_frame(11), "newer frame is accepted");
+    scratch = frame1.data;
+    scratch.clear();
+
+    // Smaller frame reuses the block backing buffers without shrinking or re-zeroing them.
+    let packets2 = frame_packets(11, &small, 64, 16, 25);
+    let mut got2 = None;
+    for pkt in &packets2 {
+        if let Some(frame) = assembler.push_into(pkt, &mut scratch).unwrap() {
+            got2 = Some(frame);
+            break;
+        }
+    }
+    let frame2 = got2.expect("frame 11 assembled");
+    assert_eq!(frame2.data, small);
+    assert_eq!(frame2.data.as_ptr(), initial_ptr, "scratch allocation reused for smaller frame");
+    let block0 = assembler.blocks[0].as_ref().unwrap();
+    assert!(block0.data.len() > block0.data_len);
+    assert!(block0.parity_data.len() > block0.parity_len);
+}

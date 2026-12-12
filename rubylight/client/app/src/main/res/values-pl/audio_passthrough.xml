@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_checkbox_audio_passthrough">Przekazywanie dźwięku bez zmian</string>
+    <string name="summary_checkbox_audio_passthrough">Wysyłaj natywne Dolby lub wielokanałowe PCM bezpośrednio do zgodnych telewizorów, soundbarów lub amplitunerów. Dolby dodaje do ~30 ms opóźnienia; wymaga wsparcia komputera.</string>
+</resources>

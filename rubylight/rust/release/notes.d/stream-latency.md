@@ -1,0 +1,2 @@
+- **Smoother recovery on AMD.** A full encoder queue can skip a late frame while keeping recovery frames and watching for a stall.
+- **Less overhead on wired LANs.** Direct Ethernet streams on both ends can start at 10% error correction for ordinary frames. Recovery frames and explicit settings keep their usual protection.

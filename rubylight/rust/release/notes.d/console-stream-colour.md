@@ -1,0 +1,1 @@
+- **Live stream colour format.** Home and copied diagnostics show the negotiated bit depth and whether the stream uses 4:2:0, native 4:4:4 or packed 4:4:4. Thanks to **Ben Clarke** (@bclarke123, #272).

@@ -1,0 +1,207 @@
+package com.limelight.utils;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** Bounded, identifier-free observations. Findings describe evidence, not proven root causes. */
+public final class StreamHealth {
+    public static final long HISTORY_MS = 30_000;
+    private static final int MAX_SAMPLES = 30;
+    /** Stall starts are kept longer than samples so a rhythm of several minutes can show. */
+    public static final long STALL_HISTORY_MS = 20 * 60_000;
+    private static final int MAX_STALLS = 64;
+    public enum Finding { NETWORK, DECODER, HOST, PRESENTATION, HEAT, PERIODIC, BURSTS }
+    /**
+     * BURSTS needs this many votes and a third of the samples. A sample with late frames is a vote,
+     * but a run of consecutive late samples gives at most {@link #BURST_RUN_VOTES} unless it is
+     * longer than {@link #BURST_LONG_RUN}: a launch or a switch to fullscreen holds frames back for
+     * a few seconds in a row once, a Wi-Fi that bunches packets does it again and again, or without
+     * a break. As nightjar-policy's health.rs.
+     */
+    public static final int BURST_MIN_VOTES = 6;
+    /** The votes of one short run of late samples: one transition can never reach BURST_MIN_VOTES. */
+    public static final int BURST_RUN_VOTES = 2;
+    /** A run of late samples longer than this is no transition and votes in full. */
+    public static final int BURST_LONG_RUN = 10;
+
+    private static int runVotes(int run) {
+        return run > BURST_LONG_RUN ? run : Math.min(run, BURST_RUN_VOTES);
+    }
+
+    public static final class Sample {
+        public final long atMs;
+        public final boolean fresh;
+        public final float budgetMs, lossPercent, jitterMs, decodeMs, hostP95Ms, displayP95Ms;
+        public final float receivedFps, releasedFps, shownFps;
+        public final int thermal;
+        /** True when hostP95Ms runs to the last packet sent, as the host's timing reports measure it. */
+        public final boolean hostIncludesSend;
+        /** Frames of this tick that arrived late against the host's clock (LateFrames), -1 when unknown. */
+        public final int lateFrames;
+        /**
+         * Decoded to on screen p95, the compositor and panel included, -1 when unknown. The presentation
+         * finding judges it when known; display wait (displayP95Ms) ends at Nightjar's hand-off.
+         */
+        public final float screenP95Ms;
+        public Sample(long atMs, boolean fresh, int fps, float lossPercent, float jitterMs,
+                      float decodeMs, float hostP95Ms, float displayP95Ms,
+                      float receivedFps, float releasedFps, float shownFps, int thermal,
+                      boolean hostIncludesSend) {
+            this(atMs, fresh, fps, lossPercent, jitterMs, decodeMs, hostP95Ms, displayP95Ms, receivedFps,
+                    releasedFps, shownFps, thermal, hostIncludesSend, -1);
+        }
+        public Sample(long atMs, boolean fresh, int fps, float lossPercent, float jitterMs,
+                      float decodeMs, float hostP95Ms, float displayP95Ms,
+                      float receivedFps, float releasedFps, float shownFps, int thermal,
+                      boolean hostIncludesSend, int lateFrames) {
+            this(atMs, fresh, fps, lossPercent, jitterMs, decodeMs, hostP95Ms, displayP95Ms, receivedFps,
+                    releasedFps, shownFps, thermal, hostIncludesSend, lateFrames, -1);
+        }
+        public Sample(long atMs, boolean fresh, int fps, float lossPercent, float jitterMs,
+                      float decodeMs, float hostP95Ms, float displayP95Ms,
+                      float receivedFps, float releasedFps, float shownFps, int thermal,
+                      boolean hostIncludesSend, int lateFrames, float screenP95Ms) {
+            this.lateFrames = lateFrames;
+            this.screenP95Ms = screenP95Ms;
+            this.atMs = atMs;
+            this.fresh = fresh;
+            this.budgetMs = fps > 0 ? 1000f / fps : Float.NaN;
+            this.lossPercent = lossPercent;
+            this.jitterMs = jitterMs;
+            this.decodeMs = decodeMs;
+            this.hostP95Ms = hostP95Ms;
+            this.displayP95Ms = displayP95Ms;
+            this.receivedFps = receivedFps;
+            this.releasedFps = releasedFps;
+            this.shownFps = shownFps;
+            this.thermal = thermal;
+            this.hostIncludesSend = hostIncludesSend;
+        }
+    }
+
+    public static final class Report {
+        public final List<Finding> findings;
+        public final int samples;
+        public final boolean recent;
+        public final float worstLossPercent, worstDecodeMs, worstHostP95Ms, worstDisplayP95Ms;
+        /** Network stalls started in the last {@link #STALL_HISTORY_MS}, and their rhythm (0 when none). */
+        public final int stalls;
+        public final long stallPeriodMs;
+        /** True when worstHostP95Ms comes from a sample whose host time includes the send. */
+        public final boolean hostIncludesSend;
+        /** Counted samples with late frames, the evidence of BURSTS. */
+        public final int lateSamples;
+        private Report(List<Finding> findings, int samples, boolean recent, float loss,
+                       float decode, float host, float display, int stalls, long stallPeriodMs,
+                       boolean hostIncludesSend, int lateSamples) {
+            this.findings = Collections.unmodifiableList(findings);
+            this.lateSamples = lateSamples;
+            this.samples = samples;
+            this.recent = recent;
+            this.stalls = stalls;
+            this.stallPeriodMs = stallPeriodMs;
+            this.hostIncludesSend = hostIncludesSend;
+            worstLossPercent = loss; worstDecodeMs = decode;
+            worstHostP95Ms = host; worstDisplayP95Ms = display;
+        }
+        public boolean canSuggestBitrate() {
+            return recent && findings.contains(Finding.NETWORK);
+        }
+    }
+
+    private final ArrayDeque<Sample> samples = new ArrayDeque<>();
+    private final long[] stallStarts = new long[MAX_STALLS];
+    private int stallCount;
+    private long lastStallMs = Long.MIN_VALUE / 2;
+    private long stallPeriodMs;
+
+    public synchronized void add(Sample sample) {
+        if (!samples.isEmpty() && sample.atMs - samples.getLast().atMs < 900) return;
+        expire(sample.atMs);
+        while (samples.size() >= MAX_SAMPLES) samples.removeFirst();
+        samples.addLast(sample);
+        if (sample.fresh && Float.isFinite(sample.budgetMs) && networkEvidence(sample)) {
+            if (sample.atMs - lastStallMs > PeriodicStalls.BURST_GAP_MS) {
+                if (stallCount == MAX_STALLS) System.arraycopy(stallStarts, 1, stallStarts, 0, --stallCount);
+                stallStarts[stallCount++] = sample.atMs;
+                stallPeriodMs = PeriodicStalls.periodMs(stallStarts, stallCount);
+            }
+            lastStallMs = sample.atMs;
+        }
+    }
+
+    private void expire(long nowMs) {
+        while (!samples.isEmpty() && nowMs - samples.getFirst().atMs > HISTORY_MS) samples.removeFirst();
+        int old = 0;
+        while (old < stallCount && nowMs - stallStarts[old] > STALL_HISTORY_MS) old++;
+        if (old > 0) {
+            System.arraycopy(stallStarts, old, stallStarts, 0, stallCount - old);
+            stallCount -= old;
+            stallPeriodMs = PeriodicStalls.periodMs(stallStarts, stallCount);
+        }
+    }
+
+    /** The rhythm of recent network stalls in ms, or 0. Cheap: updated only when a stall starts or expires. */
+    public synchronized long stallPeriodMs() {
+        return stallPeriodMs;
+    }
+
+    private static boolean networkEvidence(Sample s) {
+        return (valid(s.lossPercent) && s.lossPercent >= 2) ||
+                (valid(s.jitterMs) && s.jitterMs >= Math.max(8, s.budgetMs));
+    }
+
+    public synchronized Report report(long nowMs) {
+        expire(nowMs);
+        int[] votes = new int[Finding.values().length];
+        int valid = 0;
+        float loss = -1, decode = -1, host = -1, display = -1;
+        boolean hostIncludesSend = false;
+        // Burst votes per run of late samples (lateSamples keeps every late sample).
+        int burstVotes = 0, run = 0;
+        for (Sample s : samples) {
+            if (!s.fresh || !Float.isFinite(s.budgetMs)) continue;
+            valid++;
+            if (valid(s.lossPercent)) loss = Math.max(loss, s.lossPercent);
+            if (valid(s.decodeMs)) decode = Math.max(decode, s.decodeMs);
+            if (valid(s.hostP95Ms) && s.hostP95Ms >= host) {
+                host = s.hostP95Ms;
+                hostIncludesSend = s.hostIncludesSend;
+            }
+            if (valid(s.displayP95Ms)) display = Math.max(display, s.displayP95Ms);
+            if (networkEvidence(s)) votes[Finding.NETWORK.ordinal()]++;
+            if (valid(s.decodeMs) && s.decodeMs >= s.budgetMs) votes[Finding.DECODER.ordinal()]++;
+            if (valid(s.hostP95Ms) && s.hostP95Ms >= s.budgetMs * 1.25f) votes[Finding.HOST.ordinal()]++;
+            // Compare observed stages, not requested FPS: a static/VRR desktop is not a dropped-frame fault.
+            float waitP95Ms = valid(s.screenP95Ms) ? s.screenP95Ms : s.displayP95Ms;
+            if (valid(s.shownFps) && valid(s.releasedFps) && valid(waitP95Ms) && s.releasedFps >= 10 &&
+                    s.shownFps < s.releasedFps * .85f && waitP95Ms > s.budgetMs * 2) {
+                votes[Finding.PRESENTATION.ordinal()]++;
+            }
+            if (s.thermal >= 2) votes[Finding.HEAT.ordinal()]++;
+            if (s.lateFrames > 0) {
+                votes[Finding.BURSTS.ordinal()]++;
+                run++;
+            } else {
+                burstVotes += runVotes(run);
+                run = 0;
+            }
+        }
+        burstVotes += runVotes(run);
+        int bursts = Math.max(BURST_MIN_VOTES, (valid + 2) / 3);
+        List<Finding> findings = new ArrayList<>();
+        if (valid >= 3) for (Finding finding : Finding.values()) {
+            boolean burst = finding == Finding.BURSTS;
+            if ((burst ? burstVotes : votes[finding.ordinal()]) >= (burst ? bursts : 2)) findings.add(finding);
+        }
+        // A rhythm spans minutes, so it stands on its own rather than on the last 30 seconds.
+        if (stallPeriodMs > 0) findings.add(Finding.PERIODIC);
+        boolean recent = !samples.isEmpty() && samples.getLast().fresh && nowMs - samples.getLast().atMs <= 2500;
+        return new Report(findings, valid, recent, loss, decode, host, display, stallCount, stallPeriodMs,
+                hostIncludesSend, votes[Finding.BURSTS.ordinal()]);
+    }
+
+    private static boolean valid(float value) { return Float.isFinite(value) && value >= 0; }
+}

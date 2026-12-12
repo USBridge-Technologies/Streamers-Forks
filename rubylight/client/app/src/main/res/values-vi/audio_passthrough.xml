@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_checkbox_audio_passthrough">Truyền thẳng âm thanh</string>
+    <string name="summary_checkbox_audio_passthrough">Gửi trực tiếp Dolby gốc hoặc PCM đa kênh tới TV, loa thanh hay đầu thu tương thích. Dolby thêm tới ~30 ms độ trễ; cần PC hỗ trợ.</string>
+</resources>

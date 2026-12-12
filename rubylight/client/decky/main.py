@@ -1,0 +1,237 @@
+"""Decky Loader plugin backend entrypoint for Nightjar on SteamOS / Steam Deck."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+# Ensure bundled `py_modules/` is importable when loaded directly by Decky or tests.
+_PLUGIN_DIR = Path(__file__).resolve().parent
+_PY_MODULES = _PLUGIN_DIR / "py_modules"
+if _PY_MODULES.is_dir() and str(_PY_MODULES) not in sys.path:
+    sys.path.insert(0, str(_PY_MODULES))
+
+try:
+    import decky  # type: ignore[import-not-found]
+except ImportError:
+    class _FallbackDecky:
+        HOME = str(Path.home())
+        DECKY_USER_HOME = str(Path.home())
+        logger = logging.getLogger("nightjar-decky")
+
+    decky = _FallbackDecky()
+
+from nightjar_decky.config import ConfigSnapshot, PairedHost, load_snapshot  # noqa: E402
+from nightjar_decky.flatpak import (  # noqa: E402
+    FlatpakInstall,
+    apply_update,
+    build_session_env,
+    check_update,
+    detect_installation,
+)
+from nightjar_decky.host_probe import DEFAULT_PROBE_TIMEOUT_SECS, probe_host, probe_hosts  # noqa: E402
+from nightjar_decky.launcher import launch_flatpak  # noqa: E402
+from nightjar_decky.wol import send_wol  # noqa: E402
+
+
+class Plugin:
+    """Decky Loader backend methods invoked from the Quick Access Panel UI."""
+
+    def __init__(self, *, home: Path | None = None, env: dict[str, str] | None = None) -> None:
+        self._home = home
+        self._env = env
+
+    async def _main(self) -> None:
+        decky.logger.info("Nightjar Decky plugin loaded")
+
+    async def _unload(self) -> None:
+        decky.logger.info("Nightjar Decky plugin unloaded")
+
+    async def _uninstall(self) -> None:
+        decky.logger.info("Nightjar Decky plugin uninstalled")
+
+    def _effective_home(self) -> Path:
+        if self._home is not None:
+            return self._home
+        user_home = getattr(decky, "DECKY_USER_HOME", None) or getattr(decky, "HOME", None)
+        return Path(user_home) if user_home else Path.home()
+
+    def _effective_env(self) -> dict[str, str]:
+        if self._env is not None:
+            return dict(self._env)
+        user_name = getattr(decky, "DECKY_USER", None) or getattr(decky, "USER", None)
+        return build_session_env(
+            user_home=self._effective_home(),
+            user_name=user_name,
+            base_env=os.environ,
+        )
+
+    def _load_config(self) -> ConfigSnapshot:
+        return load_snapshot(home=self._effective_home(), env=self._effective_env())
+
+    def _find_host(self, snapshot: ConfigSnapshot, host_ref: str) -> PairedHost | None:
+        needle = host_ref.strip()
+        if not needle:
+            return None
+        for host in snapshot.hosts:
+            if host.unique_id and host.unique_id == needle:
+                return host
+        lower = needle.lower()
+        for host in snapshot.hosts:
+            if (
+                host.display_name.lower() == lower
+                or host.name.lower() == lower
+                or host.address.lower() == lower
+            ):
+                return host
+        return None
+
+    async def get_status(self) -> dict[str, Any]:
+        """Return Nightjar config state, Flatpak info, and live paired host statuses."""
+        return await asyncio.to_thread(self._get_status_sync)
+
+    def _get_status_sync(self) -> dict[str, Any]:
+        snapshot = self._load_config()
+        install: FlatpakInstall = detect_installation(env=self._effective_env())
+        probed = probe_hosts(
+            snapshot.hosts,
+            snapshot.identity,
+            timeout=DEFAULT_PROBE_TIMEOUT_SECS,
+        )
+        return {
+            "config_dir": str(snapshot.config_dir) if snapshot.config_dir else None,
+            "config_source": snapshot.source,
+            "has_identity": snapshot.identity is not None,
+            "total_hosts": snapshot.total_hosts,
+            "flatpak": install.to_dict(),
+            "hosts": [item.to_dict() for item in probed],
+        }
+
+    async def get_hosts(self) -> dict[str, Any]:
+        """Refresh live host reachability and running game state."""
+        return await asyncio.to_thread(self._get_hosts_sync)
+
+    def _get_hosts_sync(self) -> dict[str, Any]:
+        snapshot = self._load_config()
+        probed = probe_hosts(
+            snapshot.hosts,
+            snapshot.identity,
+            timeout=DEFAULT_PROBE_TIMEOUT_SECS,
+        )
+        return {
+            "config_dir": str(snapshot.config_dir) if snapshot.config_dir else None,
+            "config_source": snapshot.source,
+            "total_hosts": snapshot.total_hosts,
+            "hosts": [item.to_dict() for item in probed],
+        }
+
+    async def wake_host(self, host_id: str) -> dict[str, Any]:
+        """Send Wake-on-LAN magic packets to a paired host."""
+        return await asyncio.to_thread(self._wake_host_sync, host_id)
+
+    def _wake_host_sync(self, host_id: str) -> dict[str, Any]:
+        snapshot = self._load_config()
+        host = self._find_host(snapshot, host_id)
+        if host is None:
+            return {
+                "ok": False,
+                "macs": [],
+                "packets_sent": 0,
+                "error": f"Paired host {host_id!r} was not found in Nightjar's config.",
+            }
+        return send_wol(host)
+
+    async def launch_host(
+        self,
+        host_id: str | None = None,
+        app_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Launch Nightjar Flatpak (launcher, a PC's library, or directly into an app)."""
+        return await asyncio.to_thread(self._launch_host_sync, host_id, app_name)
+
+    def _launch_host_sync(
+        self,
+        host_id: str | None = None,
+        app_name: str | None = None,
+    ) -> dict[str, Any]:
+        env = self._effective_env()
+        install = detect_installation(env=env)
+        host_ref: str | None = None
+        if host_id and host_id.strip():
+            snapshot = self._load_config()
+            matched = self._find_host(snapshot, host_id)
+            host_ref = matched.cli_ref if matched is not None else host_id.strip()
+        return launch_flatpak(
+            host_ref=host_ref,
+            app_ref=app_name,
+            install=install,
+            env=env,
+        )
+
+    async def resume_game(
+        self,
+        host_id: str,
+        app_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Resume the currently running game on a paired host in Nightjar Flatpak."""
+        return await asyncio.to_thread(self._resume_game_sync, host_id, app_name)
+
+    def _resume_game_sync(
+        self,
+        host_id: str,
+        app_name: str | None = None,
+    ) -> dict[str, Any]:
+        snapshot = self._load_config()
+        host = self._find_host(snapshot, host_id)
+        if host is None:
+            return {
+                "ok": False,
+                "pid": None,
+                "argv": [],
+                "command": "",
+                "error": f"Paired host {host_id!r} was not found in Nightjar's config.",
+            }
+
+        target_app = app_name.strip() if app_name and app_name.strip() else None
+        if target_app is None:
+            result = probe_host(host, snapshot.identity, timeout=DEFAULT_PROBE_TIMEOUT_SECS)
+            if not result.online:
+                return {
+                    "ok": False,
+                    "pid": None,
+                    "argv": [],
+                    "command": "",
+                    "error": f"{host.display_name} is offline.",
+                }
+            if result.running_app_id <= 0:
+                return {
+                    "ok": False,
+                    "pid": None,
+                    "argv": [],
+                    "command": "",
+                    "error": f"No game is currently running on {host.display_name}.",
+                }
+            target_app = result.running_app_ref
+
+        env = self._effective_env()
+        install = detect_installation(env=env)
+        launched = launch_flatpak(
+            host_ref=host.cli_ref,
+            app_ref=target_app,
+            install=install,
+            env=env,
+        )
+        launched["resumed_directly"] = target_app is not None
+        return launched
+
+    async def check_flatpak_update(self) -> dict[str, Any]:
+        """Check whether an update is available for Nightjar's Flatpak."""
+        return await asyncio.to_thread(check_update, env=self._effective_env())
+
+    async def apply_flatpak_update(self) -> dict[str, Any]:
+        """Install an available Nightjar Flatpak update non-interactively."""
+        return await asyncio.to_thread(apply_update, env=self._effective_env())

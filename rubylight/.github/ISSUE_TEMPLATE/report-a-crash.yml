@@ -1,0 +1,52 @@
+name: Crash report
+description: The Rubylight host or service stopped unexpectedly.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Update to the [latest release](https://github.com/RamazanKara/Rubylight/releases/latest)
+        first if you can; many crashes are already fixed there.
+
+  - type: input
+    id: version
+    attributes:
+      label: Rubylight version
+      description: The exact number from the console under **Maintenance**, not "latest".
+      placeholder: "2.5.5"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What you were doing
+      description: What was happening when it crashed, and whether it happens again.
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: RX 7900 XT, Adrenalin 26.9.1
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2 (26100.4061)
+    validations:
+      required: true
+
+  - type: textarea
+    id: bundle
+    attributes:
+      label: Support bundle
+      description: |
+        After a crash the console shows it under **Maintenance**. Choose **Download support
+        bundle** and drag `butterpollo-support.zip` into this box; it includes the crash dump and logs.
+    validations:
+      required: true

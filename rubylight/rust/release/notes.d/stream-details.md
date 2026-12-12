@@ -1,0 +1,1 @@
+- **Stream details.** On phones the stream format now uses the full width below the cover. Stream details opens the device named on Home, even as another disconnects. Still pictures no longer show frame age as the time from present to sent, and the pipeline includes encoding time from older hosts.

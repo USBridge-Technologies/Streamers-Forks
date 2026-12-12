@@ -1,0 +1,343 @@
+package com.limelight.update;
+
+import android.app.Activity;
+import android.content.Context;
+import android.text.format.Formatter;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AlertDialog;
+
+import com.limelight.ui.GlassForm;
+import com.limelight.ui.NavigationDialogBuilder;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.limelight.BuildConfig;
+import com.limelight.LimeLog;
+import com.limelight.R;
+import com.limelight.utils.UiHelper;
+import com.limelight.nvstream.http.ComputerDetails;
+
+import java.io.File;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+/** The update screens: the periodic check, the offer, the download progress and the install hand-off. */
+public final class UpdateFlow {
+    private static final int NOTES_MAX_CHARS = 1200;
+
+    private static final AtomicBoolean checking = new AtomicBoolean();
+    private static final AtomicBoolean updating = new AtomicBoolean();
+    private static final Object manualWaitLock = new Object();
+    private static java.lang.ref.WeakReference<Activity> waitingManualActivity;
+
+    private UpdateFlow() {
+    }
+
+    private static void deliverResult(Activity activity, ReleaseInfo offer, int message) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                return;
+            }
+            if (offer != null) {
+                showOffer(activity, offer);
+            } else if (message != 0) {
+                Toast.makeText(activity, message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    /** Whether the updater exists in this build and install: not from Google Play, not built for a store. */
+    public static boolean isAvailable(Context context) {
+        return UpdateInstaller.isAvailable(context);
+    }
+
+    /**
+     * Looks for an update when the automatic check is on and none ran in the last 12 hours. The caller keeps this out
+     * of streams (it belongs on the PC list); canShow says whether that screen is still in front when the answer arrives.
+     */
+    public static void autoCheck(Activity activity, BooleanSupplier canShow) {
+        Context app = activity.getApplicationContext();
+        if (!isAvailable(app) || updating.get()) {
+            return;
+        }
+        UpdatePrefs prefs = new UpdatePrefs(app);
+        long now = System.currentTimeMillis();
+        if (!UpdatePolicy.isCheckDue(prefs.isAutoCheck(), prefs.lastCheck(), now) || !checking.compareAndSet(false, true)) {
+            return;
+        }
+        new Thread(() -> {
+            ReleaseInfo offer = null;
+            int manualMessage = 0;
+            try {
+                // Old downloads go once the app is running again, whether or not that install finished.
+                UpdateDownloader.cleanUp(app);
+                ReleaseInfo release = UpdateChecker.fetchLatest();
+                prefs.recordRelease(release, now);
+                if (UpdatePolicy.shouldOffer(release, BuildConfig.VERSION_NAME, prefs.skippedVersion())) {
+                    activity.runOnUiThread(() -> {
+                        if (canShow.getAsBoolean() && !activity.isFinishing() && !activity.isDestroyed()) {
+                            showOffer(activity, release);
+                        }
+                    });
+                }
+                if (release.isUpdateFor(BuildConfig.VERSION_NAME)) {
+                    offer = release;
+                } else {
+                    manualMessage = R.string.update_up_to_date;
+                }
+            } catch (UpdateException.RateLimited e) {
+                // Asking again soon would only repeat it.
+                prefs.markChecked(now);
+                manualMessage = R.string.update_check_failed;
+            } catch (Exception e) {
+                // Offline or GitHub is unreachable: stay silent and try again on the next start.
+                LimeLog.info("Update check failed: " + e);
+                manualMessage = R.string.update_check_failed;
+            } finally {
+                Activity manual;
+                synchronized (manualWaitLock) {
+                    manual = waitingManualActivity == null ? null : waitingManualActivity.get();
+                    waitingManualActivity = null;
+                    checking.set(false);
+                }
+                deliverResult(manual, offer, manualMessage);
+            }
+        }, "nightjar-update-check").start();
+    }
+
+    /** The Settings action: always asks, shows every newer release (even a skipped one) and says what happened. */
+    public static void checkNow(Activity activity) {
+        if (updating.get()) {
+            return;
+        }
+        if (!checking.compareAndSet(false, true)) {
+            synchronized (manualWaitLock) {
+                if (checking.get()) {
+                    waitingManualActivity = new java.lang.ref.WeakReference<>(activity);
+                    // Already checking: the result below is the feedback, not a per-tap toast.
+                    return;
+                }
+            }
+            if (!checking.compareAndSet(false, true)) {
+                return;
+            }
+        }
+        // Checking is silent; the outcome (up to date, found, or failed) is delivered below.
+        UpdatePrefs prefs = new UpdatePrefs(activity);
+        new Thread(() -> {
+            int message = 0;
+            ReleaseInfo found = null;
+            try {
+                ReleaseInfo release = UpdateChecker.fetchLatest();
+                prefs.recordRelease(release, System.currentTimeMillis());
+                if (release.isUpdateFor(BuildConfig.VERSION_NAME)) {
+                    found = release;
+                } else {
+                    message = R.string.update_up_to_date;
+                }
+            } catch (Exception e) {
+                LimeLog.info("Update check failed: " + e);
+                message = R.string.update_check_failed;
+            } finally {
+                synchronized (manualWaitLock) {
+                    waitingManualActivity = null;
+                    checking.set(false);
+                }
+            }
+            deliverResult(activity, found, message);
+        }, "nightjar-update-check").start();
+    }
+
+    static void showOffer(Activity activity, ReleaseInfo release) {
+        String notes = ReleaseNotes.plain(release.body, NOTES_MAX_CHARS);
+        String message = activity.getString(R.string.update_available_message, release.version(), BuildConfig.VERSION_NAME);
+        if (!notes.isEmpty()) {
+            message += "\n\n" + notes;
+        }
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                .setTitle(R.string.update_available_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.update_action_update, (dialog, which) -> startUpdate(activity, release))
+                .setNegativeButton(R.string.update_action_later, null)
+                .setNeutralButton(R.string.update_action_skip, (dialog, which) ->
+                        new UpdatePrefs(activity).skip(release.version()))
+                .create());
+    }
+
+    public static void notifyForStream(Activity activity, ComputerDetails host, BooleanSupplier canShow,
+                                       Consumer<String> notice) {
+        Context app = activity.getApplicationContext();
+        UpdatePrefs prefs = new UpdatePrefs(app);
+        if (!prefs.isAutoCheck()) return;
+        new Thread(() -> {
+            long now = System.currentTimeMillis();
+            if (isAvailable(app) && !updating.get() && UpdatePolicy.isCheckDue(true, prefs.lastCheck(), now) &&
+                    checking.compareAndSet(false, true)) {
+                try {
+                    prefs.recordRelease(UpdateChecker.fetchLatest(), now);
+                } catch (UpdateException.RateLimited e) {
+                    prefs.markChecked(now);
+                } catch (Exception e) {
+                    LimeLog.info("Update check failed: " + e);
+                } finally {
+                    checking.set(false);
+                }
+            }
+            HostUpdateChecker.refresh(app, host.caps);
+            activity.runOnUiThread(() -> {
+                if (canShow.getAsBoolean() && !activity.isFinishing() && !activity.isDestroyed()) {
+                    String inAppOffer = com.limelight.computers.HostMenu.streamUpdateOffer(host);
+                    String hostVersion = inAppOffer != null
+                            ? inAppOffer
+                            : HostUpdateChecker.availableVersion(app, host.uuid, host.caps);
+                    String message = streamUpdateMessage(activity, isAvailable(app) ?
+                            prefs.availableVersion(BuildConfig.VERSION_NAME) : null,
+                            hostVersion, inAppOffer != null);
+                    if (!message.isEmpty()) notice.accept(message);
+                }
+            });
+        }, "nightjar-stream-update-check").start();
+    }
+
+    static String streamUpdateMessage(Context context, String appVersion, String hostVersion) {
+        return streamUpdateMessage(context, appVersion, hostVersion, false);
+    }
+
+    static String streamUpdateMessage(Context context, String appVersion, String hostVersion, boolean inAppSupported) {
+        String message = appVersion == null ? "" : context.getString(R.string.update_stream_notice, appVersion);
+        if (hostVersion != null) {
+            if (!message.isEmpty()) message += "\n";
+            message += context.getString(
+                    inAppSupported ? R.string.host_update_stream_notice_in_app : R.string.host_update_stream_notice,
+                    hostVersion);
+        }
+        return message;
+    }
+
+    private static void startUpdate(Activity activity, ReleaseInfo release) {
+        Context app = activity.getApplicationContext();
+        if (UpdateInstaller.needsInstallPermission(app)) {
+            UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                    .setTitle(R.string.update_allow_title)
+                    .setMessage(R.string.update_allow_message)
+                    .setPositiveButton(R.string.update_allow_open, (dialog, which) ->
+                            activity.startActivity(UpdateInstaller.installPermissionSettings(app)))
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .create());
+            return;
+        }
+        if (!updating.compareAndSet(false, true)) {
+            return;
+        }
+
+        UpdateDownloader downloader = new UpdateDownloader();
+        DownloadDialog download = downloadDialog(activity, release.version(), downloader::cancel);
+        AlertDialog progress = download.dialog;
+        TextView status = download.status;
+        LinearProgressIndicator bar = download.bar;
+        UiHelper.showDialog(activity, progress);
+
+        new Thread(() -> {
+            int[] lastPercent = {-1};
+            try {
+                File apk = downloader.download(app, release, false, (done, total) -> {
+                    int percent = total > 0 ? (int) Math.min(100, done * 100 / total) : -1;
+                    if (percent == lastPercent[0]) {
+                        return;
+                    }
+                    lastPercent[0] = percent;
+                    activity.runOnUiThread(() -> {
+                        if (!progress.isShowing()) {
+                            return;
+                        }
+                        if (percent >= 0) {
+                            bar.setIndeterminate(false);
+                            bar.setProgressCompat(percent, true);
+                            status.setText(app.getString(R.string.update_progress,
+                                    Formatter.formatShortFileSize(app, done), Formatter.formatShortFileSize(app, total)));
+                        }
+                    });
+                });
+                activity.runOnUiThread(progress::dismiss);
+                UpdateInstaller.install(app, apk);
+            } catch (UpdateException e) {
+                activity.runOnUiThread(progress::dismiss);
+                if (e.reason != UpdateException.Reason.CANCELLED) {
+                    LimeLog.warning("Update failed: " + e);
+                    activity.runOnUiThread(() -> showError(activity, errorMessage(e.reason)));
+                }
+            } catch (Exception e) {
+                LimeLog.warning("Update failed: " + e);
+                activity.runOnUiThread(progress::dismiss);
+                activity.runOnUiThread(() -> showError(activity, R.string.update_error_install_start));
+            } finally {
+                updating.set(false);
+            }
+        }, "nightjar-update").start();
+    }
+
+    /** The download's dialog and the two views its progress changes. */
+    static final class DownloadDialog {
+        final AlertDialog dialog;
+        final TextView status;
+        final LinearProgressIndicator bar;
+
+        private DownloadDialog(AlertDialog dialog, TextView status, LinearProgressIndicator bar) {
+            this.dialog = dialog;
+            this.status = status;
+            this.bar = bar;
+        }
+    }
+
+    /**
+     * The download's progress: how much has come over its bar, in a dialog message's type and ink and inside the dialog's
+     * padding (dialog_update_progress). On a TV it stands on the sky, as the pairing PIN does: a Shield on Android 11 has no
+     * blur, and Settings' rows stood sharp around the panel as if it cut them.
+     */
+    static DownloadDialog downloadDialog(Activity activity, String version, Runnable cancel) {
+        NavigationDialogBuilder builder = new NavigationDialogBuilder(activity);
+        if (GlassForm.of(activity) == GlassForm.TELEVISION) builder.ownSurface();
+        // The dialog's own context, as its message is inflated in.
+        View content = LayoutInflater.from(builder.getContext()).inflate(R.layout.dialog_update_progress, null);
+        AlertDialog dialog = builder
+                .setTitle(activity.getString(R.string.update_downloading_title, version))
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, (shown, which) -> cancel.run())
+                .setOnCancelListener(shown -> cancel.run())
+                .create();
+        return new DownloadDialog(dialog, content.findViewById(R.id.update_status), content.findViewById(R.id.update_bar));
+    }
+
+    private static int errorMessage(UpdateException.Reason reason) {
+        switch (reason) {
+            case NO_APK:
+                return R.string.update_error_no_apk;
+            case NO_CHECKSUMS:
+                return R.string.update_error_no_checksums;
+            case CHECKSUM_ENTRY_MISSING:
+                return R.string.update_error_checksum_missing;
+            case CHECKSUM_MISMATCH:
+                return R.string.update_error_checksum_mismatch;
+            default:
+                return R.string.update_error_download;
+        }
+    }
+
+    private static void showError(Activity activity, int message) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            Toast.makeText(activity.getApplicationContext(), message, Toast.LENGTH_LONG).show();
+            return;
+        }
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                .setTitle(R.string.update_error_title)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .create());
+    }
+}

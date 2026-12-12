@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- PCs on TV: no column cap. -->
+    <dimen name="pcs_max_width">4096dp</dimen>
+</resources>
