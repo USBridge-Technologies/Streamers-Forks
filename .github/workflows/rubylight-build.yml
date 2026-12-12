@@ -119,9 +119,9 @@ jobs:
         if: inputs.tag != ''
         uses: ./.github/actions/windows-sign
         with:
-          files: |
-            ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release
-            ${{ runner.temp }}/butterpollo-rust-target/release/butterpollo-setup.exe
+          # Only sign butterpollo.exe (1 signature) to conserve Azure Artifact Signing quota;
+          # USBridge agent runs butterpollo.exe directly from the portable zip with MttVDD + USB broker.
+          files: ${{ runner.temp }}/butterpollo-rust-target/butterpollo-rust-release/butterpollo.exe
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -135,18 +135,6 @@ jobs:
           $target = "$env:RUNNER_TEMP\butterpollo-rust-target"
           $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           .\rust\release\package.ps1 -Distribution "$target\butterpollo-rust-release" -TargetDirectory $target -Stub "$target\release\butterpollo-setup.exe" -Version $version
-
-      - name: Sign installer
-        if: inputs.tag != ''
-        uses: ./.github/actions/windows-sign
-        with:
-          files: ${{ runner.temp }}/butterpollo-rust-target/butterpollo-setup-*.exe
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          profile: ${{ secrets.AZURE_SIGNING_PROFILE }}
 
       - name: Stage artifacts
         run: |
