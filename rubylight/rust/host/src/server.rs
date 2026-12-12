@@ -418,6 +418,7 @@ async fn run_logged(
         tracing::warn!(%error, "Vulkan HDR registration could not be reconciled");
     }
     let bind = network::bind_address(&h.config.read().unwrap(), args.bind)?;
+    let web_bind = network::web_bind_address(&h.config.read().unwrap(), args.web_bind, bind);
     let discovery = match network::Discovery::start(&h.config.read().unwrap(), bind) {
         Ok(discovery) => discovery,
         Err(error) => {
@@ -482,7 +483,8 @@ async fn run_logged(
         } else {
             None
         };
-        let address = (bind, port).into();
+        let listener_bind = if web { web_bind } else { bind };
+        let address = (listener_bind, port).into();
         tasks.spawn(tls::serve(address, router, acceptor));
     }
     tasks.spawn(rtsp_server::serve(

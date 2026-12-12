@@ -34,6 +34,10 @@ on:
       tag:
         description: 'Release tag (e.g. v2026.1010.usbridge); empty = build only, no release'
         required: false
+      prerelease:
+        description: 'Mark the GitHub release as a prerelease'
+        type: boolean
+        default: false
       sunshine_platform:
         description: 'Sunshine: what to build'
         type: choice
@@ -161,6 +165,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
           name: "Streamers ${{ inputs.tag }} (Sunshine + Punktfunk + Vibepollo + Rubylight, usbridge forks)"
           body: |
             Combined release of both usbridge streamer forks under one tag, so

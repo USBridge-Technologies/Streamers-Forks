@@ -461,6 +461,35 @@ pub fn bind_address(config: &Config, override_address: Option<IpAddr>) -> Result
     }
 }
 
+/// Bind address for the web admin console (`web_bind_address` or `--web-bind`),
+/// falling back to `fallback` (the main `bind_address`) when unset. Allows keeping
+/// the admin UI on `127.0.0.1` while GameStream/RTSP listens on all interfaces.
+pub fn web_bind_address(
+    config: &Config,
+    override_address: Option<IpAddr>,
+    fallback: IpAddr,
+) -> IpAddr {
+    if let Some(address) = override_address {
+        return address;
+    }
+    let configured = config.get("web_bind_address", "");
+    if configured.is_empty() {
+        return fallback;
+    }
+    match configured.trim().trim_matches('"').parse::<IpAddr>() {
+        Ok(address) => address,
+        Err(_) => {
+            let loopback = IpAddr::from([127, 0, 0, 1]);
+            tracing::warn!(
+                web_bind_address = configured,
+                %loopback,
+                "web_bind_address is not an IP address; binding admin UI to loopback"
+            );
+            loopback
+        }
+    }
+}
+
 fn socket(address: SocketAddr, kind: Type) -> Result<Socket> {
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
     if address.is_ipv6() {

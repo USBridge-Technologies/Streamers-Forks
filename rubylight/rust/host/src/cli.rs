@@ -24,6 +24,8 @@ pub struct Args {
     #[arg(long)]
     pub bind: Option<IpAddr>,
     #[arg(long)]
+    pub web_bind: Option<IpAddr>,
+    #[arg(long)]
     pub diagnostics: bool,
     #[arg(long)]
     pub capture_smoke: bool,
