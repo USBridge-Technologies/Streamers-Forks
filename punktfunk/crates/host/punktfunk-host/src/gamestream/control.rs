@@ -179,6 +179,10 @@ enum PadDevices {
     /// Windows UMDF HID Xbox pad — the native plane's default.
     #[cfg(target_os = "windows")]
     Hid(crate::inject::xbox_windows::XboxWindowsManager),
+    /// usbridge: under the USBridge agent, virtual pads on its USB broker's USB/IP ports.
+    /// They are this session's own devices, not in the host's OS slot space: their events and
+    /// rumble keep the client's wire index.
+    Usbridge(super::usbridge::Pads),
 }
 
 /// This session's pads, made under host-wide OS slots ([`crate::inject::pad_pool`]). Every
@@ -207,6 +211,13 @@ impl SessionPads {
     }
 
     fn with_slots(slots: crate::inject::pad_pool::PadSlotMap<'static>) -> SessionPads {
+        if super::usbridge::pads_via_broker() {
+            return SessionPads {
+                dev: PadDevices::Usbridge(super::usbridge::Pads::new()),
+                slots,
+                removed_at: [None; MAX_PADS],
+            };
+        }
         #[cfg(target_os = "windows")]
         let dev = if crate::native::gamepad::windows_xbox_hid() {
             PadDevices::Hid(crate::inject::xbox_windows::XboxWindowsManager::new())
@@ -227,6 +238,10 @@ impl SessionPads {
 
     /// Apply one decoded controller event (create/destroy by mask, then state) in OS-slot space.
     fn handle(&mut self, ev: &GamepadEvent) {
+        if let PadDevices::Usbridge(p) = &mut self.dev {
+            p.handle(ev);
+            return;
+        }
         let Some(ev) = self.in_slot_space(ev, std::time::Instant::now()) else {
             return;
         };
@@ -234,6 +249,15 @@ impl SessionPads {
             PadDevices::Xusb(m) => m.handle(&ev),
             #[cfg(target_os = "windows")]
             PadDevices::Hid(m) => m.handle(&ev),
+            PadDevices::Usbridge(p) => p.handle(&ev),
+        }
+    }
+
+    /// The USB broker's pads, when they are this session's.
+    fn usbridge(&mut self) -> Option<&mut super::usbridge::Pads> {
+        match &mut self.dev {
+            PadDevices::Usbridge(p) => Some(p),
+            _ => None,
         }
     }
 
@@ -320,6 +344,12 @@ impl SessionPads {
     /// followed here, and the rumble goes to the slot's buddies too. With `forward` false the
     /// handshakes are still answered, and the rumble goes nowhere.
     fn pump_rumble(&mut self, forward: bool, mut rumble: impl FnMut(u16, u16, u16, u16, u16)) {
+        if let PadDevices::Usbridge(p) = &mut self.dev {
+            if forward {
+                p.pump_rumble(rumble);
+            }
+            return;
+        }
         self.release_removed(std::time::Instant::now());
         self.follow_buddies();
         let (slots, buddy) = (&self.slots, &mut self.buddy);
@@ -334,6 +364,7 @@ impl SessionPads {
             PadDevices::Xusb(m) => m.pump_rumble(to_wire),
             #[cfg(target_os = "windows")]
             PadDevices::Hid(m) => m.pump(to_wire, |_| {}),
+            PadDevices::Usbridge(_) => {}
         }
     }
 }
@@ -758,6 +789,11 @@ struct ControlPeer {
     /// What the client last heard over HDR-mode (0x010e). A client starts in SDR.
     hdr_signalled: Option<HdrMeta>,
     pads: SessionPads,
+    /// Raw HID devices of a USBridge client, built by the agent's USB broker. Clients send
+    /// them only after seeing `SS_FF_USBRIDGE_RAW_HID` (rtsp.rs).
+    raw_hid: super::usbridge::RawHid,
+    /// The keyboard on the USB broker under the USBridge agent: keys and text typed there.
+    keyboard: super::usbridge::Keyboard,
     /// SS_PEN/SS_TOUCH → tablet / wire touch. Clients send these only after seeing
     /// `SS_FF_PEN_TOUCH_EVENTS` (rtsp.rs).
     pointer: super::pen::GsPointer,
@@ -792,6 +828,8 @@ impl ControlPeer {
             decrypt_fails: 0,
             hdr_signalled: None,
             pads: SessionPads::new(),
+            raw_hid: super::usbridge::RawHid::new(),
+            keyboard: super::usbridge::Keyboard::new(),
             pointer: super::pen::GsPointer::new(),
             held: Default::default(),
             ended: Arc::new(AtomicBool::new(false)),
@@ -813,7 +851,7 @@ impl ControlPeer {
     fn withdraw(&mut self, lost: u32, inj_tx: &InputSender) {
         let keys = lost & GRANT_KEYBOARD != 0;
         let pointer = lost & GRANT_POINTER != 0;
-        for ev in self.held.release_classes(keys, pointer) {
+        for ev in self.keyboard.forward(self.held.release_classes(keys, pointer)) {
             let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
         }
         if keys {
@@ -861,7 +899,9 @@ impl ControlPeer {
     fn pump_repeat(&mut self, inj_tx: &InputSender, grants: u32) {
         if let Some(ev) = self.repeat.due(std::time::Instant::now()) {
             if self.drops.permitted(grants, classify(ev.kind)) {
-                let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
+                for ev in self.keyboard.forward(vec![ev]) {
+                    let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
+                }
             }
         }
     }
@@ -885,11 +925,15 @@ impl ControlPeer {
         self.pads = SessionPads::new();
         self.pads_active = 0;
         self.rumble_stop = 0;
+        // Closing the broker connection unplugs the session's devices.
+        self.raw_hid = super::usbridge::RawHid::new();
         self.pointer = super::pen::GsPointer::new();
         self.repeat = super::input::KeyRepeat::for_this_host();
-        for ev in self.held.release() {
+        for ev in self.keyboard.forward(self.held.release()) {
             let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
         }
+        // A new connection: the broker releases whatever the old one still held.
+        self.keyboard = super::usbridge::Keyboard::new();
         if let Some(totals) =
             std::mem::replace(&mut self.drops, GrantDrops::new(Plane::Gamestream)).summary()
         {
@@ -953,12 +997,28 @@ impl ControlPeer {
         // Handle motors only. `0x010B` has no trigger-rumble id on this plane, and uinput
         // `FF_RUMBLE` has two fields anyway.
         let seq = &mut self.host_seq;
-        self.pads
-            .pump_rumble(self.desk, |index, low, high, _lt, _rt| {
-                let pt = super::gamepad::rumble_plaintext(index, low, high);
-                out.push(encrypt_control(&key, &scheme, *seq, &pt));
-                *seq = seq.wrapping_add(1);
-            });
+        // usbridge: the broker's pads send back lights, motion requests, adaptive triggers
+        // and their sound too; the sound goes unreliably on its own channel.
+        let mut unreliable: Vec<(u8, Vec<u8>)> = Vec::new();
+        if let Some(pads) = self.pads.usbridge() {
+            if self.desk {
+                pads.pump(|o| {
+                    let wire = encrypt_control(&key, &scheme, *seq, &o.plaintext);
+                    *seq = seq.wrapping_add(1);
+                    match o.channel {
+                        Some(channel) => unreliable.push((channel, wire)),
+                        None => out.push(wire),
+                    }
+                });
+            }
+        } else {
+            self.pads
+                .pump_rumble(self.desk, |index, low, high, _lt, _rt| {
+                    let pt = super::gamepad::rumble_plaintext(index, low, high);
+                    out.push(encrypt_control(&key, &scheme, *seq, &pt));
+                    *seq = seq.wrapping_add(1);
+                });
+        }
         // The stops owed since the pads came to rest. Taken past both early returns, so each
         // one is sealed.
         let stop = std::mem::take(&mut self.rumble_stop);
@@ -971,6 +1031,11 @@ impl ControlPeer {
             if let Err(e) = host.peer_mut(pid).send(0, &Packet::reliable(&wire[..])) {
                 tracing::warn!(error = ?e, "control send failed");
             }
+        }
+        for (channel, wire) in unreliable {
+            let _ = host
+                .peer_mut(pid)
+                .send(channel, &Packet::unreliable(&wire[..]));
         }
     }
 
@@ -1009,10 +1074,23 @@ impl ControlPeer {
     /// Inject one input plaintext under the grant mask, each class one mask test: gamepad to
     /// this session's pads, pen/touch through the pointer, keys and mouse to the injector.
     /// Decodable input lifts the suspend veto whether or not it is granted; a keepalive is
+    /// Inject one input plaintext under the grant mask, each class one mask test: gamepad to
+    /// this session's pads, pen/touch through the pointer, keys and mouse to the injector.
+    /// Decodable input lifts the suspend veto whether or not it is granted; a keepalive is
     /// not input and lifts nothing. While the pads rest off the console a pad packet only
     /// removes pads: its mask goes through on a frame at rest. Keys and mouse carry this
     /// peer's end flag.
     fn inject(&mut self, state: &AppState, pt: &[u8], inj_tx: &InputSender, grants: u32) {
+        // Under the USBridge agent the controller extensions go to the broker's pads.
+        if let Some(pads) = self.pads.usbridge() {
+            if let Some(frame) = super::usbridge::controller_frame(pt) {
+                crate::sleep_inhibit::note_input();
+                if self.drops.permitted(grants, GrantClass::Gamepad) {
+                    pads.extension(frame);
+                }
+                return;
+            }
+        }
         // Gate gamepad before the manager sees it: without GAMEPAD the creating event never
         // arrives, so no uinput node and no pad-audio streamer.
         if let Some(gp) = super::gamepad::decode(pt) {
@@ -1039,6 +1117,16 @@ impl ControlPeer {
             }
             return;
         }
+        // A USBridge client's HID device (only after our feature flag): pointer-class, as the
+        // pen is -- what it sends is a tablet.
+        if let Some(frame) = super::usbridge::raw_hid_frame(pt) {
+            crate::sleep_inhibit::note_input();
+            if self.drops.permitted(grants, GrantClass::Pointer) {
+                state.counters.input_rich.fetch_add(1, Ordering::Relaxed);
+                self.raw_hid.forward(frame);
+            }
+            return;
+        }
         if let Some(p) = super::input::decode_pointer(pt) {
             crate::sleep_inhibit::note_input();
             if self.drops.permitted(grants, GrantClass::Pointer) {
@@ -1062,13 +1150,17 @@ impl ControlPeer {
         crate::sleep_inhibit::note_input();
         // One mask test, then the injector thread. A closed channel means the injector
         // died at startup; input is lossy, so drop silently.
+        let mut permitted = Vec::with_capacity(events.len());
         for ev in events {
             if self.drops.permitted(grants, classify(ev.kind)) {
                 state.counters.input_events.fetch_add(1, Ordering::Relaxed);
                 self.held.note(&ev);
                 self.repeat.note(&ev, std::time::Instant::now());
-                let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
+                permitted.push(ev);
             }
+        }
+        for ev in self.keyboard.forward(permitted) {
+            let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
         }
     }
 }

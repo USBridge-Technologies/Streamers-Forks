@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::{
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -620,8 +620,6 @@ impl Drop for Loopback {
 /// The most an Opus packet may take: room for RTP, AES padding and parity headers is left
 /// within the previous Moonlight receiver's fixed 1400-byte UDP buffer.
 const OPUS_PACKET_ROOM: usize = 1360;
-type Create = unsafe extern "C" fn(i32, i32, i32, i32, *const u8, i32, *mut i32) -> *mut c_void;
-type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -> i32;
 unsafe extern "C" {
     fn opus_multistream_encoder_create(
         fs: i32,
