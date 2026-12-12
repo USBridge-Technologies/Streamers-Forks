@@ -102,6 +102,7 @@ fn generate_abi(out: &std::path::Path) {
         .clang_arg(format!("-I{}", pyro.join("include").display()))
         .clang_arg(format!("-I{vulkan}"))
         .allowlist_type("pyrowave_.*|VkQueueGlobalPriority|VkQueueFlagBits|VkImageUsageFlagBits|VkSemaphoreWaitInfo|PFN_vkGetDeviceProcAddr|PFN_vkWaitSemaphores")
+        .allowlist_function("pyrowave_.*")
         .allowlist_var("PYROWAVE_.*|VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO|VK_IMAGE_TYPE_2D|VK_FORMAT_.*|VK_IMAGE_.*|VK_SAMPLE_COUNT_1_BIT|VK_SHARING_MODE_EXCLUSIVE|VK_QUEUE_.*|VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT|VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT|VK_SEMAPHORE_TYPE_TIMELINE|VK_COLOR_SPACE_.*")
         .layout_tests(false)
         .derive_debug(false)
@@ -109,4 +110,35 @@ fn generate_abi(out: &std::path::Path) {
         .generate()
         .expect("generate PyroWave C ABI");
     bindings.write_to_file(out.join("pyrowave.rs")).unwrap();
+
+    // Link PyroWave + Granite statically so butterpollo.exe needs no libpyrowave-shared-1.dll.
+    let static_dir = pyro.join("lib").join("static");
+    if static_dir.is_dir() {
+        println!("cargo:rustc-link-search=native={}", static_dir.display());
+        println!("cargo:rustc-link-lib=static=pyrowave-c");
+        println!("cargo:rustc-link-lib=static=pyrowave");
+        let mut granite_libs: Vec<String> = std::fs::read_dir(&static_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_prefix("lib")
+                    .and_then(|s| s.strip_suffix(".a"))
+                    .filter(|s| *s != "pyrowave-c" && *s != "pyrowave")
+                    .map(str::to_owned)
+            })
+            .collect();
+        granite_libs.sort();
+        for lib in granite_libs {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        if let Ok(msys) = env::var("BUTTERPOLLO_MSYS_ROOT") {
+            println!("cargo:rustc-link-search=native={msys}/ucrt64/lib");
+        }
+        println!("cargo:rustc-link-lib=static=stdc++");
+        println!("cargo:rustc-link-lib=static=winpthread");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=dxguid");
+    }
 }

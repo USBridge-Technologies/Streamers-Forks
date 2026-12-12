@@ -7,48 +7,43 @@ use super::*;
 pub(super) type SetFrameContext =
     unsafe extern "C" fn(p::pyrowave_encoder, std::ffi::c_int) -> p::pyrowave_result;
 macro_rules! api {
-    ($($name:ident:$ty:ty),* $(,)?) => {
-        pub(super) struct Api { $(pub(super) $name:$ty,)* pub(super) set_frame_context: Option<SetFrameContext>, pub(super) _dll:libloading::Library }
+    ($($name:ident => $sym:ident : $ty:ty),* $(,)?) => {
+        pub(super) struct Api { $(pub(super) $name:$ty,)* pub(super) set_frame_context: Option<SetFrameContext> }
         impl Api {
             pub(super) fn load() -> Result<Arc<Self>> {
-                let path=std::env::current_exe()?.parent().context("executable directory unavailable")?.join("libpyrowave-shared-1.dll");
-                // SAFETY: `dll` moves into the Api, keeping every copied symbol loaded; each
-                // matches the 1.0 C header, and the version is checked below.
-                unsafe {
-                    let dll=libloading::Library::new(&path).with_context(||format!("loading {}",path.display()))?;
-                    $(let $name=*dll.get::<$ty>(concat!("pyrowave_",stringify!($name),"\0").as_bytes())?;)*
-                    // Optional: without it, one frame is in flight at a time.
-                    let set_frame_context=dll.get::<SetFrameContext>(b"pyrowave_encoder_set_frame_context\0").ok().map(|symbol| *symbol);
-                    let api=Self { $($name,)* set_frame_context, _dll:dll };
-                    let (mut major,mut minor,mut patch)=(0,0,0);
-                    (api.get_api_version)(&mut major,&mut minor,&mut patch);
-                    if major!=1 { bail!("unsupported PyroWave ABI {major}.{minor}.{patch}; expected 1.x"); }
-                    Ok(Arc::new(api))
-                }
+                let api = Self {
+                    $($name: p::$sym,)*
+                    set_frame_context: None,
+                };
+                let (mut major, mut minor, mut patch) = (0, 0, 0);
+                // SAFETY: `pyrowave_get_api_version` is statically linked from the PyroWave 1.0 SDK.
+                unsafe { (api.get_api_version)(&mut major, &mut minor, &mut patch); }
+                if major != 1 { bail!("unsupported PyroWave ABI {major}.{minor}.{patch}; expected 1.x"); }
+                Ok(Arc::new(api))
             }
         }
     };
 }
 api! {
-    get_api_version:unsafe extern "C" fn(*mut u32,*mut u32,*mut u32),
-    create_device_by_compat:unsafe extern "C" fn(u32,u32,*const p::pyrowave_uuid,*const p::pyrowave_uuid,*const p::pyrowave_luid,p::VkQueueGlobalPriority,*mut p::pyrowave_device)->p::pyrowave_result,
-    device_get_global_priority:unsafe extern "C" fn(p::pyrowave_device)->p::VkQueueGlobalPriority,
-    device_set_queue_type:unsafe extern "C" fn(p::pyrowave_device,p::VkQueueFlagBits)->p::pyrowave_result,
-    device_confirm_interop_support:unsafe extern "C" fn(p::pyrowave_device)->bool,
-    device_get_vk_device_handles:unsafe extern "C" fn(p::pyrowave_device,*mut p::VkInstance,*mut p::VkPhysicalDevice,*mut p::VkDevice),
-    device_destroy:unsafe extern "C" fn(p::pyrowave_device),
-    encoder_create:unsafe extern "C" fn(*const p::pyrowave_encoder_create_info,*mut p::pyrowave_encoder)->p::pyrowave_result,
-    encoder_destroy:unsafe extern "C" fn(p::pyrowave_encoder),
-    encoder_encode_gpu:unsafe extern "C" fn(p::pyrowave_encoder,*const p::pyrowave_gpu_sync_operation,*const p::pyrowave_gpu_sync_operation,*const p::pyrowave_gpu_buffers,*const p::pyrowave_rate_control)->p::pyrowave_result,
-    encoder_compute_num_packets_with_padding:unsafe extern "C" fn(p::pyrowave_encoder,usize,usize,*mut usize)->p::pyrowave_result,
-    encoder_get_mapped_raw_bitstream:unsafe extern "C" fn(p::pyrowave_encoder,*mut *const c_void,*mut usize,*mut *const c_void,*mut usize)->p::pyrowave_result,
-    encoder_packetize_with_padding:unsafe extern "C" fn(p::pyrowave_encoder,*mut p::pyrowave_packet,usize,usize,*mut usize,*mut c_void,usize)->p::pyrowave_result,
-    image_create:unsafe extern "C" fn(*const p::pyrowave_image_create_info,*mut p::pyrowave_image)->p::pyrowave_result,
-    image_get_image_view:unsafe extern "C" fn(p::pyrowave_image,p::VkImageAspectFlagBits,p::VkImageUsageFlagBits,*mut p::pyrowave_image_view)->p::pyrowave_result,
-    image_destroy:unsafe extern "C" fn(p::pyrowave_image),
-    sync_object_create:unsafe extern "C" fn(*const p::pyrowave_sync_object_create_info,*mut p::pyrowave_sync_object)->p::pyrowave_result,
-    sync_object_get_semaphore:unsafe extern "C" fn(p::pyrowave_sync_object)->p::VkSemaphore,
-    sync_object_destroy:unsafe extern "C" fn(p::pyrowave_sync_object),
+    get_api_version => pyrowave_get_api_version: unsafe extern "C" fn(*mut u32, *mut u32, *mut u32),
+    create_device_by_compat => pyrowave_create_device_by_compat: unsafe extern "C" fn(u32, u32, *const p::pyrowave_uuid, *const p::pyrowave_uuid, *const p::pyrowave_luid, p::VkQueueGlobalPriority, *mut p::pyrowave_device) -> p::pyrowave_result,
+    device_get_global_priority => pyrowave_device_get_global_priority: unsafe extern "C" fn(p::pyrowave_device) -> p::VkQueueGlobalPriority,
+    device_set_queue_type => pyrowave_device_set_queue_type: unsafe extern "C" fn(p::pyrowave_device, p::VkQueueFlagBits) -> p::pyrowave_result,
+    device_confirm_interop_support => pyrowave_device_confirm_interop_support: unsafe extern "C" fn(p::pyrowave_device) -> bool,
+    device_get_vk_device_handles => pyrowave_device_get_vk_device_handles: unsafe extern "C" fn(p::pyrowave_device, *mut p::VkInstance, *mut p::VkPhysicalDevice, *mut p::VkDevice),
+    device_destroy => pyrowave_device_destroy: unsafe extern "C" fn(p::pyrowave_device),
+    encoder_create => pyrowave_encoder_create: unsafe extern "C" fn(*const p::pyrowave_encoder_create_info, *mut p::pyrowave_encoder) -> p::pyrowave_result,
+    encoder_destroy => pyrowave_encoder_destroy: unsafe extern "C" fn(p::pyrowave_encoder),
+    encoder_encode_gpu => pyrowave_encoder_encode_gpu: unsafe extern "C" fn(p::pyrowave_encoder, *const p::pyrowave_gpu_sync_operation, *const p::pyrowave_gpu_sync_operation, *const p::pyrowave_gpu_buffers, *const p::pyrowave_rate_control) -> p::pyrowave_result,
+    encoder_compute_num_packets_with_padding => pyrowave_encoder_compute_num_packets_with_padding: unsafe extern "C" fn(p::pyrowave_encoder, usize, usize, *mut usize) -> p::pyrowave_result,
+    encoder_get_mapped_raw_bitstream => pyrowave_encoder_get_mapped_raw_bitstream: unsafe extern "C" fn(p::pyrowave_encoder, *mut *const c_void, *mut usize, *mut *const c_void, *mut usize) -> p::pyrowave_result,
+    encoder_packetize_with_padding => pyrowave_encoder_packetize_with_padding: unsafe extern "C" fn(p::pyrowave_encoder, *mut p::pyrowave_packet, usize, usize, *mut usize, *mut c_void, usize) -> p::pyrowave_result,
+    image_create => pyrowave_image_create: unsafe extern "C" fn(*const p::pyrowave_image_create_info, *mut p::pyrowave_image) -> p::pyrowave_result,
+    image_get_image_view => pyrowave_image_get_image_view: unsafe extern "C" fn(p::pyrowave_image, p::VkImageAspectFlagBits, p::VkImageUsageFlagBits, *mut p::pyrowave_image_view) -> p::pyrowave_result,
+    image_destroy => pyrowave_image_destroy: unsafe extern "C" fn(p::pyrowave_image),
+    sync_object_create => pyrowave_sync_object_create: unsafe extern "C" fn(*const p::pyrowave_sync_object_create_info, *mut p::pyrowave_sync_object) -> p::pyrowave_result,
+    sync_object_get_semaphore => pyrowave_sync_object_get_semaphore: unsafe extern "C" fn(p::pyrowave_sync_object) -> p::VkSemaphore,
+    sync_object_destroy => pyrowave_sync_object_destroy: unsafe extern "C" fn(p::pyrowave_sync_object),
 }
 pub(super) fn check(code: p::pyrowave_result) -> Result<()> {
     if code == 0 {

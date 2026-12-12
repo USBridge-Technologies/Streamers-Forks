@@ -4,17 +4,51 @@
 //! within a major version, so both majors are checked before any field is touched. The codec
 //! context is set through its AVOptions where it has them; the rest of it, frames and packets
 //! use FFmpeg 8's field offsets.
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-/// avcodec imports avutil, so avutil loads first and Windows reuses it for avcodec.
-const AVUTIL: &str = "avutil-60.dll";
-const AVCODEC: &str = "avcodec-62.dll";
 const AVUTIL_MAJOR: u32 = 60;
 const AVCODEC_MAJOR: u32 = 62;
+
+unsafe extern "C" {
+    fn avutil_version() -> u32;
+    fn avcodec_version() -> u32;
+    fn av_frame_alloc() -> *mut c_void;
+    fn av_frame_free(frame: *mut *mut c_void);
+    fn av_frame_get_buffer(frame: *mut c_void, align: c_int) -> c_int;
+    fn av_frame_make_writable(frame: *mut c_void) -> c_int;
+    fn av_channel_layout_from_mask(channel_layout: *mut ChannelLayout, mask: u64) -> c_int;
+    fn av_channel_layout_copy(dst: *mut c_void, src: *const ChannelLayout) -> c_int;
+    fn av_opt_set_int(
+        obj: *mut c_void,
+        name: *const c_char,
+        val: i64,
+        search_flags: c_int,
+    ) -> c_int;
+    fn av_opt_set_chlayout(
+        obj: *mut c_void,
+        name: *const c_char,
+        layout: *const ChannelLayout,
+        search_flags: c_int,
+    ) -> c_int;
+    fn av_strerror(errnum: c_int, errbuf: *mut c_char, errbuf_size: usize) -> c_int;
+    fn avcodec_find_encoder_by_name(name: *const c_char) -> *const c_void;
+    fn avcodec_find_decoder_by_name(name: *const c_char) -> *const c_void;
+    fn avcodec_alloc_context3(codec: *const c_void) -> *mut c_void;
+    fn avcodec_free_context(avctx: *mut *mut c_void);
+    fn avcodec_open2(avctx: *mut c_void, codec: *const c_void, options: *mut c_void) -> c_int;
+    fn avcodec_send_frame(avctx: *mut c_void, frame: *const c_void) -> c_int;
+    fn avcodec_receive_packet(avctx: *mut c_void, avpkt: *const c_void) -> c_int;
+    fn avcodec_send_packet(avctx: *mut c_void, avpkt: *const c_void) -> c_int;
+    fn avcodec_receive_frame(avctx: *mut c_void, frame: *const c_void) -> c_int;
+    fn av_new_packet(pkt: *mut c_void, size: c_int) -> c_int;
+    fn av_packet_alloc() -> *mut c_void;
+    fn av_packet_free(pkt: *mut *mut c_void);
+    fn av_packet_unref(pkt: *mut c_void);
+}
 /// `AV_SAMPLE_FMT_FLTP`: what the AC3 and E-AC3 encoders take and their decoders give.
 const SAMPLE_FMT_FLTP: c_int = 8;
 /// `AVERROR(EAGAIN)`: the codec wants more input before it has output.
@@ -53,45 +87,7 @@ fn channel_mask(channels: u8) -> Option<u64> {
     }
 }
 
-/// The absolute path of `name` in `directory`, which `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` needs.
-fn beside(directory: &Path, name: &str) -> Result<PathBuf> {
-    std::path::absolute(directory.join(name))
-        .with_context(|| format!("locating {name} in {}", directory.display()))
-}
-
-/// Loads the library at the absolute `path`, its imports (avcodec's avutil) from its own folder
-/// and System32 only: never from the current directory or `PATH`, where another FFmpeg or a
-/// planted DLL could stand in.
-///
-/// # Safety
-/// Loading runs the library's initialisers.
-unsafe fn load_beside(path: &Path) -> Result<libloading::Library> {
-    use windows::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-    };
-    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.0 | LOAD_LIBRARY_SEARCH_SYSTEM32.0;
-    // SAFETY: the caller accepts the library's initialisers; `path` is absolute.
-    Ok(unsafe { libloading::os::windows::Library::load_with_flags(path, flags)? }.into())
-}
-
-type Version = unsafe extern "C" fn() -> u32;
-type Alloc = unsafe extern "C" fn() -> *mut c_void;
-type Free = unsafe extern "C" fn(*mut *mut c_void);
-type Call = unsafe extern "C" fn(*mut c_void) -> c_int;
-type CallWith = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type Exchange = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
-type FindCodec = unsafe extern "C" fn(*const c_char) -> *const c_void;
-type AllocContext = unsafe extern "C" fn(*const c_void) -> *mut c_void;
-type Open = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> c_int;
-type LayoutFromMask = unsafe extern "C" fn(*mut ChannelLayout, u64) -> c_int;
-type LayoutCopy = unsafe extern "C" fn(*mut c_void, *const ChannelLayout) -> c_int;
-type SetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
-type SetLayout =
-    unsafe extern "C" fn(*mut c_void, *const c_char, *const ChannelLayout, c_int) -> c_int;
-type StrError = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
-type Unref = unsafe extern "C" fn(*mut c_void);
-
-/// The FFmpeg functions this module calls, and the libraries that hold them.
+/// The FFmpeg functions this module calls, statically linked.
 struct Library {
     frame_alloc: Alloc,
     frame_free: Free,
@@ -115,27 +111,17 @@ struct Library {
     packet_alloc: Alloc,
     packet_free: Free,
     packet_unref: Unref,
-    // Dropped after the function pointers, avcodec before the avutil it imports.
-    _avcodec: libloading::Library,
-    _avutil: libloading::Library,
 }
 
 impl Library {
-    fn load(directory: &Path) -> Result<Self> {
-        // SAFETY: the symbol types match FFmpeg 8's declarations, the majors are checked before
-        // anything else is called, and both libraries are kept in `Self` with their pointers.
+    fn load(_directory: &Path) -> Result<Self> {
+        // SAFETY: the symbol types match FFmpeg 8's declarations, and the majors are checked before
+        // anything else is called.
         unsafe {
-            let open = |name: &str| {
-                let path = beside(directory, name)?;
-                load_beside(&path).with_context(|| format!("loading {}", path.display()))
-            };
-            let avutil = open(AVUTIL)?;
-            let avcodec = open(AVCODEC)?;
-            for (library, symbol, name, major) in [
-                (&avutil, &b"avutil_version\0"[..], AVUTIL, AVUTIL_MAJOR),
-                (&avcodec, &b"avcodec_version\0"[..], AVCODEC, AVCODEC_MAJOR),
+            for (version, name, major) in [
+                (avutil_version(), "avutil", AVUTIL_MAJOR),
+                (avcodec_version(), "avcodec", AVCODEC_MAJOR),
             ] {
-                let version = (*library.get::<Version>(symbol)?)();
                 if version >> 16 != major {
                     bail!(
                         "{name} is version {}.{}, not {major}",
@@ -145,30 +131,28 @@ impl Library {
                 }
             }
             Ok(Self {
-                frame_alloc: *avutil.get(b"av_frame_alloc\0")?,
-                frame_free: *avutil.get(b"av_frame_free\0")?,
-                frame_get_buffer: *avutil.get(b"av_frame_get_buffer\0")?,
-                frame_make_writable: *avutil.get(b"av_frame_make_writable\0")?,
-                layout_from_mask: *avutil.get(b"av_channel_layout_from_mask\0")?,
-                layout_copy: *avutil.get(b"av_channel_layout_copy\0")?,
-                set_int: *avutil.get(b"av_opt_set_int\0")?,
-                set_layout: *avutil.get(b"av_opt_set_chlayout\0")?,
-                strerror: *avutil.get(b"av_strerror\0")?,
-                find_encoder: *avcodec.get(b"avcodec_find_encoder_by_name\0")?,
-                find_decoder: *avcodec.get(b"avcodec_find_decoder_by_name\0")?,
-                alloc_context: *avcodec.get(b"avcodec_alloc_context3\0")?,
-                free_context: *avcodec.get(b"avcodec_free_context\0")?,
-                open: *avcodec.get(b"avcodec_open2\0")?,
-                send_frame: *avcodec.get(b"avcodec_send_frame\0")?,
-                receive_packet: *avcodec.get(b"avcodec_receive_packet\0")?,
-                send_packet: *avcodec.get(b"avcodec_send_packet\0")?,
-                receive_frame: *avcodec.get(b"avcodec_receive_frame\0")?,
-                new_packet: *avcodec.get(b"av_new_packet\0")?,
-                packet_alloc: *avcodec.get(b"av_packet_alloc\0")?,
-                packet_free: *avcodec.get(b"av_packet_free\0")?,
-                packet_unref: *avcodec.get(b"av_packet_unref\0")?,
-                _avcodec: avcodec,
-                _avutil: avutil,
+                frame_alloc: av_frame_alloc,
+                frame_free: av_frame_free,
+                frame_get_buffer: av_frame_get_buffer,
+                frame_make_writable: av_frame_make_writable,
+                layout_from_mask: av_channel_layout_from_mask,
+                layout_copy: av_channel_layout_copy,
+                set_int: av_opt_set_int,
+                set_layout: av_opt_set_chlayout,
+                strerror: av_strerror,
+                find_encoder: avcodec_find_encoder_by_name,
+                find_decoder: avcodec_find_decoder_by_name,
+                alloc_context: avcodec_alloc_context3,
+                free_context: avcodec_free_context,
+                open: avcodec_open2,
+                send_frame: avcodec_send_frame,
+                receive_packet: avcodec_receive_packet,
+                send_packet: avcodec_send_packet,
+                receive_frame: avcodec_receive_frame,
+                new_packet: av_new_packet,
+                packet_alloc: av_packet_alloc,
+                packet_free: av_packet_free,
+                packet_unref: av_packet_unref,
             })
         }
     }

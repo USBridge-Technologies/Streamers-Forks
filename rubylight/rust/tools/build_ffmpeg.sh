@@ -58,8 +58,8 @@ CONFIGURE=(
 	--disable-swscale
 	--disable-swresample
 	--disable-debug
-	--enable-shared
-	--disable-static
+	--disable-shared
+	--enable-static
 	--enable-w32threads
 	# MinGW-w64 keeps clock_gettime and nanosleep in winpthreads: link its
 	# static library into avutil instead of shipping libwinpthread-1.dll.
@@ -70,19 +70,11 @@ CONFIGURE=(
 	--enable-parser=ac3
 )
 
-# The DLLs may only depend on Windows system DLLs, the UCRT and each other.
+# Static archives must exist.
 check_imports() {
-	for dll in avcodec-62.dll avutil-60.dll; do
-		if [[ ! -f "$PREFIX/bin/$dll" ]]; then
-			echo "error: $PREFIX/bin/$dll is missing; the FFmpeg library versions changed" >&2
-			exit 1
-		fi
-		imports=$(objdump -p "$PREFIX/bin/$dll" | sed -n 's/^[[:space:]]*DLL Name: //p')
-		echo "Imports of $dll:"
-		sed 's/^/  /' <<<"$imports"
-		unexpected=$(grep -Eiv '^(kernel32|bcrypt|ucrtbase|api-ms-win-crt-[a-z0-9-]+|avutil-60)\.dll$' <<<"$imports" || true)
-		if [[ -n "$unexpected" ]]; then
-			echo "error: $dll imports DLLs that are neither Windows' nor shipped: $unexpected" >&2
+	for lib in libavcodec.a libavutil.a; do
+		if [[ ! -f "$PREFIX/lib/$lib" ]]; then
+			echo "error: $PREFIX/lib/$lib is missing" >&2
 			exit 1
 		fi
 	done
@@ -119,11 +111,8 @@ fi
 make -C "$BUILD" -j "${FFMPEG_JOBS:-4}"
 make -C "$BUILD" install
 
-# 4. Check the imports and strip the DLLs.
+# 4. Check the static archives.
 check_imports
-for dll in avcodec-62.dll avutil-60.dll; do
-	strip --strip-unneeded "$PREFIX/bin/$dll"
-done
 
 # 5. The license and how this build was made, which the LGPL asks to ship.
 # build-info.txt is written last: step 0 reuses only a finished build.

@@ -622,13 +622,45 @@ impl Drop for Loopback {
 const OPUS_PACKET_ROOM: usize = 1360;
 type Create = unsafe extern "C" fn(i32, i32, i32, i32, *const u8, i32, *mut i32) -> *mut c_void;
 type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -> i32;
+unsafe extern "C" {
+    fn opus_multistream_encoder_create(
+        fs: i32,
+        channels: i32,
+        streams: i32,
+        coupled_streams: i32,
+        mapping: *const u8,
+        application: i32,
+        error: *mut i32,
+    ) -> *mut c_void;
+    fn opus_multistream_encode_float(
+        st: *mut c_void,
+        pcm: *const f32,
+        frame_size: i32,
+        data: *mut u8,
+        max_data_bytes: i32,
+    ) -> i32;
+    fn opus_multistream_encoder_destroy(st: *mut c_void);
+    fn opus_multistream_encoder_ctl(st: *mut c_void, request: i32, ...) -> i32;
+    fn opus_decoder_create(fs: i32, channels: i32, error: *mut i32) -> *mut c_void;
+    fn opus_decode_float(
+        st: *mut c_void,
+        data: *const u8,
+        len: i32,
+        pcm: *mut f32,
+        frame_size: i32,
+        decode_fec: i32,
+    ) -> i32;
+    fn opus_decoder_get_nb_samples(st: *const c_void, packet: *const u8, len: i32) -> i32;
+    fn opus_decoder_ctl(st: *mut c_void, request: i32, ...) -> i32;
+    fn opus_decoder_destroy(st: *mut c_void);
+}
+
+type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
-type Ctl = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
 pub struct Opus {
     state: *mut c_void,
     encode: Encode,
     destroy: Destroy,
-    _library: libloading::Library,
     channels: usize,
     /// Each packet's room, made once.
     output: Vec<u8>,
@@ -647,32 +679,19 @@ impl Opus {
         Self::new_layout_duration(directory, layout, 5)
     }
     pub fn new_layout_duration(
-        directory: &Path,
+        _directory: &Path,
         layout: &butterpollo_media_policy::audio::OpusLayout,
         packet_ms: u8,
     ) -> Result<Self> {
         if !matches!(packet_ms, 5 | 10 | 20) {
             bail!("unsupported Opus packet duration");
         }
-        // High-quality surround at 10/20ms otherwise exceeds Moonlight's
-        // fixed UDP buffer. Opus can silently starve the last coded stream
-        // when only its output buffer is capped. Bound CBR before encoding,
-        // reserving space for each self-delimited stream's length fields.
         let packet_bitrate = (1360 - layout.streams * 4) * 8000 / i32::from(packet_ms);
         let bitrate = layout.bitrate.min(packet_bitrate);
-        // SAFETY: the symbol types match libopus, `layout.mapping` has `channels` entries, and
-        // `library` is kept in `Self` with its function pointers.
+        // SAFETY: the symbol types match statically linked libopus, and `layout.mapping` has `channels` entries.
         unsafe {
-            let path = directory.join("libopus-0.dll");
-            let library = libloading::Library::new(&path)
-                .with_context(|| format!("loading {}", path.display()))?;
-            let create: libloading::Symbol<Create> =
-                library.get(b"opus_multistream_encoder_create\0")?;
-            let encode = *library.get::<Encode>(b"opus_multistream_encode_float\0")?;
-            let destroy = *library.get::<Destroy>(b"opus_multistream_encoder_destroy\0")?;
-            let ctl = *library.get::<Ctl>(b"opus_multistream_encoder_ctl\0")?;
             let mut error = 0;
-            let state = create(
+            let state = opus_multistream_encoder_create(
                 48000,
                 layout.channels as i32,
                 layout.streams,
@@ -686,14 +705,13 @@ impl Opus {
             }
             let encoder = Self {
                 state,
-                encode,
-                destroy,
-                _library: library,
+                encode: opus_multistream_encode_float,
+                destroy: opus_multistream_encoder_destroy,
                 channels: layout.channels,
                 output: vec![0; OPUS_PACKET_ROOM],
             };
             for (request, value) in [(4002, bitrate), (4006, 0i32)] {
-                let result = ctl(state, request, value);
+                let result = opus_multistream_encoder_ctl(state, request, value);
                 if result != 0 {
                     bail!("Opus control {request} failed: {result}");
                 }
@@ -738,9 +756,9 @@ impl Drop for Opus {
     }
 }
 
-type DecoderCreate = unsafe extern "C" fn(i32, i32, *mut i32) -> *mut c_void;
 type Decode = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut f32, i32, i32) -> i32;
 type PacketSamples = unsafe extern "C" fn(*const c_void, *const u8, i32) -> i32;
+type Ctl = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
 /// Longest Opus frame, 120 ms at 48 kHz.
 const MAX_OPUS_FRAMES: usize = 5760;
 /// A mono 48 kHz Opus decoder, for a client's microphone.
@@ -750,37 +768,26 @@ pub struct OpusDecoder {
     samples: PacketSamples,
     ctl: Ctl,
     destroy: Destroy,
-    _library: libloading::Library,
     /// The last frame's length, for concealing the next one.
     frames: usize,
 }
 // SAFETY: the decoder state is used only through `&mut self`.
 unsafe impl Send for OpusDecoder {}
 impl OpusDecoder {
-    pub fn new(directory: &Path) -> Result<Self> {
-        // SAFETY: the symbol types match libopus, and `library` is kept in `Self` with its
-        // function pointers.
+    pub fn new(_directory: &Path) -> Result<Self> {
+        // SAFETY: the symbol types match statically linked libopus.
         unsafe {
-            let path = directory.join("libopus-0.dll");
-            let library = libloading::Library::new(&path)
-                .with_context(|| format!("loading {}", path.display()))?;
-            let create = *library.get::<DecoderCreate>(b"opus_decoder_create\0")?;
-            let decode = *library.get::<Decode>(b"opus_decode_float\0")?;
-            let samples = *library.get::<PacketSamples>(b"opus_decoder_get_nb_samples\0")?;
-            let ctl = *library.get::<Ctl>(b"opus_decoder_ctl\0")?;
-            let destroy = *library.get::<Destroy>(b"opus_decoder_destroy\0")?;
             let mut error = 0;
-            let state = create(48000, 1, &mut error);
+            let state = opus_decoder_create(48000, 1, &mut error);
             if error != 0 || state.is_null() {
                 bail!("Opus decoder initialization failed: {error}");
             }
             Ok(Self {
                 state,
-                decode,
-                samples,
-                ctl,
-                destroy,
-                _library: library,
+                decode: opus_decode_float,
+                samples: opus_decoder_get_nb_samples,
+                ctl: opus_decoder_ctl,
+                destroy: opus_decoder_destroy,
                 frames: 960,
             })
         }

@@ -239,7 +239,10 @@ foreach ($identity in @(
         throw "FFmpeg does not match the pinned LGPL build: expected $identity. Rebuild using -FetchDependencies without -FfmpegRoot."
     }
 }
-$ffmpegDlls = @('avcodec-62.dll', 'avutil-60.dll')
+$env:BUTTERPOLLO_FFMPEG_ROOT = $FfmpegRoot
+$env:BUTTERPOLLO_OPUS_LIB_DIR = "$MsysRoot\ucrt64\lib"
+$env:BUTTERPOLLO_MSYS_ROOT = $MsysRoot
+$ffmpegDlls = @()
 # The ignored FFmpeg tests decode what the host encodes; the test step below runs them.
 $env:BUTTERPOLLO_TEST_FFMPEG_ROOT = Join-Path $FfmpegRoot 'bin'
 Push-Location -LiteralPath $repo
@@ -314,10 +317,7 @@ try {
     & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'rust\service\build.ps1') -TargetDirectory (Join-Path $TargetDirectory 'service')
     Assert-NativeExit 'Service build'
     Copy-Item -LiteralPath (Join-Path $TargetDirectory 'service\release\butterpollo-service.exe') -Destination $output
-    $runtimeDlls = @('libopus-0.dll','libpyrowave-shared-1.dll') + $ffmpegDlls
-    Copy-Item -LiteralPath (Join-Path "$MsysRoot\ucrt64\bin" 'libopus-0.dll') -Destination $output
-    Copy-Item -LiteralPath (Join-Path $PyrowaveRoot 'bin\libpyrowave-shared-1.dll') -Destination $output
-    foreach ($dll in $ffmpegDlls) { Copy-Item -LiteralPath (Join-Path $FfmpegRoot "bin\$dll") -Destination $output }
+    $runtimeDlls = @()
     if ($Package) {
         $distribution = Join-Path $TargetDirectory "butterpollo-rust-$profile"
         if (Test-Path -LiteralPath $distribution) {

@@ -100,7 +100,7 @@ check_installed_dll() {
 # 0. A prefix that already holds this commit, patch set and toolchain (a later
 #    gate or CI's SDK cache) is kept once its DLL imports check out, avoiding
 #    recompiling C++ and bumping header/library mtimes.
-if [[ -f "$INFO_FILE" && -f "$PREFIX/include/pyrowave/pyrowave.h" && -f "$PREFIX/lib/libpyrowave-shared.dll.a" && -f "$LICENSE_DIR/LICENSE" ]] &&
+if [[ -f "$INFO_FILE" && -f "$PREFIX/include/pyrowave/pyrowave.h" && -f "$PREFIX/lib/static/libpyrowave-c.a" && -f "$LICENSE_DIR/LICENSE" ]] &&
 	grep -qxF "pyrowave_commit=$COMMIT" "$INFO_FILE" &&
 	grep -qxF "patches=$PATCHES" "$INFO_FILE" &&
 	grep -qxF "patch_sha256=$PATCH_SHA" "$INFO_FILE" &&
@@ -162,6 +162,13 @@ if [[ "${PYROWAVE_STRIP:-1}" == "1" ]]; then
 else
 	cmake --install "$BUILD"
 fi
+
+# Package static archives for direct linking into butterpollo.exe (no runtime DLLs).
+mkdir -p "$PREFIX/lib/static"
+rm -f "$PREFIX"/lib/static/*.a
+PYRO_OBJS=$(find "$BUILD/CMakeFiles/pyrowave-shared.dir" -type f \( -name '*.obj' -o -name '*.o' \))
+ar rcs "$PREFIX/lib/static/libpyrowave-c.a" $PYRO_OBJS
+find "$BUILD" -type f -name '*.a' ! -name '*.dll.a' -exec cp -f {} "$PREFIX/lib/static/" \;
 
 # 5. MIT notices for everything linked into the DLL.
 mkdir -p "$LICENSE_DIR"
