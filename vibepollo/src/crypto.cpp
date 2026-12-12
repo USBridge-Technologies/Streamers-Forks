@@ -412,13 +412,13 @@ namespace crypto {
       return {};
     }
 
-    // OpenSSL 4 made ASN1_STRING opaque (same fix as sunshine/src/crypto.cpp).
+    // The size_t accessor was introduced in 4.1, where the int accessor is deprecated.
 #if OPENSSL_VERSION_NUMBER >= 0x40100000L
     const auto length = ASN1_STRING_get_length(asn1);
 #else
-    const auto length = static_cast<std::size_t>(ASN1_STRING_length(asn1));
+    const auto length = ASN1_STRING_length(asn1);
 #endif
-    return {reinterpret_cast<const char *>(ASN1_STRING_get0_data(asn1)), length};
+    return {reinterpret_cast<const char *>(ASN1_STRING_get0_data(asn1)), static_cast<std::size_t>(length)};
   }
 
   std::string_view signature(const x509_t &x) {
@@ -492,14 +492,14 @@ namespace crypto {
 
     X509_set_pubkey(x509.get(), pkey.get());
 
-    // OpenSSL 4's X509_get_subject_name() returns a const name, so build our
-    // own and set it as both subject and issuer (same as sunshine/src/crypto.cpp).
     x509_name_t name {X509_NAME_new()};
-    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), (int) cn.size(), -1, 0);
-
-    X509_set_subject_name(x509.get(), name.get());
-    X509_set_issuer_name(x509.get(), name.get());
-    X509_sign(x509.get(), pkey.get(), EVP_sha256());
+    if (!name ||
+        X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), (int) cn.size(), -1, 0) != 1 ||
+        X509_set_subject_name(x509.get(), name.get()) != 1 ||
+        X509_set_issuer_name(x509.get(), name.get()) != 1 ||
+        X509_sign(x509.get(), pkey.get(), EVP_sha256()) <= 0) {
+      return {};
+    }
 
     return {pem(x509), pem(pkey)};
   }
