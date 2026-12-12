@@ -5,9 +5,9 @@ directory each, with the USBridge changes on top of an upstream snapshot.
 
 | Directory | Upstream | Snapshot (upstream commit date) |
 |---|---|---|
-| `punktfunk/` | https://git.unom.io/unom/punktfunk | `dc53b8ca8` (2026-11-14) |
-| `sunshine/` | https://github.com/LizardByte/Sunshine | `02246e670` (2026-11-14) |
-| `vibepollo/` | https://github.com/Nonary/Vibepollo | `5e6ed8594` (2026-11-02) |
+| `punktfunk/` | https://git.unom.io/unom/punktfunk | `72febe8cc` (2026-12-12) |
+| `sunshine/` | https://github.com/LizardByte/Sunshine | `7b0c4b3f8` (2026-12-12) |
+| `vibepollo/` | https://github.com/Nonary/Vibepollo | `227cd5ef7` (2026-12-04) |
 | `rubylight/` | https://github.com/RamazanKara/Rubylight | `f4e432f5` (2026-12-12) |
 
 Each directory keeps its upstream license. Each upstream update is a pair of
