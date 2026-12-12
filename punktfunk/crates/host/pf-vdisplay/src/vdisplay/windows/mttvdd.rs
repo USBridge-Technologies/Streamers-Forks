@@ -89,11 +89,15 @@ impl Default for MttvddDisplay {
 }
 
 impl VirtualDisplay for MttvddDisplay {
+    fn kind(&self) -> crate::DisplayKind {
+        crate::DisplayKind::Own(crate::Compositor::Windows)
+    }
+
     fn name(&self) -> &'static str {
         "mttvdd"
     }
 
-    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
+    fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
         {
             let mut busy = IN_USE.lock().unwrap();
             if *busy {
@@ -101,7 +105,7 @@ impl VirtualDisplay for MttvddDisplay {
             }
             *busy = true;
         }
-        match attach(mode) {
+        match attach(screen.mode()) {
             Ok((got, target)) => {
                 let mut out = VirtualOutput::owned(
                     0,
