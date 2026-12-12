@@ -175,7 +175,10 @@ fn read_feedback(conn: &mut impl Read) -> Option<(u8, u8, Vec<u8>)> {
         KIND_PAD_TRIGGERS => 23,
         KIND_PAD_PACKET => 5,
         other => {
-            tracing::warn!(kind = other, "usbridge: unknown message from the USB broker");
+            tracing::warn!(
+                kind = other,
+                "usbridge: unknown message from the USB broker"
+            );
             return None;
         }
     };
@@ -212,7 +215,12 @@ fn outgoing(kind: u8, slot: u8, body: &[u8]) -> Vec<Outgoing> {
         )],
         KIND_PAD_MOTION_REQUEST => [LI_MOTION_TYPE_ACCEL, LI_MOTION_TYPE_GYRO]
             .into_iter()
-            .map(|t| reliable(SET_MOTION_EVENT_TYPE, vec![cn[0], cn[1], body[0], body[1], t]))
+            .map(|t| {
+                reliable(
+                    SET_MOTION_EVENT_TYPE,
+                    vec![cn[0], cn[1], body[0], body[1], t],
+                )
+            })
             .collect(),
         KIND_PAD_TRIGGERS => {
             let mut p = cn.to_vec();
@@ -352,7 +360,10 @@ impl Keyboard {
         let taken = std::mem::take(events);
         let mut text = String::new();
         let mut text_events: Vec<Input> = Vec::new();
-        let flush = |link: &mut Link, text: &mut String, text_events: &mut Vec<Input>, rest: &mut Vec<Input>| {
+        let flush = |link: &mut Link,
+                     text: &mut String,
+                     text_events: &mut Vec<Input>,
+                     rest: &mut Vec<Input>| {
             if text.is_empty() {
                 return;
             }
