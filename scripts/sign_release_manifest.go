@@ -70,6 +70,8 @@ var knownAssets = []string{
 	"punktfunk-host-Windows-x64.zip",
 	"Vibepollo-Windows-x86_64-portable.zip",
 	"Vibepollo-Linux-x86_64.tar.gz",
+	"Rubylight-Windows-x64-portable.zip",
+	"Rubylight-Windows-x64-setup.exe",
 }
 
 func main() {
