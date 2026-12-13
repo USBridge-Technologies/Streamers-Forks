@@ -64,6 +64,11 @@ CPMDeclarePackage(libdisplaydevice
 # renovate: datasource=git-refs depName=LizardByte/libvirtualhid
 # ref=master
 set(LIBVIRTUALHID_COMMIT bef56cead609cb5d181c85cf20f4f521f70061f2)
+if(WIN32)
+    set(LIBVIRTUALHID_DOWNLOAD_ONLY YES)
+else()
+    set(LIBVIRTUALHID_DOWNLOAD_ONLY NO)
+endif()
 CPMDeclarePackage(libvirtualhid
         NAME libvirtualhid
         GIT_REPOSITORY https://github.com/LizardByte/libvirtualhid.git
@@ -71,6 +76,7 @@ CPMDeclarePackage(libvirtualhid
         # Windows compiles a source file from this submodule.
         GIT_SUBMODULES third-party/lizardbyte-common
         GIT_SUBMODULES_RECURSE FALSE
+        DOWNLOAD_ONLY ${LIBVIRTUALHID_DOWNLOAD_ONLY}
 )
 
 # moonlight-common-c

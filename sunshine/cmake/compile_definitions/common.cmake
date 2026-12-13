@@ -74,7 +74,7 @@ if(WIN32)
     # (usbip-win2). Only libvirtualhid's platform-neutral core is built, with its "no backend" and
     # "no license" stubs, so the shared config/web UI code still compiles; nothing talks to the
     # driver, its broker service or the license server.
-    CPMAddPackage(NAME libvirtualhid DOWNLOAD_ONLY YES)
+    CPMGetPackage(libvirtualhid)
     set(LIBVIRTUALHID_SRC "${libvirtualhid_SOURCE_DIR}/src")
     add_library(libvirtualhid STATIC
             "${LIBVIRTUALHID_SRC}/core/backend.cpp"
