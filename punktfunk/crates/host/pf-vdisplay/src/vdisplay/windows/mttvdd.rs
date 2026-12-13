@@ -30,12 +30,11 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-    SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
-    QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, SDC_ALLOW_CHANGES,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, SDC_ALLOW_CHANGES,
     SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_SUPPLIED,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SET_DISPLAY_CONFIG_FLAGS,
 };
@@ -43,8 +42,8 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, POINTL};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY,
     DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DISPLAY_DEVICEW,
-    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
-    DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+    DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
 };
 
 use crate::backend::{VirtualDisplay, VirtualOutput};
@@ -143,7 +142,9 @@ impl Drop for Lease {
 /// Attach in the mode closest to `want`, make it primary, and describe it for capture.
 fn attach(want: Mode) -> Result<(Mode, pf_frame::dxgi::WinCaptureTarget)> {
     let source = find_source().ok_or_else(|| {
-        anyhow!("MttVDD (Virtual Display Driver) is not installed -- the USBridge agent installs it")
+        anyhow!(
+            "MttVDD (Virtual Display Driver) is not installed -- the USBridge agent installs it"
+        )
     })?;
     let mode = pick_mode(&modes(&source.name), want)
         .ok_or_else(|| anyhow!("MttVDD offers no display modes (its monitor never arrived)"))?;
@@ -250,8 +251,14 @@ fn modes(name: &str) -> Vec<Mode> {
     for i in 0.. {
         let mut dm = devmode();
         // SAFETY: `name` is NUL-terminated and outlives the call; `dm` is sized.
-        if !unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) }
-            .as_bool()
+        if !unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(name.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(i),
+                &mut dm,
+            )
+        }
+        .as_bool()
         {
             break;
         }
@@ -259,8 +266,12 @@ fn modes(name: &str) -> Vec<Mode> {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
             refresh_hz: dm.dmDisplayFrequency,
+            refresh_mhz: 0,
         };
-        if !out.iter().any(|o| (o.width, o.height, o.refresh_hz) == (m.width, m.height, m.refresh_hz)) {
+        if !out
+            .iter()
+            .any(|o| (o.width, o.height, o.refresh_hz) == (m.width, m.height, m.refresh_hz))
+        {
             out.push(m);
         }
     }
@@ -287,10 +298,19 @@ fn set_mode(name: &str, mode: Mode) -> Result<()> {
     let w = wide(name);
     // SAFETY: `w` is NUL-terminated; `dm` lives across the call.
     let r = unsafe {
-        ChangeDisplaySettingsExW(PCWSTR(w.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None)
+        ChangeDisplaySettingsExW(
+            PCWSTR(w.as_ptr()),
+            Some(&dm),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        )
     };
     if r != DISP_CHANGE_SUCCESSFUL {
-        bail!("ChangeDisplaySettingsExW({name}) failed: DISP_CHANGE {}", r.0);
+        bail!(
+            "ChangeDisplaySettingsExW({name}) failed: DISP_CHANGE {}",
+            r.0
+        );
     }
     Ok(())
 }
@@ -312,7 +332,14 @@ fn query(
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mc as usize];
         // SAFETY: the buffers hold `pc`/`mc` elements, as the call is told.
         let err = unsafe {
-            QueryDisplayConfig(flags, &mut pc, paths.as_mut_ptr(), &mut mc, modes.as_mut_ptr(), None)
+            QueryDisplayConfig(
+                flags,
+                &mut pc,
+                paths.as_mut_ptr(),
+                &mut mc,
+                modes.as_mut_ptr(),
+                None,
+            )
         };
         if err == ERROR_SUCCESS {
             paths.truncate(pc as usize);
@@ -351,7 +378,10 @@ fn target_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     name.header.adapterId = path.targetInfo.adapterId;
     name.header.id = path.targetInfo.id;
     // SAFETY: the header heads a correctly sized, typed request.
-    if unsafe { DisplayConfigGetDeviceInfo(&mut name.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) } != 0 {
+    if unsafe {
+        DisplayConfigGetDeviceInfo(&mut name.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    } != 0
+    {
         return None;
     }
     Some(from_wide(&name.monitorDevicePath))
@@ -364,7 +394,10 @@ fn source_gdi_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     sn.header.adapterId = path.sourceInfo.adapterId;
     sn.header.id = path.sourceInfo.id;
     // SAFETY: the header heads a correctly sized, typed request.
-    if unsafe { DisplayConfigGetDeviceInfo(&mut sn.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) } != 0 {
+    if unsafe {
+        DisplayConfigGetDeviceInfo(&mut sn.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    } != 0
+    {
         return None;
     }
     Some(from_wide(&sn.viewGdiDeviceName))
@@ -384,12 +417,20 @@ fn same_source(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO) -> bool
 /// (dropping a "duplicate" of another screen). Windows picks mode and position.
 fn attach_target(target_id: &str) -> Result<()> {
     let (all, _) = query(QDC_ALL_PATHS)?;
-    let is_target = |p: &DISPLAYCONFIG_PATH_INFO| target_device_path(p).is_some_and(|d| d.contains(target_id));
-    let mut sel: Vec<DISPLAYCONFIG_PATH_INFO> =
-        all.iter().filter(|p| is_active(p) && !is_target(p)).copied().collect();
+    let is_target =
+        |p: &DISPLAYCONFIG_PATH_INFO| target_device_path(p).is_some_and(|d| d.contains(target_id));
+    let mut sel: Vec<DISPLAYCONFIG_PATH_INFO> = all
+        .iter()
+        .filter(|p| is_active(p) && !is_target(p))
+        .copied()
+        .collect();
     let free = all
         .iter()
-        .find(|p| is_target(p) && p.targetInfo.targetAvailable.as_bool() && !sel.iter().any(|s| same_source(s, p)))
+        .find(|p| {
+            is_target(p)
+                && p.targetInfo.targetAvailable.as_bool()
+                && !sel.iter().any(|s| same_source(s, p))
+        })
         .copied()
         .ok_or_else(|| anyhow!("no free display path for the MttVDD monitor"))?;
     let mut vpath = free;
@@ -399,7 +440,12 @@ fn attach_target(target_id: &str) -> Result<()> {
         p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
     }
-    set("attach", &sel, None, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES)
+    set(
+        "attach",
+        &sel,
+        None,
+        SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
+    )
 }
 
 /// Detach every active path to `target_id`, keeping the rest of the desktop as is.
@@ -439,14 +485,23 @@ fn layout() -> Result<Vec<Placed>> {
     for p in &paths {
         // SAFETY: an active path's source carries a mode index (union read of a u32).
         let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let Some(m) = modes.get(idx).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) else {
+        let Some(m) = modes
+            .get(idx)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        else {
             continue;
         };
-        let Some(name) = source_gdi_name(p) else { continue };
+        let Some(name) = source_gdi_name(p) else {
+            continue;
+        };
         if !out.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
             // SAFETY: `infoType` says this is the source-mode arm.
             let pos = unsafe { m.Anonymous.sourceMode.position };
-            out.push(Placed { name, x: pos.x, y: pos.y });
+            out.push(Placed {
+                name,
+                x: pos.x,
+                y: pos.y,
+            });
         }
     }
     Ok(out)
@@ -457,9 +512,16 @@ fn apply(layout: &[Placed]) -> Result<()> {
     for p in &paths {
         // SAFETY: as in `layout`.
         let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let Some(name) = source_gdi_name(p) else { continue };
-        let Some(pl) = layout.iter().find(|l| l.name.eq_ignore_ascii_case(&name)) else { continue };
-        if let Some(m) = modes.get_mut(idx).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+        let Some(name) = source_gdi_name(p) else {
+            continue;
+        };
+        let Some(pl) = layout.iter().find(|l| l.name.eq_ignore_ascii_case(&name)) else {
+            continue;
+        };
+        if let Some(m) = modes
+            .get_mut(idx)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
             m.Anonymous.sourceMode.position = POINTL { x: pl.x, y: pl.y };
         }
     }
@@ -473,13 +535,28 @@ fn apply(layout: &[Placed]) -> Result<()> {
 
 /// `layout` with `target` at the origin: everything shifted by its position.
 fn shifted_to(layout: &[Placed], target: &str) -> Option<Vec<Placed>> {
-    let t = layout.iter().find(|p| p.name.eq_ignore_ascii_case(target))?;
+    let t = layout
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(target))?;
     let (dx, dy) = (t.x, t.y);
-    Some(layout.iter().map(|p| Placed { name: p.name.clone(), x: p.x - dx, y: p.y - dy }).collect())
+    Some(
+        layout
+            .iter()
+            .map(|p| Placed {
+                name: p.name.clone(),
+                x: p.x - dx,
+                y: p.y - dy,
+            })
+            .collect(),
+    )
 }
 
 fn current_primary() -> Option<String> {
-    layout().ok()?.into_iter().find(|p| p.x == 0 && p.y == 0).map(|p| p.name)
+    layout()
+        .ok()?
+        .into_iter()
+        .find(|p| p.x == 0 && p.y == 0)
+        .map(|p| p.name)
 }
 
 fn move_origin_to(name: &str) -> Result<()> {
@@ -504,9 +581,13 @@ fn make_primary(name: &str) -> Result<()> {
 }
 
 fn restore_primary() -> Result<()> {
-    let Some(saved) = SAVED.lock().unwrap().take() else { return Ok(()) };
+    let Some(saved) = SAVED.lock().unwrap().take() else {
+        return Ok(());
+    };
     let now = layout()?;
-    let Some(old) = saved.iter().find(|p| p.x == 0 && p.y == 0) else { return Ok(()) };
+    let Some(old) = saved.iter().find(|p| p.x == 0 && p.y == 0) else {
+        return Ok(());
+    };
     if !now.iter().any(|p| p.name.eq_ignore_ascii_case(&old.name)) {
         return Ok(());
     }
@@ -525,22 +606,39 @@ mod tests {
     use super::*;
 
     fn m(width: u32, height: u32, refresh_hz: u32) -> Mode {
-        Mode { width, height, refresh_hz }
+        Mode {
+            width,
+            height,
+            refresh_hz,
+        }
     }
 
     #[test]
     fn pick_mode_prefers_exact_then_nearest_size_then_rate() {
         let modes = [m(1920, 1080, 60), m(1920, 1080, 120), m(2560, 1440, 60)];
         let k = |o: Option<Mode>| o.map(|x| (x.width, x.height, x.refresh_hz));
-        assert_eq!(k(pick_mode(&modes, m(1920, 1080, 120))), Some((1920, 1080, 120)));
-        assert_eq!(k(pick_mode(&modes, m(1920, 1080, 100))), Some((1920, 1080, 120)));
-        assert_eq!(k(pick_mode(&modes, m(2556, 1179, 60))), Some((2560, 1440, 60)));
+        assert_eq!(
+            k(pick_mode(&modes, m(1920, 1080, 120))),
+            Some((1920, 1080, 120))
+        );
+        assert_eq!(
+            k(pick_mode(&modes, m(1920, 1080, 100))),
+            Some((1920, 1080, 120))
+        );
+        assert_eq!(
+            k(pick_mode(&modes, m(2556, 1179, 60))),
+            Some((2560, 1440, 60))
+        );
         assert!(pick_mode(&[], m(1920, 1080, 60)).is_none());
     }
 
     #[test]
     fn shift_moves_target_to_origin_and_back() {
-        let p = |n: &str, x, y| Placed { name: n.into(), x, y };
+        let p = |n: &str, x, y| Placed {
+            name: n.into(),
+            x,
+            y,
+        };
         let l = vec![p("A", 0, 0), p("B", 0, 1600), p("V", 2560, 1600)];
         let moved = shifted_to(&l, "v").unwrap();
         assert_eq!(moved[2], p("V", 0, 0));

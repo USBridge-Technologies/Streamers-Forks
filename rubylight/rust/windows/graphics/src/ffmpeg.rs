@@ -87,6 +87,22 @@ fn channel_mask(channels: u8) -> Option<u64> {
     }
 }
 
+type Alloc = unsafe extern "C" fn() -> *mut c_void;
+type Free = unsafe extern "C" fn(*mut *mut c_void);
+type Call = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CallWith = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type LayoutFromMask = unsafe extern "C" fn(*mut ChannelLayout, u64) -> c_int;
+type LayoutCopy = unsafe extern "C" fn(*mut c_void, *const ChannelLayout) -> c_int;
+type SetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
+type SetLayout =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const ChannelLayout, c_int) -> c_int;
+type StrError = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
+type FindCodec = unsafe extern "C" fn(*const c_char) -> *const c_void;
+type AllocContext = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+type Open = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> c_int;
+type Exchange = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
+type Unref = unsafe extern "C" fn(*mut c_void);
+
 /// The FFmpeg functions this module calls, statically linked.
 struct Library {
     frame_alloc: Alloc,

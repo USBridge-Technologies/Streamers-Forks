@@ -211,21 +211,22 @@ impl SessionPads {
     }
 
     fn with_slots(slots: crate::inject::pad_pool::PadSlotMap<'static>) -> SessionPads {
-        if super::usbridge::pads_via_broker() {
-            return SessionPads {
-                dev: PadDevices::Usbridge(super::usbridge::Pads::new()),
-                slots,
-                removed_at: [None; MAX_PADS],
-            };
-        }
-        #[cfg(target_os = "windows")]
-        let dev = if crate::native::gamepad::windows_xbox_hid() {
-            PadDevices::Hid(crate::inject::xbox_windows::XboxWindowsManager::new())
+        let dev = if super::usbridge::pads_via_broker() {
+            PadDevices::Usbridge(super::usbridge::Pads::new())
         } else {
-            PadDevices::Xusb(GamepadManager::new())
+            #[cfg(target_os = "windows")]
+            {
+                if crate::native::gamepad::windows_xbox_hid() {
+                    PadDevices::Hid(crate::inject::xbox_windows::XboxWindowsManager::new())
+                } else {
+                    PadDevices::Xusb(GamepadManager::new())
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                PadDevices::Xusb(GamepadManager::new())
+            }
         };
-        #[cfg(not(target_os = "windows"))]
-        let dev = PadDevices::Xusb(GamepadManager::new());
         SessionPads {
             dev,
             slots,
@@ -851,7 +852,10 @@ impl ControlPeer {
     fn withdraw(&mut self, lost: u32, inj_tx: &InputSender) {
         let keys = lost & GRANT_KEYBOARD != 0;
         let pointer = lost & GRANT_POINTER != 0;
-        for ev in self.keyboard.forward(self.held.release_classes(keys, pointer)) {
+        for ev in self
+            .keyboard
+            .forward(self.held.release_classes(keys, pointer))
+        {
             let _ = inj_tx.send(Queued::of_session(ev, &self.ended));
         }
         if keys {
