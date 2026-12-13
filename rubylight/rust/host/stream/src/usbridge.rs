@@ -15,7 +15,7 @@
 //!
 //! Without `USBRIDGE_USB_BROKER_CONTROL` nothing here runs and nothing is advertised.
 
-use rubylight_wire::input::Input;
+use butterpollo_input_policy::input::Input;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
