@@ -130,7 +130,7 @@ jobs:
           $setup = Get-ChildItem -LiteralPath $target -Filter "butterpollo-setup-*.exe" | Select-Object -First 1
           if (-not $setup) { throw "butterpollo-setup-*.exe missing" }
           Copy-Item -LiteralPath $setup.FullName -Destination "artifacts\Rubylight-Windows-x64-setup.exe"
-          ls -la artifacts
+          Get-ChildItem artifacts
 
       - name: Save SDK cache
         uses: actions/cache/save@v4
