@@ -94,14 +94,6 @@ jobs:
           workspaces: 'rubylight -> ${{ runner.temp }}\butterpollo-rust-target'
           key: ${{ hashFiles('rubylight/Cargo.toml') }}
 
-      - name: Prepare empty releases list for previous_service.py
-        run: |
-          # Build butterpollo-service.exe fresh instead of pulling upstream
-          # RamazanKara/Rubylight releases, so our own Authenticode signature
-          # covers every binary in the package.
-          '[]' | Set-Content -LiteralPath "$env:RUNNER_TEMP\releases.json" -Encoding utf8
-          "BUTTERPOLLO_RELEASES_JSON=$env:RUNNER_TEMP\releases.json" >> $env:GITHUB_ENV
-
       - name: Build and package Rubylight
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
